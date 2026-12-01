@@ -1,0 +1,146 @@
+# Copyright 2026 Mahendra GURAV
+# Licensed under the Apache License, Version 2.0
+
+"""Level-5 UI, Admin, Connector, Webhook & CQRS MCP Surfaces (`STEP_05A` & `STEP_05B` v1.2)."""
+
+from __future__ import annotations
+
+from mail_organizer_v1.surfaces.connector_routes import (
+    PROVIDER_DEFAULT_CATEGORY,
+    PROVIDER_DEFAULT_SCOPES,
+    ConnectorHubSurfaceService,
+    create_connector_router,
+)
+from mail_organizer_v1.surfaces.cqrs_mcp_tools import (
+    MCP_TOOL_ACTIONS,
+    MCP_TOOL_NAMES,
+    MCP_TOOL_TIERS,
+    CqrsMcpToolServer,
+    PublicWebmailSweepBlockedError,
+    build_cqrs_mcp_tools,
+    compute_mcp_human_approval_signature,
+)
+from mail_organizer_v1.surfaces.desktop_and_admin_routes import (
+    ADMIN_APP_PREFIX,
+    APP_ID,
+    DesktopAndAdminSurfaceService,
+    create_desktop_and_admin_router,
+    require_mail_entitlement,
+    resolve_effective_tenant_id,
+    resolve_principal_user_id,
+)
+from mail_organizer_v1.surfaces.mobile_card_routes import (
+    CARD_JWT_PURPOSE,
+    DEFAULT_CARD_TOKEN_TTL_SECONDS,
+    ENTITLEMENTS_MANIFEST_PATH,
+    LOCALES_DIR,
+    TEMPLATES_DIR,
+    MobileCardSurfaceService,
+    StaleCardVersionError,
+    ThreadCardOverlayMeta,
+    UndoSendWindowSeconds,
+    VerifiedCardTokenClaims,
+    build_mail_organizer_templates,
+    build_mobile_card_url,
+    create_mobile_card_router,
+    ensure_mail_organizer_locales_loaded,
+    format_card_etag,
+    generate_card_magic_token,
+    has_promised_attachment_cue,
+    parse_if_match_version,
+    verify_card_magic_token,
+)
+from mail_organizer_v1.surfaces.vocal_brief_surface import (
+    ALLOWED_VOCAL_FSM_TRANSITIONS,
+    DEFAULT_VOCAL_TOKEN_TTL_SECONDS,
+    MAX_VAD_BARGE_IN_ACK_MS,
+    VOCAL_JWT_PURPOSE,
+    VerifiedVocalBriefClaims,
+    VocalBriefEpisode,
+    VocalBriefItem,
+    VocalBriefSurfaceService,
+    VocalFsmState,
+    VocalReadbackBypassBlockedError,
+    VocalSessionState,
+    build_vocal_brief_url,
+    create_vocal_brief_router,
+    generate_vocal_brief_token,
+    verify_vocal_brief_token,
+)
+from mail_organizer_v1.surfaces.whatsapp_surface import (
+    MAX_WEBHOOK_INGRESS_MS,
+    WA_EXPORT_JWT_PURPOSE,
+    InMemoryDurableInboundQueue,
+    WhatsAppSurfaceService,
+    create_whatsapp_and_webhook_router,
+    generate_wa_export_upload_token,
+    validate_whatsapp_zip_header_fast,
+)
+
+__all__ = [
+    # PROC-U02: Mobile ResQ Card Routes & Shared i18n/Templates
+    "TEMPLATES_DIR",
+    "LOCALES_DIR",
+    "ENTITLEMENTS_MANIFEST_PATH",
+    "ensure_mail_organizer_locales_loaded",
+    "build_mail_organizer_templates",
+    "CARD_JWT_PURPOSE",
+    "DEFAULT_CARD_TOKEN_TTL_SECONDS",
+    "UndoSendWindowSeconds",
+    "StaleCardVersionError",
+    "VerifiedCardTokenClaims",
+    "ThreadCardOverlayMeta",
+    "MobileCardSurfaceService",
+    "has_promised_attachment_cue",
+    "format_card_etag",
+    "parse_if_match_version",
+    "generate_card_magic_token",
+    "verify_card_magic_token",
+    "build_mobile_card_url",
+    "create_mobile_card_router",
+    # PROC-U03: Elvis Vocal Brief Surface
+    "VOCAL_JWT_PURPOSE",
+    "DEFAULT_VOCAL_TOKEN_TTL_SECONDS",
+    "MAX_VAD_BARGE_IN_ACK_MS",
+    "VocalFsmState",
+    "ALLOWED_VOCAL_FSM_TRANSITIONS",
+    "VocalReadbackBypassBlockedError",
+    "VerifiedVocalBriefClaims",
+    "VocalBriefItem",
+    "VocalBriefEpisode",
+    "VocalSessionState",
+    "VocalBriefSurfaceService",
+    "generate_vocal_brief_token",
+    "verify_vocal_brief_token",
+    "build_vocal_brief_url",
+    "create_vocal_brief_router",
+    # PROC-U04: WhatsApp ResQ & Omnichannel Webhooks
+    "WA_EXPORT_JWT_PURPOSE",
+    "MAX_WEBHOOK_INGRESS_MS",
+    "InMemoryDurableInboundQueue",
+    "WhatsAppSurfaceService",
+    "validate_whatsapp_zip_header_fast",
+    "generate_wa_export_upload_token",
+    "create_whatsapp_and_webhook_router",
+    # PROC-U05 & PROC-U06: Desktop 4-Pane Workspace & 3-Tier Admin Console
+    "ADMIN_APP_PREFIX",
+    "APP_ID",
+    "DesktopAndAdminSurfaceService",
+    "resolve_principal_user_id",
+    "resolve_effective_tenant_id",
+    "require_mail_entitlement",
+    "create_desktop_and_admin_router",
+    # PROC-U05 Connector Hub, PKCE OAuth, CSV/ZIP & < 100ms Webhooks
+    "PROVIDER_DEFAULT_CATEGORY",
+    "PROVIDER_DEFAULT_SCOPES",
+    "ConnectorHubSurfaceService",
+    "create_connector_router",
+    # PROC-U07: 11 Scoped CQRS MCP Tools
+    "MCP_TOOL_NAMES",
+    "MCP_TOOL_TIERS",
+    "MCP_TOOL_ACTIONS",
+    "PublicWebmailSweepBlockedError",
+    "compute_mcp_human_approval_signature",
+    "CqrsMcpToolServer",
+    "build_cqrs_mcp_tools",
+]

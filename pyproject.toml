@@ -1,0 +1,81 @@
+# Copyright 2026 Mahendra GURAV
+# Licensed under the Apache License, Version 2.0
+
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "release100-cartridge-mail-organizer"
+version = "2.0.0"
+description = "AI Email & Omnichannel Organizer Cartridge (V2) for release100-core v3.0.32"
+authors = [{ name = "Mahendra GURAV" }]
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "release100-core>=3.0.32",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "sqlalchemy>=2.0.0",
+    "httpx>=0.27.0",
+    "cryptography>=42.0.0",
+    "numpy>=1.26.0",
+    "openpyxl>=3.1.0",
+    "pypdf>=4.2.0",
+]
+
+[project.entry-points."release100.cartridges"]
+mail_organizer = "mail_organizer_v1.plugin:MailOrganizerApplication"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=5.0.0",
+    "mypy>=1.10.0",
+    "types-PyYAML>=6.0.0",
+    "synthetic-org-simulator>=0.2.0",
+]
+
+[tool.uv.sources]
+release100-core = { path = "../IntentRouter_Release100", editable = true }
+synthetic-org-simulator = { path = "../SyntheticOrgSimulatorv1", editable = true }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mail_organizer_v1*"]
+
+[tool.setuptools.package-data]
+mail_organizer_v1 = [
+    "py.typed",
+    "entitlements.json",
+    "locales/*.json",
+    "surfaces/templates/*.html",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+mypy_path = "."
+packages = ["mail_organizer_v1"]
+
+[[tool.mypy.overrides]]
+module = [
+    "core_platform.*",
+    "ops_control_plane.*",
+    "sos.*",
+    "openpyxl.*",
+    "pypdf.*",
+    "cv2.*",
+    "PIL.*",
+]
+ignore_missing_imports = true
+follow_imports = "silent"

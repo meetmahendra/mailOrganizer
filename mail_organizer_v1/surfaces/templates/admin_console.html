@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ t('apps.mail_organizer.admin.page_title') }}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --primary: #1d4ed8;
+      --primary-fg: #ffffff;
+      --ok-bg: #f0fdf4;
+      --ok-border: #16a34a;
+      --ok-fg: #166534;
+      --warn-bg: #fffbeb;
+      --warn-border: #d97706;
+      --warn-fg: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --border: #334155;
+        --primary: #3b82f6;
+        --ok-bg: #052e16;
+        --ok-fg: #bbf7d0;
+        --warn-bg: #451a03;
+        --warn-fg: #fde68a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.85rem 1.5rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-links {
+      display: flex;
+      gap: 1rem;
+    }
+    .nav-links a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    main {
+      max-width: 68rem;
+      margin: 1.25rem auto;
+      padding: 0 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+    }
+    .banner {
+      border-radius: 0.5rem;
+      padding: 0.85rem 1rem;
+      border-left: 4px solid;
+      margin-bottom: 0.85rem;
+    }
+    .banner--ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-fg);
+    }
+    .banner--warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    input, textarea, select, button {
+      font-family: inherit;
+      font-size: 0.95rem;
+    }
+    input[type="text"], input[type="number"], input[type="email"], textarea, select {
+      width: 100%;
+      padding: 0.55rem;
+      border-radius: 0.45rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      margin-bottom: 0.65rem;
+    }
+    button {
+      padding: 0.6rem 1.1rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--primary);
+      background: var(--primary);
+      color: var(--primary-fg);
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <h1>{{ t('apps.mail_organizer.admin.header_title') }}</h1>
+    <nav class="nav-links" aria-label="{{ t('apps.mail_organizer.a11y.workspace_nav') }}">
+      <a href="{{ admin_app_prefix }}/workspace">{{ t('apps.mail_organizer.app.nav_workspace') }}</a>
+      <a href="{{ admin_app_prefix }}/connectors">{{ t('apps.mail_organizer.app.nav_connectors') }}</a>
+      <a href="{{ admin_app_prefix }}/admin-console">{{ t('apps.mail_organizer.app.nav_admin_console') }}</a>
+    </nav>
+  </header>
+
+  <main
+    id="mo2-admin-console"
+    data-tenant-id="{{ tenant_id }}"
+    data-privacy-mode="{{ privacy_mode }}"
+    data-csrf-token="{{ csrf_token }}"
+    data-zero-plaintext="true"
+  >
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.admin_tier1_telemetry') }}" data-ui-guard="tier1-zero-plaintext-telemetry">
+      <div class="banner banner--ok" role="status">
+        <strong>{{ t('apps.mail_organizer.admin.zero_content_badge') }}</strong>
+        <p><strong>{{ t('apps.mail_organizer.admin.privacy_mode_label') }}</strong> <code>{{ privacy_mode }}</code></p>
+        <p>{{ t('apps.mail_organizer.admin.totals_strip', users=totals.monitored_users, action_q=totals.total_action_queue, overdue=totals.total_overdue, triaged=totals.total_triaged_7d, cost=totals.total_llm_cost_7d_usd) }}</p>
+      </div>
+
+      <h2>{{ t('apps.mail_organizer.admin.tier1_heading') }}</h2>
+      {% if users_telemetry %}
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_user_id') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_oauth') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_wa_coex') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_bootstrap') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_action_q') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_overdue') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_triaged_7d') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_llm_cost') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_median_dq1') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.admin.col_dpdp') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in users_telemetry %}
+          <tr>
+            <td>{{ row.user_id }}</td>
+            <td>{{ row.oauth_status }}</td>
+            <td>{{ row.wa_coex_status }}</td>
+            <td>{{ row.bootstrap_state }}</td>
+            <td>{{ row.action_queue_count }}</td>
+            <td>{{ row.overdue_count }}</td>
+            <td>{{ row.triaged_7d_count }}</td>
+            <td>{{ row.llm_cost_7d_usd | format_llm_cost }}</td>
+            <td>{{ row.median_dq1 if row.median_dq1 is not none else t('apps.mail_organizer.common.none_placeholder') }}</td>
+            <td>{{ row.dpdp_consent_mode }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p>{{ t('apps.mail_organizer.admin.empty_telemetry') }}</p>
+      {% endif %}
+    </section>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.admin_tier1_ops') }}">
+      <h2>{{ t('apps.mail_organizer.admin.ops_heading') }}</h2>
+      <form method="post" action="{{ admin_app_prefix }}/admin-console/ops-action" data-form="admin-ops-action">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="ops-target-uid">{{ t('apps.mail_organizer.admin.ops_target_user_label') }}</label>
+        <input id="ops-target-uid" type="number" name="target_user_id" min="1" required>
+        <label for="ops-phone">{{ t('apps.mail_organizer.admin.ops_phone_label') }}</label>
+        <input id="ops-phone" type="text" name="phone_e164">
+        <label for="ops-action-select">{{ t('apps.mail_organizer.admin.ops_action_label') }}</label>
+        <select id="ops-action-select" name="action">
+          <option value="SEND_REAUTH_LINK">{{ t('apps.mail_organizer.admin.ops_send_reauth') }}</option>
+          <option value="RESTART_USER_POLLER">{{ t('apps.mail_organizer.admin.ops_restart_poller') }}</option>
+        </select>
+        <button type="submit">{{ t('apps.mail_organizer.admin.ops_submit_btn') }}</button>
+      </form>
+    </section>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.admin_tier2_org') }}">
+      <h2>{{ t('apps.mail_organizer.admin.tier2_heading') }}</h2>
+      <form method="post" action="{{ admin_app_prefix }}/admin-console/org-sync" data-form="admin-org-sync">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="tier2-org-csv">{{ t('apps.mail_organizer.admin.org_csv_label') }}</label>
+        <textarea id="tier2-org-csv" name="org_csv" rows="3"></textarea>
+        <label for="tier2-holiday-csv">{{ t('apps.mail_organizer.admin.holiday_csv_label') }}</label>
+        <textarea id="tier2-holiday-csv" name="holiday_csv" rows="3"></textarea>
+        <label for="tier2-privacy-mode">{{ t('apps.mail_organizer.admin.policy_mode_select_label') }}</label>
+        <select id="tier2-privacy-mode" name="privacy_mode">
+          <option value="MODE_A_STRICT_ZERO_KNOWLEDGE">{{ t('apps.mail_organizer.admin.mode_a_option') }}</option>
+          <option value="MODE_B_AUDITED_CONTINUITY_ESCROW">{{ t('apps.mail_organizer.admin.mode_b_option') }}</option>
+        </select>
+        <label for="tier2-dpdp-mode">{{ t('apps.mail_organizer.admin.dpdp_mode_select_label') }}</label>
+        <select id="tier2-dpdp-mode" name="dpdp_consent_mode">
+          <option value="ALL_PARTY_CONSENT">{{ t('apps.mail_organizer.admin.dpdp_all_party') }}</option>
+          <option value="TWO_PARTY_EXPLICIT_NOTICE">{{ t('apps.mail_organizer.admin.dpdp_two_party') }}</option>
+        </select>
+        <button type="submit">{{ t('apps.mail_organizer.admin.tier2_submit_btn') }}</button>
+      </form>
+    </section>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.admin_tier3_handover') }}" data-ui-guard="tier3-continuity-handover">
+      <h2>{{ t('apps.mail_organizer.admin.tier3_heading') }}</h2>
+      <div class="banner banner--warn" role="note">
+        <p>{{ t('apps.mail_organizer.admin.tier3_seal_notice') }}</p>
+      </div>
+      <form method="post" action="{{ admin_app_prefix }}/admin-console/continuity-handover" data-form="continuity-handover">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="handover-target-uid">{{ t('apps.mail_organizer.admin.handover_target_user_label') }}</label>
+        <input id="handover-target-uid" type="number" name="target_user_id" min="1" required>
+        <label for="handover-backup-email">{{ t('apps.mail_organizer.admin.handover_backup_email_label') }}</label>
+        <input id="handover-backup-email" type="email" name="backup_assignee_email" required>
+        <label for="handover-reason">{{ t('apps.mail_organizer.admin.handover_reason_label') }}</label>
+        <input id="handover-reason" type="text" name="reason_code" required>
+        <label for="handover-ticket">{{ t('apps.mail_organizer.admin.handover_ticket_label') }}</label>
+        <input id="handover-ticket" type="text" name="ticket_reference" required>
+        <button type="submit">{{ t('apps.mail_organizer.admin.handover_submit_btn') }}</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

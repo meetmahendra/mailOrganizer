@@ -1,0 +1,156 @@
+# Copyright 2026 Mahendra GURAV
+# Licensed under the Apache License, Version 2.0
+
+"""Level-2 pure deterministic normalizers & identity continuity algorithms (`STEP_04A` v1.1).
+
+Zero I/O, zero SQL, zero HTTP, zero vendor SDKs, and zero `datetime.now()` calls.
+"""
+
+from __future__ import annotations
+
+from mail_organizer_v1.normalizers.chat_bundler import (
+    AFFINITY_EDGE_THRESHOLD,
+    ISSUE_RESOLUTION_MAX_HOURS,
+    STAFF_CHASE_MIN_MARGIN,
+    STAFF_CHASE_MIN_TOP_SCORE,
+    ChatDisentangleResult,
+    ChatSubthreadBundle,
+    ChatTurnInput,
+    OpenStaffChaseCandidate,
+    StaffChaseMatchDecision,
+    bundle_and_disentangle_chat,
+    chat_turn_from_envelope,
+    compute_turn_pair_affinity,
+    disambiguate_concurrent_staff_chases,
+    proc_n03_disentangle_chat,
+)
+from mail_organizer_v1.normalizers.claim_fingerprint import (
+    ClaimFingerprint,
+    ClaimMatchDecision,
+    are_claims_cross_channel_duplicates,
+    build_claim_fingerprint,
+    compute_root_claim_hash,
+    compute_simhash64,
+    extract_identifier_codes,
+    extract_sorted_char_5grams,
+    proc_n04_root_claim_fingerprint,
+    simhash_hamming_distance,
+    strip_reply_forward_wrappers,
+    token_jaccard_similarity,
+)
+from mail_organizer_v1.normalizers.contact_continuity import (
+    HANDLE_COLLISION_NAME_SIM_MIN,
+    HOMONYM_POSTERIOR_CONF_MIN,
+    JOB_MOVE_NAME_SIM_MIN,
+    SELF_OWNER_SKIP_CONTACT_ID,
+    ContactCandidateProfile,
+    ContinuityOutcomeTag,
+    HomonymCandidateInput,
+    HomonymDisambiguationResult,
+    IdentityResolutionDecision,
+    compute_contact_pair_hmac,
+    detect_textual_continuity_signals,
+    evaluate_homonym_ambiguity_gate,
+    find_matching_homonym_candidates,
+    is_shared_role_email_handle,
+    jaro_similarity,
+    jaro_winkler_similarity,
+    normalize_contact_handle,
+    normalize_person_name,
+    proc_n05_resolve_identity,
+    proc_n06_homonym_gate,
+    resolve_contact_identity,
+)
+from mail_organizer_v1.normalizers.quote_chain_segmenter import (
+    flatten_html_preserving_quote_depth,
+    segment_quote_chain,
+)
+from mail_organizer_v1.normalizers.quote_stripper import (
+    compute_paragraph_primary_shingle,
+    compute_paragraph_shingle_hashes,
+    proc_n01_strip_quotes,
+    strip_quotes_and_boilerplate,
+)
+from mail_organizer_v1.normalizers.spoken_normalizer import (
+    SpokenNormalizationResult,
+    UtteranceTurn,
+    extract_canonical_quantities,
+    normalize_spoken_transcript,
+    normalize_spoken_utterances,
+    proc_n02_normalize_spoken,
+    resolve_canonical_dates,
+    resolve_iana_tz,
+    strip_self_corrections,
+    strip_spoken_fillers,
+)
+
+__all__ = [
+    # PROC-N01 & Quote Chain Segmenter
+    "strip_quotes_and_boilerplate",
+    "proc_n01_strip_quotes",
+    "compute_paragraph_shingle_hashes",
+    "compute_paragraph_primary_shingle",
+    "flatten_html_preserving_quote_depth",
+    "segment_quote_chain",
+    # PROC-N02 Spoken Normalizer
+    "UtteranceTurn",
+    "SpokenNormalizationResult",
+    "strip_self_corrections",
+    "strip_spoken_fillers",
+    "extract_canonical_quantities",
+    "resolve_canonical_dates",
+    "resolve_iana_tz",
+    "normalize_spoken_utterances",
+    "normalize_spoken_transcript",
+    "proc_n02_normalize_spoken",
+    # PROC-N03 Chat Bundler
+    "AFFINITY_EDGE_THRESHOLD",
+    "ISSUE_RESOLUTION_MAX_HOURS",
+    "STAFF_CHASE_MIN_TOP_SCORE",
+    "STAFF_CHASE_MIN_MARGIN",
+    "ChatTurnInput",
+    "ChatSubthreadBundle",
+    "ChatDisentangleResult",
+    "OpenStaffChaseCandidate",
+    "StaffChaseMatchDecision",
+    "chat_turn_from_envelope",
+    "compute_turn_pair_affinity",
+    "bundle_and_disentangle_chat",
+    "disambiguate_concurrent_staff_chases",
+    "proc_n03_disentangle_chat",
+    # PROC-N04 Claim Fingerprint
+    "ClaimFingerprint",
+    "ClaimMatchDecision",
+    "strip_reply_forward_wrappers",
+    "extract_identifier_codes",
+    "extract_sorted_char_5grams",
+    "compute_root_claim_hash",
+    "proc_n04_root_claim_fingerprint",
+    "compute_simhash64",
+    "simhash_hamming_distance",
+    "token_jaccard_similarity",
+    "build_claim_fingerprint",
+    "are_claims_cross_channel_duplicates",
+    # PROC-N05 & PROC-N06 Contact Continuity & Homonym Gate
+    "SELF_OWNER_SKIP_CONTACT_ID",
+    "HANDLE_COLLISION_NAME_SIM_MIN",
+    "JOB_MOVE_NAME_SIM_MIN",
+    "HOMONYM_POSTERIOR_CONF_MIN",
+    "ContinuityOutcomeTag",
+    "ContactCandidateProfile",
+    "IdentityResolutionDecision",
+    "HomonymCandidateInput",
+    "HomonymDisambiguationResult",
+    "normalize_contact_handle",
+    "is_shared_role_email_handle",
+    "normalize_person_name",
+    "jaro_similarity",
+    "jaro_winkler_similarity",
+    "compute_contact_pair_hmac",
+    "detect_textual_continuity_signals",
+    "resolve_contact_identity",
+    "proc_n05_resolve_identity",
+    "find_matching_homonym_candidates",
+    "evaluate_homonym_ambiguity_gate",
+    "proc_n06_homonym_gate",
+]

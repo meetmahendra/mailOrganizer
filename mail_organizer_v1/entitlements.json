@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "namespace": "mail",
+  "app_title": "Mail Organizer V2",
+  "actions": [
+    {
+      "action_id": "mail:inbox:read",
+      "plain_title": "Read Encrypted Omnichannel Inbox",
+      "plain_description": "Open the 4-pane desktop workspace, inspect own encrypted threads, semantic atoms, commitments, dossiers, and attachment previews.",
+      "effect": "READ",
+      "risk": "MEDIUM",
+      "touches": [
+        "mo2_threads",
+        "mo2_interaction_events",
+        "mo2_semantic_atoms",
+        "mo2_commitments",
+        "mo2_attachment_vault"
+      ],
+      "mcp_tools": [
+        "mail_get_action_queue",
+        "mail_get_contact_360_dossier",
+        "mail_search_hybrid_context",
+        "mail_list_commitments"
+      ]
+    },
+    {
+      "action_id": "mail:draft:stage",
+      "plain_title": "Stage Guided Drafts & Clues",
+      "plain_description": "Stage voice-gist replies, internal 1-tap staff chases, revocation confirmations, screener rules, and manual context notes without sending external mail.",
+      "effect": "WRITE",
+      "risk": "MEDIUM",
+      "touches": [
+        "mo2_staged_drafts",
+        "mo2_staff_chases",
+        "mo2_semantic_atoms",
+        "mo2_contacts",
+        "mo2_commitments"
+      ],
+      "mcp_tools": [
+        "mail_stage_guided_reply",
+        "mail_stage_staff_one_tap_ask",
+        "mail_confirm_revocation_checklist",
+        "mail_update_screener_rule",
+        "mail_provide_context_or_relook"
+      ]
+    },
+    {
+      "action_id": "mail:draft:send",
+      "plain_title": "Approve & Dispatch Outbound Replies",
+      "plain_description": "Approve staged drafts through the 7-gate safety verifier, undo within the 30-second grace window, or dispatch signed MCP replies via the platform outbox.",
+      "effect": "EXTERNAL_EFFECT",
+      "risk": "HIGH",
+      "touches": [
+        "mo2_staged_drafts",
+        "platform_outbox"
+      ],
+      "mcp_tools": [
+        "mail_dispatch_approved_reply"
+      ]
+    },
+    {
+      "action_id": "mail:connectors:write",
+      "plain_title": "Export Sanitized Work Items",
+      "plain_description": "Export sanitized work-scoped commitments and deal notes to Jira, Linear, Asana, ClickUp, Calendar, or CRM while blocking PERSONAL and Bcc leaks.",
+      "effect": "EXTERNAL_EFFECT",
+      "risk": "MEDIUM",
+      "touches": [
+        "mo2_external_links",
+        "platform_outbox"
+      ],
+      "mcp_tools": [
+        "mail_link_external_work_item"
+      ]
+    },
+    {
+      "action_id": "mail:connectors:manage",
+      "plain_title": "Manage Omnichannel & App Connectors",
+      "plain_description": "Link per-user PKCE OAuth accounts, upload WhatsApp archive exports, and configure workspace ecosystem connector endpoints.",
+      "effect": "CONFIGURE",
+      "risk": "HIGH",
+      "touches": [
+        "mo2_user_connector_accounts",
+        "mo2_tenant_connector_configs"
+      ],
+      "mcp_tools": []
+    },
+    {
+      "action_id": "mail:admin:telemetry_read",
+      "plain_title": "Read Zero-Plaintext Ops Telemetry",
+      "plain_description": "View integer queue depths, OAuth health statuses, LLM cost counters, and trigger zero-plaintext re-auth magic links or poller restarts.",
+      "effect": "READ",
+      "risk": "LOW",
+      "touches": [
+        "mo2_tenant_user_telemetry"
+      ],
+      "mcp_tools": []
+    },
+    {
+      "action_id": "mail:admin:org_provision",
+      "plain_title": "Provision Org Roster & Tenant Policy",
+      "plain_description": "Synchronize organization hierarchy CSV/SCIM rosters, regional holiday calendars, shared K1 wiki chunks, TenantVault PATs, and privacy/DPDP policies.",
+      "effect": "CONFIGURE",
+      "risk": "HIGH",
+      "touches": [
+        "mo2_tenant_org_directory",
+        "mo2_tenant_calendars",
+        "mo2_tenant_connector_configs",
+        "mo2_tenant_knowledge_chunks",
+        "mo2_tenant_escrow_audit"
+      ],
+      "mcp_tools": []
+    },
+    {
+      "action_id": "mail:admin:continuity_handover",
+      "plain_title": "Execute Audited Mode B Handover",
+      "plain_description": "Execute dual-control Mode B continuity handover to unwrap WORK commitments with mandatory audit chaining and employee notice while PERSONAL stays sealed.",
+      "effect": "EXPORT",
+      "risk": "HIGH",
+      "touches": [
+        "mo2_tenant_escrow_audit",
+        "mo2_commitments",
+        "mo2_threads"
+      ],
+      "mcp_tools": []
+    }
+  ],
+  "bundles": [
+    {
+      "bundle_id": "inbox_user",
+      "title": "Inbox User",
+      "summary": "Individual mailbox and omnichannel operator who triages own threads, stages drafts, approves sends, and links personal OAuth connectors.",
+      "who_its_for": "Individual contributors, executives, and operators managing their own encrypted sovereign vault.",
+      "cannot_do": [
+        "Cannot read or access any other user's encrypted vault.",
+        "Cannot provision tenant-wide org directories or run Mode B continuity handovers."
+      ],
+      "allowed_scopes": [
+        "SELF",
+        "TENANT"
+      ],
+      "default_scope": "TENANT",
+      "actions": [
+        "mail:inbox:read",
+        "mail:draft:stage",
+        "mail:draft:send",
+        "mail:connectors:write",
+        "mail:connectors:manage"
+      ],
+      "conflicts_with": []
+    },
+    {
+      "bundle_id": "team_manager",
+      "title": "Team Manager",
+      "summary": "People manager who triages own omnichannel inbox, coordinates subordinate O1 chases, and views unit-level zero-plaintext operational health.",
+      "who_its_for": "Department leads, VPs, and project managers overseeing team SLA health alongside their own inbox.",
+      "cannot_do": [
+        "Cannot decrypt subordinate vaults without an audited Mode B continuity handover.",
+        "Cannot modify tenant-wide PrivacyMode or escrow keys."
+      ],
+      "allowed_scopes": [
+        "SELF",
+        "UNIT",
+        "TENANT"
+      ],
+      "default_scope": "TENANT",
+      "actions": [
+        "mail:inbox:read",
+        "mail:draft:stage",
+        "mail:draft:send",
+        "mail:connectors:write",
+        "mail:connectors:manage",
+        "mail:admin:telemetry_read"
+      ],
+      "conflicts_with": []
+    },
+    {
+      "bundle_id": "tenant_admin",
+      "title": "Tenant IT Administrator",
+      "summary": "Zero-content IT operations administrator managing org directories, holiday calendars, workspace connectors, and poller health with zero inbox read access.",
+      "who_its_for": "IT operations and workspace administrators enforcing zero-plaintext infrastructure governance.",
+      "cannot_do": [
+        "Cannot read any user inbox messages, subjects, senders, drafts, or attachments (zero mail:inbox:read).",
+        "Cannot execute Mode B break-glass continuity unwraps alone."
+      ],
+      "allowed_scopes": [
+        "TENANT"
+      ],
+      "default_scope": "TENANT",
+      "actions": [
+        "mail:admin:telemetry_read",
+        "mail:admin:org_provision",
+        "mail:connectors:manage"
+      ],
+      "conflicts_with": []
+    },
+    {
+      "bundle_id": "continuity_auditor",
+      "title": "Continuity Compliance Auditor",
+      "summary": "Dual-control compliance officer authorized to execute audited Mode B WORK-only continuity handovers when an employee is unavailable.",
+      "who_its_for": "Authorized HR, legal, or compliance continuity officers operating under Mode B escrow governance.",
+      "cannot_do": [
+        "Cannot browse user inboxes directly (zero mail:inbox:read) or unwrap Mode A vaults.",
+        "Cannot ever unwrap DekScope.PERSONAL data under any handover lease."
+      ],
+      "allowed_scopes": [
+        "TENANT"
+      ],
+      "default_scope": "TENANT",
+      "actions": [
+        "mail:admin:telemetry_read",
+        "mail:admin:continuity_handover"
+      ],
+      "conflicts_with": []
+    }
+  ]
+}

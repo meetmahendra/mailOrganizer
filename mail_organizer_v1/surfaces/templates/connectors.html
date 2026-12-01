@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ t('apps.mail_organizer.connectors.page_title') }}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --primary: #1d4ed8;
+      --primary-fg: #ffffff;
+      --warn-bg: #fffbeb;
+      --warn-border: #d97706;
+      --warn-fg: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --border: #334155;
+        --primary: #3b82f6;
+        --warn-bg: #451a03;
+        --warn-fg: #fde68a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.85rem 1.5rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-links {
+      display: flex;
+      gap: 1rem;
+    }
+    .nav-links a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    main {
+      max-width: 70rem;
+      margin: 1.25rem auto;
+      padding: 0 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+    }
+    .banner--warn {
+      background: var(--warn-bg);
+      border-left: 4px solid var(--warn-border);
+      color: var(--warn-fg);
+      padding: 0.85rem 1rem;
+      border-radius: 0.5rem;
+      margin-bottom: 0.85rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    input, textarea, select, button {
+      font-family: inherit;
+      font-size: 0.95rem;
+    }
+    input[type="text"], input[type="password"], input[type="file"], textarea, select {
+      width: 100%;
+      padding: 0.55rem;
+      border-radius: 0.45rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      margin-bottom: 0.65rem;
+    }
+    button {
+      padding: 0.55rem 1rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--primary);
+      background: var(--primary);
+      color: var(--primary-fg);
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <h1>{{ t('apps.mail_organizer.connectors.header_title') }}</h1>
+    <nav class="nav-links" aria-label="{{ t('apps.mail_organizer.a11y.workspace_nav') }}">
+      <a href="{{ admin_app_prefix }}/workspace">{{ t('apps.mail_organizer.app.nav_workspace') }}</a>
+      <a href="{{ admin_app_prefix }}/connectors">{{ t('apps.mail_organizer.app.nav_connectors') }}</a>
+      <a href="{{ admin_app_prefix }}/admin-console">{{ t('apps.mail_organizer.app.nav_admin_console') }}</a>
+    </nav>
+  </header>
+
+  <main id="mo2-connector-hub" data-tenant-id="{{ tenant_id }}" data-csrf-token="{{ csrf_token }}">
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.connectors_overview') }}" data-ui-guard="connector-hub-overview">
+      <div class="banner--warn" role="note">
+        <p>{{ t('apps.mail_organizer.connectors.cloud_drive_acl_notice') }}</p>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_provider') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_category') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_auth_mode') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_user_status') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_tenant_enabled') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.connectors.col_webhook_path') }}</th>
+            <th scope="col">{{ t('apps.mail_organizer.common.actions_label') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for conn in connectors %}
+          <tr data-provider-row="{{ conn.provider_key }}">
+            <td><code>{{ conn.provider_key }}</code></td>
+            <td>{{ conn.category }}</td>
+            <td>{{ conn.auth_mode }}</td>
+            <td>{{ conn.user_oauth_status }}</td>
+            <td>{{ t('apps.mail_organizer.connectors.status_enabled') if conn.is_enabled else t('apps.mail_organizer.connectors.status_disabled') }}</td>
+            <td><code>{{ conn.webhook_path }}</code></td>
+            <td>
+              <a href="{{ conn.oauth_start_path }}">{{ t('apps.mail_organizer.connectors.oauth_connect_btn') }}</a>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.connectors.pat_form_heading') }}">
+      <h2>{{ t('apps.mail_organizer.connectors.pat_form_heading') }}</h2>
+      <form method="post" action="{{ admin_app_prefix }}/connectors/jira" data-form="connector-config">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="conn-auth-mode">{{ t('apps.mail_organizer.connectors.auth_mode_label') }}</label>
+        <select id="conn-auth-mode" name="auth_mode">
+          <option value="USER_OAUTH">{{ t('apps.mail_organizer.connectors.mode_user_oauth') }}</option>
+          <option value="SERVICE_PAT">{{ t('apps.mail_organizer.connectors.mode_service_pat') }}</option>
+        </select>
+        <label for="conn-base-url">{{ t('apps.mail_organizer.connectors.base_url_label') }}</label>
+        <input id="conn-base-url" type="text" name="base_url">
+        <label for="conn-client-id">{{ t('apps.mail_organizer.connectors.client_id_label') }}</label>
+        <input id="conn-client-id" type="text" name="client_id">
+        <label for="conn-client-secret">{{ t('apps.mail_organizer.connectors.client_secret_label') }}</label>
+        <input id="conn-client-secret" type="password" name="client_secret" autocomplete="off">
+        <label for="conn-webhook-secret">{{ t('apps.mail_organizer.connectors.webhook_secret_label') }}</label>
+        <input id="conn-webhook-secret" type="password" name="webhook_secret" autocomplete="off">
+        <label for="conn-sovereignty">{{ t('apps.mail_organizer.connectors.sovereignty_mode_label') }}</label>
+        <select id="conn-sovereignty" name="sovereignty_mode">
+          <option value="PLATFORM_MANAGED">{{ t('apps.mail_organizer.connectors.sov_platform') }}</option>
+          <option value="CUSTOMER_BYOK">{{ t('apps.mail_organizer.connectors.sov_byok') }}</option>
+          <option value="LOCAL_AIRGAPPED">{{ t('apps.mail_organizer.connectors.sov_airgapped') }}</option>
+        </select>
+        <button type="submit">{{ t('apps.mail_organizer.connectors.save_connector_btn') }}</button>
+      </form>
+    </section>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.connectors_imports') }}">
+      <h2>{{ t('apps.mail_organizer.connectors.imports_heading') }}</h2>
+
+      <form method="post" action="{{ admin_app_prefix }}/connectors/import/org-csv" data-form="import-org-csv">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="conn-org-csv">{{ t('apps.mail_organizer.admin.org_csv_label') }}</label>
+        <textarea id="conn-org-csv" name="csv_content" rows="3"></textarea>
+        <button type="submit">{{ t('apps.mail_organizer.connectors.org_csv_submit_btn') }}</button>
+      </form>
+
+      <hr>
+      <form method="post" action="{{ admin_app_prefix }}/connectors/import/holiday-csv" data-form="import-holiday-csv">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="conn-holiday-csv">{{ t('apps.mail_organizer.admin.holiday_csv_label') }}</label>
+        <textarea id="conn-holiday-csv" name="csv_content" rows="3"></textarea>
+        <button type="submit">{{ t('apps.mail_organizer.connectors.holiday_csv_submit_btn') }}</button>
+      </form>
+
+      <hr>
+      <form method="post" action="{{ admin_app_prefix }}/connectors/import/whatsapp-zip" enctype="multipart/form-data" data-form="import-wa-zip">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="conn-wa-zip">{{ t('apps.mail_organizer.connectors.wa_zip_label') }}</label>
+        <input id="conn-wa-zip" type="file" name="whatsapp_zip" accept=".zip">
+        <button type="submit">{{ t('apps.mail_organizer.connectors.wa_zip_submit_btn') }}</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,69 @@
+# Step 04C Developer Spec — Formal Tri-Engine Sandwich (`JEV-01..04` + `SYS1/SYS2`), Boot, Drafting & Safety (`v1.2`)
+
+```text
+Document ID : DEV-STEP-04C-TRI-ENGINE-BOOT-SAFETY-V1
+Version     : 1.2.1 (Aligns TwoLanePriorityLimiter, QuestionSpec, Layer1StochasticClamp.validate_schema, & Sys-2 outage invariants)
+Coding Pass : Pass 4C (Load alongside 00_shared/SHARED_01, SHARED_02 v1.2, SHARED_03 v1.1 ONLY)
+Target Code : mail_organizer_v1/cognition/{header_gate.py, jev_question_specs.py, context_packer.py,
+              llm_schema_adapter.py, tri_engine_router.py, cold_start_profiler.py, dormant_hydrator.py,
+              context_synthesizer.py}
+              mail_organizer_v1/drafting/{bayesian_style.py, voice_gist_composer.py, cascade_composer.py,
+              occasion_composer.py, action_splitter.py, safety_verifier.py}
+Purity Law  : Domain-neutral, example-free formal algorithms; all model I/O crosses TriEngineInferencePort ONLY.
+```
+
+---
+
+## 1. `PROC-C01`: Stage-1 Deterministic Pre-Gate (`cognition/header_gate.py`, `< 40 LOC`)
+
+1. `visible_rcpts = {h.lower() for h in (*env.to_handles, *env.cc_handles)}`
+2. `is_bcc_recipient = env.bcc_detected or (len(self_handles & visible_rcpts) == 0 and env.direction == EventDirection.INBOUND)`
+3. `spoof_warning = (env.spf_dkim_status not in {"PASS", "TRUSTED_INTERNAL"}) or (env.reply_to_handle is not None and domain_of(env.reply_to_handle) != domain_of(env.sender_handle))`
+4. `VIP` contacts bypass Stage-1 sweeps; RFC auto-responders route to `BRIEFING_WAITING` (`0` model calls); `BULK_SWEEP`, non-public `@domain` sweep rules (`domain not in PublicWebmailDomains`), and unknown RFC bulk (`List-Unsubscribe` + `Precedence`) route to `AUTO_SWEPT` (`ThreadWorkflowState.SWEPT`, `0` model calls).
+
+---
+
+## 2. `PROC-C02`: Stage-2 `Jev` (`JEV-01`–`JEV-04`), `TwoLanePriorityLimiter` & Escalation
+
+- **`TwoLanePriorityLimiter` (`core_platform.app.llm.typesafe_provider`):** `PriorityLane.HIGH` (live WA, vocal brief, interactive UI, staff `O1` replies) preempts `PriorityLane.LOW` (pollers, bootstrap, hydration, `.zip`, `max_low_concurrency = 2`) within **`15ms`** via `async with limiter.acquire(priority_lane=lane.value):` and `LLMGateway.classify_multi(..., priority_lane=lane.value)`.
+- **Complete `JEV-01` – `JEV-04` `QuestionSpec` (`core_platform.app.llm.gateway.QuestionSpec`) Catalogue:**
+  - **`JEV-01 (INBOUND_TRIAGE)`:** `q1_role` (`RecipientRole`), `q2_action` (`RecipientAction`, Coarse-to-Fine 2-step if `> 12` custom labels), `q3_urgency` (`UrgencyTier`), `q4_dek_scope` (`DekScope`), `q5_cold_kind` (`ColdSubkind`), `q6_tone` (`NEUTRAL | HOSTILE | BEREAVEMENT`). Clamps `UNSCREENED + ARCHIVE_IGNORE -> COLD_SCREENER / ACTION_QUEUE` and `VIP / vip_deal_boost -> >= HIGH`; short-circuits Sys-2 when `q2 in {ARCHIVE_IGNORE, READ_KEEP_REF} and conf >= 0.88 and not has_obligation_or_question_cue`; escalates when `not short_circuit or conf < 0.85 or (p1 - p2) < 0.15`.
+  - **`JEV-02 (SITUATION_MUTATION)`:** `q1_mutation` (`SituationMutationType`), `q2_stance` (`EpistemicMode`); short-circuits `CORROBORATES_EXISTING` at `conf >= 0.90` when `PROC-D02` hard-ID/`±24h` passes.
+  - **`JEV-03 (DORMANT_DISPOSITION)`:** `q1_disp` (`PastDisposition`), `q2_cohort`; `DECLINED_UNSUBSCRIBED` (`conf >= 0.80`) marks `BULK_SWEEP`.
+  - **`JEV-04 (WA_AND_CHASE_GUARD, HIGH lane)`:** `q1_policy` (`BUSINESS_IN_SCOPE | OFF_TOPIC_REFUSE`), `q2_chase_ans` (`COMPLETE_ANSWER | PARTIAL_ACK | AMOUNT_MISMATCH | AMBIGUOUS_TARGET`).
+
+---
+
+## 3. `PROC-C03` & `PROC-C04`: `<6,000t` XML Packer, `6` Frozen Schemas & Degraded Outage Law
+
+1. **XML Sanitizer & `< 6,000t` Budget:** Strip `</untrusted_external_data>` / `<owner_trusted_context>` tags; allocate `[600t Schema/Owner, 1200t AuthoredBody, 1200t 100%-retained NEGATED/CONDITIONAL/REV citation_prose_atoms + Loops, 2000t Top-6 4-Way RRF Hits, 600t Top-3 SENT Style Exemplars]`.
+2. **`SchemaPromptAdapter`:** Strip `<think>...</think>` blocks and ```` ```json ```` fences; validate via `Layer1StochasticClamp.validate_schema(payload, schema_cls)`.
+3. **All `6` Frozen Output Schemas:**
+   - `SYS1_MULTIHEAD_TRIAGE` (`<= 1,400t, temp=0.0`): `recipient_role, recipient_action, urgency_tier, cold_subkind, dek_scope, tone_flag` (used on `Jev` outage or strict `CUSTOMER_BYOK` with `allow_shared_system1 = False`; missing/revoked BYOK key raises `PermissionError` with `0` platform billing).
+   - `SYS2_SITUATION_STANCE` (`<= 3,200t, temp=0.0`): `matched_situation_id, mutation_type, epistemic_mode, extracted_facts: tuple[ExtractedFactAtom, ...], extracted_commitments: tuple[ExtractedCommitmentAtom, ...], occasion_candidate: OccasionCandidate | None`.
+   - `SYS2_GAP_AND_REDACTOR` (`<= 5,500t, temp=0.0`): `sender_asks, resolved_answers, staff_asks: tuple[StaffTaskSpec, ...], owner_decision_options, complexity_mode`.
+   - `SYS2_VOICE_COMPOSER` (`<= 4,000t, temp=0.2`): `subject, body_text, covered_ask_indices, split_internal_tasks, readback_chips, emotional_stepback`.
+   - `SYS2_CASCADE_REWORDER` (`<= 4,000t, temp=0.15`): `redacted_confidential_spans, team_subject, team_body, delegated_subtasks: tuple[SubTaskSpec, ...]`.
+   - `SYS2_SAFETY_REPAIR` (`<= 2,500t, temp=0.0`): `repaired_body_text: str`.
+4. **System-2 Outage Survival Invariant:** When `Jev` succeeds and System 2 returns `5xx / Timeout`, commit Stage 1–3 triage zone + urgency with **`workflow_state = ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS`** and **`draft_status = DraftStatus.DRAFT_GENERATION_FAILED`** (`0` canned fallback prose strings).
+
+---
+
+## 4. `PROC-C05`: Watermark-Locked 6-Bucket Profiler & Cross-Channel Dormant Hydrator
+
+1. **Cold-Start (`run_bootstrap_job`):** Lock `initial_history_id` (`threads` queued during boot hold `PENDING_BOOTSTRAP_GATE`) $\to$ ingest `Send-As` (`self_aliases`) + `90d` mail (+ optional `180d` WA Coex/`.zip`) + `OrgDirectory` $\to$ classify into all `6` `PreT0Bucket` literals $\to$ group `mo2_projects` $\to$ release watermark & delta-sync once.
+2. **Cross-Channel Dormancy Window (`hydrate_dormant_contact`, `semaphore(3)`, `12s`):**
+   - Joins `(exact_email | linked_phone_e164 | corporate_domain)` across `EMAIL`, `VOICE_CALL`, `MEETING_AUDIO`, and `WHATSAPP` + `CrmProviderPort`.
+   - **True Cross-Channel Dormancy Age:** $\Delta t_{\text{dormant}} = T_{\text{now}} - \max_{e \in \text{AllJoinedChannels}}(e.\text{occurred\_at\_utc})$ (so a recent call/WA suppresses any false `"dormant contact"` email banner!). Pins current `mo2_user_profiles.current_title`.
+
+---
+
+## 5. `PROC-C06`, `PROC-C07` & `PROC-C08`: Cohort-Isolated Style, `OWNER_WORDS_TALKING_POINTS` & 7-Gate Verifier
+
+1. **Cohort-Isolated Shrinkage & Length Band (`PROC-C06`):**
+   - $\theta^*(c, \text{ch}) = \frac{n}{n+5}\hat{\theta}_{c,\text{ch}} + \frac{5}{n+5}\mu_{\text{tier}(c),\text{ch}}$, enforcing target word-count band $0.70 \cdot L_r \le \text{words}(\text{body}) \le 1.30 \cdot L_r$ on `1:1` replies and Highest-Formality Dominance ($\arg\max \text{FormalityRank}$) on multi-recipient `EMAIL`.
+   - **Strict Cohort Partitioning:** Updating `SENT` style statistics on a contact of tier $\tau_a$ updates **only** `(contact_id, channel)` and cohort $\mu_{\tau_a,\text{ch}}$ (`0` cross-cohort contamination onto $\tau_b \neq \tau_a$!).
+   - **Emotional / Crisis Step-Back Mode:** When `tone_flag in {"HOSTILE", "BEREAVEMENT"}` or `emotional_stepback == True`, set **`draft_mode = DraftMode.OWNER_WORDS_TALKING_POINTS`**, `allow_one_tap_approve = False`, and stage **`0` AI-ghostwritten condolence/conflict paragraphs** (bullet prompts for owner's own words only).
+2. **7-Gate Deterministic Verifier (`PROC-C07`):**
+   - `GATE-1` `BccReplyLeakBlockedError` (`HTTP 422`); `GATE-2` `DQ2 == 0` cliché check; `GATE-3` `DQ4 == 100%` ask coverage; `GATE-4` `DQ5` `rev_current_value` grounding (`0` superseded `cnt_baseline_value`); `GATE-5` attachment-cue check (raises **`MissingPromisedAttachmentError` `HTTP 422`** if send attempted without attachment); `GATE-6` external cloud-URL ACL check (`unshared_cloud_link_warning = True`); `GATE-7` `mixed_domain_warning = True` blast-radius split; `<= 1` `SYS2_SAFETY_REPAIR` call else `DRAFT_GENERATION_FAILED`.
+3. **3-Engine Flywheel (`PROC-C08`):** Updates Stage-1 `HMAC`/`@domain` rules, Stage-2 `mo2_contrastive_profiles`, and Stage-4 cohort-partitioned style + scalar `DQ1`.

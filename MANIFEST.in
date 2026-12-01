@@ -1,0 +1,5 @@
+include pyproject.toml
+recursive-include mail_organizer_v1 py.typed entitlements.json
+recursive-include mail_organizer_v1/locales *.json
+recursive-include mail_organizer_v1/surfaces/templates *.html
+global-exclude __pycache__ *.py[cod] *.pyo

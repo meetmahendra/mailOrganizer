@@ -1,0 +1,54 @@
+# MailOrganizer (`mail_organizer_v1`) — Developer-Ready Context-Sliced Execution Manifest (`v1.3`)
+
+```text
+Document ID          : DEV-READY-MANIFEST-MAIL-ORGANIZER-V1
+Version              : 1.3.1 (Workspace & release100-core v3.0.32 Exact API Alignment)
+Date                 : 2026-12-01
+Author               : Mahendra GURAV
+Directory            : d:\MailOrganizer_V2\DeveloperReady\
+E2E Journey Suite    : d:\MailOrganizer_V2\e2e_journeys\ (11 Modules, 82 Journeys)
+Target Host          : release100-core (v3.0.32 — Unmodified; Option B platform_ext Isolation)
+Execution Rule       : Load ONLY the listed active files for each Coding Pass (Strict Context Isolation)
+```
+
+---
+
+## Document Control & Revision History
+
+| Version | Date | Summary |
+| :--- | :--- | :--- |
+| **`1.3.1`** | 2026-12-01 | Aligned to `d:\MailOrganizer_V2\` paths & `release100-core v3.0.32` exact APIs: `middleware.tenant_context.{tenant_scope, sync_tenant_scope}` + `db.tenant_provisioner.get_tenant_session`, `outbox.queue.get_platform_outbox` + `get_outbox_transmitter()`, `AuditEngine.record_event`, `BaseApplication.get_workflow()`, `/admin/apps/mail-organizer/*`, Option-B `platform_ext/media_and_embedding_bridge.py`, and 100% `SHARED_01` enum/error parity across `e2e_journeys/01..11`. |
+| **`1.3.0`** | 2026-12-01 | Final literal & header polish: pinned `OAuthHealthStatus` (`UNLINKED \| LINKED \| TOKEN_EXPIRED \| REAUTH_REQUIRED`), `BreakGlassAuditEventType = "BREAK_GLASS_CONTINUITY_UNWRAP"`, `INTERNAL_EMAIL` `O1` subject reference-ID preservation (`:8090` `arc_id` parity), and synced `STEP_01`/`STEP_03A` header comments. |
+| **`1.2.0`** | 2026-12-01 | Froze `ThreadWorkflowState` (`PROC-D09`), `DraftMode`, `ConnectorAuthMode`, all `82`-journey hold/ratification enums, spoken self-correction, & `422` vs `403` parity. |
+| **`1.1.0`** | 2026-12-01 | Added `TenantVault`/`TenantKnowledgeDEK`, `JEV-01..04`, `6` `SYS1/SYS2` schemas, routes, Atlassian JWT, & `run_sent_mail_replay.py`. |
+| **`1.0.0`** | 2026-12-01 | Initial context-sliced 14-document DeveloperReady suite. |
+
+---
+
+## 1. Exact Context-Loading Matrix Per Coding Pass (`Strict Context Isolation`)
+
+| Pass & User Step | Exact Active `DeveloperReady/` Docs to Load | Target Python Modules Written | Verification Gate Before Next Pass |
+| :--- | :--- | :--- | :--- |
+| **Pass 1**<br>*(Step 1: DB Creation & Contracts)* | • `00_shared/SHARED_01_ENUMS_IDENTIFIERS_AND_ERROR_CODES_v1.3.md`<br>• `00_shared/SHARED_02_CORE_DTO_ENVELOPES_AND_CLOCK_v1.2.md`<br>• `00_shared/SHARED_03_PLATFORM_EXT_PORTS_AND_CORE_REUSE_v1.1.md`<br>• `01_db_creation/STEP_01_DATABASE_DDL_AND_CRYPTO_SPEC_v1.2.md` | `contracts/{enums,errors,envelopes,privacy,clock,ports}.py`, `platform_ext/vault_cipher.py`, `storage/{tenant_models,vault_models,migrations}.py` | DDL creates `6` shared + `26` vault SQLite tables + `:memory:` `FTS5`; `TenantVault`/`TenantKnowledgeDEK` + `AAD` swap tests; `Mode A/B` key checks. |
+| **Pass 2**<br>*(Step 2: DB Services & RAM RRF)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `02_db_services/STEP_02_DATABASE_SERVICES_POOL_AND_RRF_SPEC_v1.3.md` | `platform_ext/{vault_pool,inbound_queue,tenant_ref_service}.py`, `storage/{ram_search_index,repositories}.py` | `vault.db` `0` plaintext; `self_aliases` excluded; `BREAK_GLASS_CONTINUITY_UNWRAP` + `422` vs `403` handover; 4-Way RRF `< 5ms`; atomic `ETag` `409`. |
+| **Pass 3A**<br>*(Step 3: Omnichannel & Doc Adapters)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `03_adapters/STEP_03A_OMNICHANNEL_AND_DOCUMENT_ADAPTERS_v1.2.md` | `platform_ext/{wa_coex_ingress,media_and_embedding_bridge}.py`, `adapters/{gmail_adapter,calendar_adapter,whatsapp_adapter,whatsapp_zip_parser,transcript_ram_webhooks,attachment_math_ocr,org_directory_sync,embedding_adapter}.py` | Gmail (`Send-As`, `Drafts`, `TOKEN_EXPIRED`/`REAUTH_REQUIRED`), WA `v21` + `6m` Coex/zip, RAM audio zeroing (`0` disk bytes), `sum==total` visual crop, `0` SDK embedding fallback. |
+| **Pass 3B**<br>*(Step 3: External App Adapters)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `03_adapters/STEP_03B_EXTERNAL_ENTERPRISE_APP_ADAPTERS_v1.2.md` | `platform_ext/oauth_webhook_broker.py`, `adapters/{pm_tracker_adapter,crm_context_adapter,cloud_drive_resolver,knowledge_wiki_sync}.py` | `USER_OAUTH` + `SERVICE_PAT`, HMAC + Atlassian JWT, `Jira/Linear` sync, `CRM` `Bcc:/PERSONAL` `422` block, `Drive` `403` + PDF export + ACL, `3.5s` breaker. |
+| **Pass 4A**<br>*(Step 4: Pure Normalizer & Identity Algos)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2`<br>• `04_core_algorithms/STEP_04A_NORMALIZATION_AND_IDENTITY_ALGORITHMS_v1.1.md` | `normalizers/{quote_stripper,quote_chain_segmenter,spoken_normalizer,chat_bundler,claim_fingerprint,contact_continuity}.py` | `100%` pure tests (`0` I/O): Path A/B quotes, spoken self-correction retraction & dates, burst disentangler, 3-signal quarantine, `PENDING_CONTACT_DISAMBIGUATION`. |
+| **Pass 4B**<br>*(Step 4: Pure Graph, FSM & Policy Algos)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2`<br>• `04_core_algorithms/STEP_04B_GRAPH_STATE_MACHINE_AND_POLICY_ALGORITHMS_v1.3.md` | `domain/{semantic_atom_graph,situation_lineage,multi_actor_stance,managerial_oversight,occasion_engine,bitemporal_facts,commitment_machine,gap_one_tap_chase,decay_condenser,thread_state_machine}.py` | `100%` pure FSM tests: `CNT/REV`, `AMBIGUOUS_DUPLICATE_OR_NEW`, `UNVERIFIED_THIRD_PARTY_REVOCATION`, `UNAUTHORIZED_PENDING_RATIFICATION`, `INTERNAL_EMAIL` ref-ID subject, `ThreadWorkflowState`. |
+| **Pass 4C**<br>*(Step 4: Tri-Engine, Boot & Safety Algos)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `04_core_algorithms/STEP_04C_TRI_ENGINE_SANDWICH_BOOT_AND_SAFETY_ALGORITHMS_v1.2.md` | `cognition/{header_gate,jev_question_specs,context_packer,llm_schema_adapter,tri_engine_router,cold_start_profiler,dormant_hydrator,context_synthesizer}.py`, `drafting/{bayesian_style,voice_gist_composer,cascade_composer,occasion_composer,action_splitter,safety_verifier}.py` | `Bcc:` lock, `JEV-01..04`, `6` `SYS1/SYS2` schemas, `TRIAGED_PENDING_DEEP_SYNTHESIS`, cross-channel dormancy, cohort isolation, `OWNER_WORDS_TALKING_POINTS`, `DQ2/4/5`. |
+| **Pass 5A**<br>*(Step 5: Mobile, Vocal, Webhooks & WA UI)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `05_ui_algorithms/STEP_05A_MOBILE_VOCAL_PACING_AND_WHATSAPP_UI_ALGORITHMS_v1.2.md` | `domain/pacing_and_breaker.py`, `surfaces/{mobile_card_routes,vocal_brief_surface,whatsapp_surface}.py`, `surfaces/templates/{mobile_card,vocal_brief}.html` | `<500ms` VAD barge-in & readback, `HIGH_DELTA_ROLLUP`, `allow_reply_all`, `unshared_cloud_link_warning`, `AMOUNT_MISMATCH_HOLD`, `ETag 409`, `422` attachment gate. |
+| **Pass 5B**<br>*(Step 5: Desktop, Admin, MCP & i18n Algos)* | • `00_shared/SHARED_01_*_v1.3` & `SHARED_02_*_v1.2` & `SHARED_03_*_v1.1`<br>• `05_ui_algorithms/STEP_05B_DESKTOP_ADMIN_MCP_AND_I18N_UI_ALGORITHMS_v1.2.md` | `entitlements.json`, `locales/en_US.json`, `surfaces/{desktop_and_admin_routes,connector_routes,cqrs_mcp_tools}.py`, `surfaces/templates/{desktop_workspace,admin_console,connectors}.html` | `/api/threads/{id}/{stage,approve,undo,export,relook-or-inject}`, Tier-1 ops, Tier-3 `Mode B` (`422` vs `403`), `UI-GUARD`, `11` MCP tools. |
+| **Pass 6**<br>*(Step 6: Thin Wiring, Replay CLI & 82-JRN QA)* | • `00_shared/SHARED_03_*_v1.1`<br>• `06_wiring_and_qa_manifest/STEP_06_ORCHESTRATOR_PACKAGING_AND_QA_GATE_v1.2.md`<br>• *(For QA tests only)* `e2e_journeys/01..11` | `pyproject.toml`, `MANIFEST.in`, `config.py`, `plugin.py`, `orchestrator/*`, `tests/{unit,contract,journeys}/*`, `tests/simulator/{test_sos_scorecard_8090,run_sent_mail_replay}.py` | AST DAG check, `mypy --strict`, `get_workflow()`/`get_outbox_transmitter()`, `INTERNAL_EMAIL` `O1` reply correlation, `run_sent_mail_replay.py`, **`82 / 82` E2E Journeys PASS**, `:8090` `ProductScorecard` PASS. |
+
+---
+
+## 2. Strict 6-Level Dependency DAG (`Enforced via test_ast_boundaries.py`)
+
+```text
+Level 0 : contracts/
+Level 1 : platform_ext/  (Option-B Core-Candidate Primitives; zero mail domain logic)
+Level 2 : storage/ , normalizers/ , domain/  (normalizers/ & domain/ have ZERO I/O!)
+Level 3 : cognition/ , drafting/
+Level 4 : adapters/
+Level 5 : orchestrator/ , surfaces/ , plugin.py
+```

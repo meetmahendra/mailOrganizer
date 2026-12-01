@@ -1,0 +1,532 @@
+# Copyright 2026 Mahendra GURAV
+# Licensed under the Apache License, Version 2.0
+
+"""Canonical frozen Pydantic v2 DTO envelopes (`SHARED_02` v1.2 & `SHARED_03` v1.1)."""
+
+from __future__ import annotations
+
+import base64
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+
+from mail_organizer_v1.contracts.enums import (
+    AtomKind,
+    AttachmentSourceKind,
+    BallInCourt,
+    ChannelKind,
+    ColdSubkind,
+    CommitmentDirection,
+    CommitmentStatus,
+    ComplexityMode,
+    ConnectorAuthMode,
+    DeadlineType,
+    DekScope,
+    DpdpConsentMode,
+    DraftDispatchMode,
+    DraftMode,
+    DraftStatus,
+    EpistemicStatus,
+    EventDirection,
+    EvidenceTier,
+    ExternalCategory,
+    ExternalProviderKey,
+    FactVolatility,
+    MaxCommitmentTitleWords,
+    MemoryTier,
+    OAuthHealthStatus,
+    Polarity,
+    QueueJobKind,
+    QueueJobStatus,
+    RecipientAction,
+    RecipientRole,
+    SovereigntyMode,
+    StaffChaseChannel,
+    StanceProvenance,
+    ThreadWorkflowState,
+    UiZone,
+    UrgencyTier,
+)
+
+# ============================================================================
+# SHARED_02 § 3: Normalized Ingress, Quote & Attachment DTOs
+# ============================================================================
+
+
+class AttachmentMetaDto(BaseModel):
+    """Normalized attachment & math/OCR verification metadata (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    vault_file_id: str
+    sha256_hash: str
+    source_kind: AttachmentSourceKind
+    filename: str
+    mime_type: str
+    byte_size: int
+    cloud_url: str | None = None
+    ocr_confidence: float
+    alignment_confidence: float
+    arithmetic_verified: bool
+    is_password_protected: bool
+    is_blocked_extension: bool
+    table_row_count: int
+    extracted_summary: str
+    visual_crop_png_bytes: bytes | None = None
+
+    @field_validator("visual_crop_png_bytes", mode="before")
+    @classmethod
+    def _decode_visual_crop_png_bytes(cls, v: object) -> object:
+        if isinstance(v, str) and v.startswith("b64:"):
+            return base64.b64decode(v[4:].encode("ascii"))
+        return v
+
+    @field_serializer("visual_crop_png_bytes", when_used="json")
+    def _serialize_visual_crop_png_bytes(self, v: bytes | None) -> str | None:
+        if v is None:
+            return None
+        return "b64:" + base64.b64encode(v).decode("ascii")
+
+
+class RawIngressEnvelope(BaseModel):
+    """Canonical omnichannel raw ingress envelope (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tenant_id: str
+    user_id: int
+    channel: ChannelKind
+    external_msg_id: str
+    external_thread_id: str
+    direction: EventDirection
+    sender_handle: str
+    sender_display_name: str
+    to_handles: tuple[str, ...]
+    cc_handles: tuple[str, ...]
+    bcc_detected: bool
+    reply_to_handle: str | None = None
+    in_reply_to_msg_id: str | None = None
+    headers_map: dict[str, str]
+    spf_dkim_status: str
+    subject: str
+    body_text: str
+    occurred_at_utc: datetime
+    attachments: tuple[AttachmentMetaDto, ...] = ()
+
+
+class HistoricalQuoteSegment(BaseModel):
+    """Recovered prior-turn quote segment (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    turn_index: int
+    speaker_handle: str | None = None
+    speaker_name: str | None = None
+    quoted_timestamp_raw: str | None = None
+    body_clean: str
+    provenance: StanceProvenance = StanceProvenance.QUOTED_UNVERIFIED
+
+
+class QuoteStripResult(BaseModel):
+    """Deterministic quote-stripping & root-claim hash output (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    authored_body_clean: str
+    boilerplate_weight: float
+    recovered_prior_segments: tuple[HistoricalQuoteSegment, ...]
+    root_claim_hash: str
+    is_pure_forward: bool
+
+
+class CanonicalQuantitySpan(BaseModel):
+    """Extracted quantity/currency span (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    raw_span: str
+    numeric_value: float
+    currency_or_unit: str | None = None
+    char_start: int
+    char_end: int
+
+
+class CanonicalDateSpan(BaseModel):
+    """Extracted and timezone-resolved date/time span (`SHARED_02` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    raw_span: str
+    resolved_utc: datetime
+    local_tz: str
+    is_time_defaulted_17h: bool
+
+
+# ============================================================================
+# SHARED_02 § 4: Semantic Atom, Graph, Fact, Commitment & Search DTOs
+# ============================================================================
+
+
+class SemanticAtomDto(BaseModel):
+    """Atomic bi-temporal semantic claim (`SHARED_02` § 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    atom_id: str
+    project_id: str | None = None
+    situation_id: str | None = None
+    source_event_id: str
+    speaker_contact_id: str | None = None
+    dek_scope: DekScope
+    atom_kind: AtomKind
+    polarity: Polarity
+    epistemic_status: EpistemicStatus
+    volatility_class: FactVolatility
+    freshness_ttl_hours: int | None = None
+    memory_tier: MemoryTier
+    activation_score: float
+    entity_slot_key: str
+    cnt_baseline_value: str | None = None
+    rev_current_value: str
+    citation_prose_atom: str
+    evidence_quote_span: str
+    believed_by_contact_ids: tuple[str, ...] = ()
+    valid_from_utc: datetime
+    valid_until_utc: datetime | None = None
+
+
+class CntRevDiffRow(BaseModel):
+    """Baseline vs revised comparison row (`SHARED_02` § 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    slot_label: str
+    cnt_baseline: str
+    rev_current: str
+    delta_summary: str
+    source_citation: str
+
+
+class HybridSearchHit(BaseModel):
+    """RRF-fused RAM FTS5 + dense vector hit (`SHARED_02` § 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    item_id: str
+    item_kind: str
+    evidence_tier: EvidenceTier
+    situation_id: str | None = None
+    rrf_score: float
+    title_text: str
+    snippet_text: str
+    valid_from_utc: datetime
+    is_stale_volatile: bool
+    is_stale_wiki: bool
+
+
+class CommitmentDto(BaseModel):
+    """Actionable ledger commitment (`SHARED_02` § 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    commitment_id: str
+    atom_id: str
+    situation_id: str | None = None
+    project_id: str | None = None
+    thread_id: str | None = None
+    dek_scope: DekScope
+    direction: CommitmentDirection
+    counterparty_contact_id: str | None = None
+    delegate_contact_id: str | None = None
+    creditor_contact_id: str | None = None
+    sponsor_user_id: int | None = None
+    status: CommitmentStatus
+    polarity: Polarity
+    deadline_type: DeadlineType
+    prerequisite_commitment_id: str | None = None
+    due_offset_workdays: int | None = None
+    counterparty_tz: str
+    due_at_utc: datetime | None = None
+    title_short: str
+    evidence_quote: str
+    resolved_by_channel: str | None = None
+
+    @field_validator("title_short")
+    @classmethod
+    def _validate_title_word_budget(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("title_short must not be empty.")
+        word_count = len(cleaned.split())
+        if word_count > MaxCommitmentTitleWords:
+            raise ValueError(
+                f"title_short must contain at most {MaxCommitmentTitleWords} words "
+                f"(got {word_count})."
+            )
+        return cleaned
+
+
+class RevocationChecklistItem(BaseModel):
+    """Checklist item surfaced on revocation confirmation (`SHARED_02` § 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    commitment_id: str
+    title_short: str
+    recommended_action: Literal["CANCEL", "KEEP_OPEN"]
+    owner_selected_keep: bool | None = None
+
+
+# ============================================================================
+# SHARED_02 § 5: Tri-Engine Cognition, Gap, Drafting & Surface Card DTOs
+# ============================================================================
+
+
+class JevTriageResult(BaseModel):
+    """System-1 Jev multi-head triage decision (`SHARED_02` § 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    recipient_role: RecipientRole
+    recipient_action: RecipientAction
+    urgency_tier: UrgencyTier
+    dek_scope: DekScope
+    cold_subkind: ColdSubkind
+    tone_flag: str
+    min_confidence: float
+    min_top2_margin: float
+    escalate_to_sys2: bool
+    short_circuit_sys2: bool
+
+
+class RedactedStaffAskSpec(BaseModel):
+    """Redacted 1-tap staff delegate question specification (`SHARED_02` § 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    chase_id: str
+    barrier_group_id: str | None = None
+    delegate_contact_id: str
+    delivery_channel: StaffChaseChannel
+    redacted_question_1line: str
+    forbidden_terms_stripped: tuple[str, ...]
+    sla_cutoff_utc: datetime
+
+
+class VoiceGistPill(BaseModel):
+    """Toggleable clause pill for voice-preserving draft assembly (`SHARED_02` § 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    pill_id: str
+    label_short: str
+    clause_directive: str
+    enabled: bool = True
+
+
+class StagedDraftDto(BaseModel):
+    """Versioned staged outbound reply draft (`SHARED_02` § 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    draft_id: str
+    thread_id: str
+    draft_version: int
+    status: DraftStatus
+    draft_mode: DraftMode
+    dispatch_mode: DraftDispatchMode
+    to_handles: tuple[str, ...]
+    cc_handles: tuple[str, ...]
+    subject: str
+    body_text: str
+    voice_gist_pills: tuple[VoiceGistPill, ...]
+    track_changes_html_tokens: tuple[dict[str, str], ...]
+    readback_chips: tuple[dict[str, str], ...]
+    attached_vault_ids: tuple[str, ...]
+    mixed_domain_warning: bool
+    unshared_cloud_link_warning: bool
+    unshared_drive_urls: tuple[str, ...]
+    send_after_utc: datetime | None = None
+
+
+class DecisionCardViewModel(BaseModel):
+    """Surface decision card view model (`SHARED_02` § 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    thread_id: str
+    situation_id: str | None = None
+    ui_zone: UiZone
+    workflow_state: ThreadWorkflowState
+    urgency_tier: UrgencyTier
+    complexity_mode: ComplexityMode
+    is_bcc_recipient: bool
+    allow_reply_all: bool
+    allow_one_tap_approve: bool
+    ball_in_court: BallInCourt
+    loss_aversion_banner: str | None = None
+    crm_context_strip: str | None = None
+    cnt_rev_rows: tuple[CntRevDiffRow, ...]
+    gap_items: tuple[dict[str, str], ...]
+    one_tap_staff_asks: tuple[RedactedStaffAskSpec, ...]
+    revocation_checklist: tuple[RevocationChecklistItem, ...]
+    staged_draft: StagedDraftDto | None = None
+
+
+# ============================================================================
+# SHARED_03 §§ 2–3: Horizontal & Adapter Port Boundary DTOs
+# ============================================================================
+
+
+class ClaimedQueueJob(BaseModel):
+    """Leased durable inbound queue item (`SHARED_03` § 2 & `STEP_01` Table 2)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    job_id: str
+    tenant_id: str
+    user_id: int
+    job_kind: QueueJobKind
+    status: QueueJobStatus
+    priority: int = 5
+    attempt_count: int = 1
+    idempotency_hmac: str = ""
+    payload_json: str
+    next_run_utc: datetime | None = None
+    lease_expires_utc: datetime | None = None
+    created_at_utc: datetime | None = None
+
+
+class OrgMemberRecord(BaseModel):
+    """Tenant directory entry (`SHARED_03` § 2 & `STEP_01` Shared Table 1)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    entry_id: str
+    tenant_id: str
+    email_norm: str
+    phone_e164: str | None = None
+    full_name: str
+    role_title: str
+    department: str
+    reports_to_email: str | None = None
+    authority_cap_inr: int = 0
+    can_sign_external: bool = False
+    backup_email: str | None = None
+    default_tz: str = "Asia/Kolkata"
+    leave_windows_json: str = "[]"
+    source_system: str = "CSV"
+    updated_at_utc: datetime | None = None
+
+
+class FestivalRecord(BaseModel):
+    """Tenant holiday/festival entry (`SHARED_03` § 2 & `STEP_01` Shared Table 2)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cal_id: str
+    tenant_id: str
+    cal_date: date
+    region_code: str = "ALL"
+    occasion_name: str
+    is_company_holiday: bool = True
+    enable_festival_wish: bool = False
+
+
+class TenantConnectorConfigDto(BaseModel):
+    """Decrypted tenant connector configuration (`SHARED_03` § 2 & `STEP_01` Shared Table 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    config_id: str
+    tenant_id: str
+    provider_key: ExternalProviderKey
+    category: ExternalCategory
+    base_url: str | None = None
+    auth_mode: ConnectorAuthMode
+    client_id: str | None = None
+    client_secret: str | None = None
+    webhook_secret: str | None = None
+    allow_shared_system1: bool = True
+    sovereignty_mode: SovereigntyMode = SovereigntyMode.PLATFORM_MANAGED
+    sync_policy_json: str = "{}"
+    is_enabled: bool = True
+
+
+class KnowledgeChunkDto(BaseModel):
+    """Shared K1 wiki/SOP chunk (`SHARED_03` § 2 & `STEP_01` Shared Table 4)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    chunk_id: str
+    tenant_id: str
+    provider_key: ExternalProviderKey
+    external_doc_id: str
+    allowed_depts: tuple[str, ...] = ("*",)
+    allowed_roles: tuple[str, ...] = ("*",)
+    is_archived_or_draft: bool = False
+    doc_title: str
+    doc_url: str
+    chunk_text: str
+    embedding_bytes: bytes = b""
+    doc_updated_at_utc: datetime
+    synced_at_utc: datetime
+
+
+class TelemetryCountersDto(BaseModel):
+    """Zero-plaintext admin telemetry counters (`SHARED_03` § 2 & `STEP_01` Shared Table 5)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    oauth_status: OAuthHealthStatus = OAuthHealthStatus.UNLINKED
+    wa_coex_status: OAuthHealthStatus = OAuthHealthStatus.UNLINKED
+    connector_health_json: str = "{}"
+    bootstrap_state: str = "PENDING"
+    last_poll_utc: datetime | None = None
+    triaged_7d_count: int = 0
+    action_queue_count: int = 0
+    overdue_count: int = 0
+    llm_cost_7d_usd: float = 0.0
+    median_dq1: float | None = None
+    dpdp_consent_mode: DpdpConsentMode = DpdpConsentMode.ALL_PARTY_CONSENT
+
+
+class TranscriptResultDto(BaseModel):
+    """RAM-only ephemeral audio transcription output (`SHARED_03` § 3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    transcript_text: str
+    language_code: str = "en"
+    duration_seconds: float = 0.0
+    confidence: float = 1.0
+    speaker_segments: tuple[dict[str, str], ...] = ()
+    ram_buffer_zeroed: bool = True
+
+
+__all__ = [
+    "AttachmentMetaDto",
+    "RawIngressEnvelope",
+    "HistoricalQuoteSegment",
+    "QuoteStripResult",
+    "CanonicalQuantitySpan",
+    "CanonicalDateSpan",
+    "SemanticAtomDto",
+    "CntRevDiffRow",
+    "HybridSearchHit",
+    "CommitmentDto",
+    "RevocationChecklistItem",
+    "JevTriageResult",
+    "RedactedStaffAskSpec",
+    "VoiceGistPill",
+    "StagedDraftDto",
+    "DecisionCardViewModel",
+    "ClaimedQueueJob",
+    "OrgMemberRecord",
+    "FestivalRecord",
+    "TenantConnectorConfigDto",
+    "KnowledgeChunkDto",
+    "TelemetryCountersDto",
+    "TranscriptResultDto",
+]
