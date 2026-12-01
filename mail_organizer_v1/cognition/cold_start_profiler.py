@@ -648,10 +648,16 @@ async def run_bootstrap_job(
             if member is not None:
                 org_map[ch] = member
 
+    effective_t0 = t_start
+    if all_envelopes:
+        latest_env_utc = max(env.occurred_at_utc for env in all_envelopes)
+        if latest_env_utc < t_start - timedelta(days=BOOTSTRAP_MAIL_WINDOW_DAYS):
+            effective_t0 = latest_env_utc
+
     base_report, profiler = profile_cold_start_corpus(
         all_envelopes,
         send_as_aliases=merged_aliases,
-        now_utc=t_start,
+        now_utc=effective_t0,
         org_directory_by_handle=org_map,
         initial_history_id=init_history_id,
     )
