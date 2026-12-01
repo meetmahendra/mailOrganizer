@@ -238,19 +238,6 @@ class MailOrganizerSettings(BaseSettings):
         default=True,
         description="Whether on_startup()/start_poller() launches background asyncio daemon tasks.",
     )
-    auto_link_email: str = Field(
-        default="",
-        description="Optional mailbox address to auto-link on startup for headless/simulator runs.",
-    )
-    auto_link_access_token: str = Field(
-        default="",
-        description="Optional OAuth/simulator bearer token paired with auto_link_email.",
-    )
-    auto_link_user_id: int = Field(
-        default=1,
-        ge=1,
-        description="Target user_id for optional startup auto_link_email provisioning.",
-    )
 
     @field_validator("platform_master_key_hex")
     @classmethod

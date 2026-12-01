@@ -201,6 +201,17 @@ def resolve_principal_user_id(ctx: SecurityContext) -> int:
         uid = int(match.group("uid"))
         if uid > 0:
             return uid
+    try:
+        from core_platform.app.identity.service import get_user_identity_service
+
+        user = get_user_identity_service().find_user_for_auth(
+            raw,
+            tenant_id=(ctx.tenant_id or "").strip() or None,
+        )
+        if user is not None and getattr(user, "id", None) is not None and int(user.id) > 0:
+            return int(user.id)
+    except Exception:
+        pass
     digest = hashlib.sha256(f"mo2_uid|{raw}".encode("utf-8")).hexdigest()
     return (int(digest[:8], 16) % 900_000_000) + 10_000_000
 

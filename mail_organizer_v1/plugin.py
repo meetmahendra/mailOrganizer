@@ -562,36 +562,6 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             return None
         return "RUNNING" if self._poller_active else "STOPPED"
 
-    async def _maybe_auto_link_configured_account(self) -> None:
-        """Provision & enqueue BOOTSTRAP on startup if `MO2_AUTO_LINK_EMAIL` is set."""
-        cfg = self._container.settings
-        email_addr = cfg.auto_link_email.strip().lower()
-        if not email_addr:
-            return
-        details: dict[str, Any] = {
-            "tenant_id": cfg.default_tenant_id,
-            "email": email_addr,
-        }
-        if cfg.auto_link_access_token.strip():
-            details["access_token"] = cfg.auto_link_access_token.strip()
-        try:
-            await self.on_account_linked(
-                user_id=cfg.auto_link_user_id,
-                provider="google_drive",
-                details=details,
-            )
-            logger.info(
-                "[MailOrganizerApplication] Auto-linked mailbox '%s' for user_id=%d",
-                email_addr,
-                cfg.auto_link_user_id,
-            )
-        except Exception as exc:
-            logger.warning(
-                "[MailOrganizerApplication] Startup auto-link failed for '%s': %s",
-                email_addr,
-                exc,
-            )
-
     def start_poller(self) -> bool:
         """Start background worker, poller, undo-hold sweeper & `02:00` maintenance tasks."""
         self._prune_finished_tasks()
@@ -604,13 +574,6 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             loop = None
 
         if loop is not None and self._container.settings.enable_background_daemons and not self._bg_tasks:
-            if self._container.settings.auto_link_email.strip():
-                self._bg_tasks.append(
-                    loop.create_task(
-                        self._maybe_auto_link_configured_account(),
-                        name="mo2_startup_auto_link",
-                    )
-                )
             self._bg_tasks.extend(
                 [
                     loop.create_task(
