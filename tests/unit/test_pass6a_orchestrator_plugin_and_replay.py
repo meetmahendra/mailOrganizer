@@ -880,3 +880,43 @@ async def test_sent_mail_replay_programmatic_jsonl_mbox_and_cli_self_test(
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["style_converged"] is True
     assert saved["outbound_network_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ops_daemons_mail_poller_manager_compat_bridge(
+    tmp_path: Path,
+) -> None:
+    """Verify `ops_control_plane` `/ops/daemons` `MailPollerManager` compatibility bridge."""
+    settings = MailOrganizerSettings(
+        vaults_root_dir=tmp_path / "vaults_mgr",
+        enable_background_daemons=False,
+        poller_interval_seconds=15.0,
+    )
+    app = MailOrganizerApplication(settings=settings)
+    try:
+        from apps.mail_organizer.services.poller_manager import MailPollerManager
+
+        MailPollerManager.reset_instance()
+        mgr = MailPollerManager.get_instance()
+
+        st0 = mgr.get_status()
+        assert st0["is_running"] is False
+        assert st0["status"] == "STOPPED"
+        assert mgr._worker.poll_interval == 15
+
+        assert mgr.start(poll_interval_seconds=20) is True
+        st1 = mgr.get_status()
+        assert st1["is_running"] is True
+        assert st1["status"] == "RUNNING"
+        assert st1["poll_interval_seconds"] == 20
+        assert mgr._worker.poll_interval == 20
+
+        assert mgr.toggle() is False
+        st2 = mgr.get_status()
+        assert st2["is_running"] is False
+        assert st2["sentinel_active"] is True
+
+        assert mgr.toggle() is True
+        assert mgr.is_running() is True
+    finally:
+        app.on_shutdown()

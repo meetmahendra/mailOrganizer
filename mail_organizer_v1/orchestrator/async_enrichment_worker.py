@@ -396,6 +396,11 @@ class AsyncEnrichmentWorker:
         self._batch_limit = max(1, int(batch_limit))
         self._poll_interval_seconds = max(0.05, float(poll_interval_seconds))
         self._stop_event = asyncio.Event()
+        self._jobs_processed = 0
+
+    @property
+    def jobs_processed(self) -> int:
+        return self._jobs_processed
 
     def _iter_vault_coords(self) -> list[tuple[str, int]]:
         coords: dict[tuple[str, int], None] = {}
@@ -433,6 +438,7 @@ class AsyncEnrichmentWorker:
                 try:
                     res = await self._execute_claimed_job(job)
                     await self._inbound_queue.mark_done(job.job_id)
+                    self._jobs_processed += 1
                     outcomes.append(
                         {
                             "job_id": job.job_id,

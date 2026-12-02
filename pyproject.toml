@@ -43,7 +43,8 @@ synthetic-org-simulator = { path = "../SyntheticOrgSimulatorv1", editable = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["mail_organizer_v1*"]
+namespaces = true
+include = ["mail_organizer_v1*", "apps.mail_organizer*"]
 
 [tool.setuptools.package-data]
 mail_organizer_v1 = [
@@ -51,6 +52,9 @@ mail_organizer_v1 = [
     "entitlements.json",
     "locales/*.json",
     "surfaces/templates/*.html",
+]
+"apps.mail_organizer" = [
+    "py.typed",
 ]
 
 [tool.pytest.ini_options]
@@ -65,7 +69,8 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 mypy_path = "."
-packages = ["mail_organizer_v1"]
+explicit_package_bases = true
+packages = ["mail_organizer_v1", "apps.mail_organizer"]
 
 [[tool.mypy.overrides]]
 module = [

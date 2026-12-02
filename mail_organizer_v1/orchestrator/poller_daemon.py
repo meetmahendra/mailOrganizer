@@ -129,6 +129,7 @@ class PollerDaemon:
         self._stop_event = asyncio.Event()
         self._is_running = False
         self._cycles_completed = 0
+        self._enqueued_deltas_total = 0
 
     @property
     def is_running(self) -> bool:
@@ -137,6 +138,17 @@ class PollerDaemon:
     @property
     def cycles_completed(self) -> int:
         return self._cycles_completed
+
+    @property
+    def enqueued_deltas_total(self) -> int:
+        return self._enqueued_deltas_total
+
+    @property
+    def poll_interval_seconds(self) -> float:
+        return self._poll_interval_seconds
+
+    def set_poll_interval_seconds(self, value: float) -> None:
+        self._poll_interval_seconds = max(0.1, float(value))
 
     def _iter_vault_coords(self) -> list[tuple[str, int]]:
         coords: dict[tuple[str, int], None] = {}
@@ -662,6 +674,7 @@ class PollerDaemon:
                 )
 
         self._cycles_completed += 1
+        self._enqueued_deltas_total += enqueued_total
         return {
             "enqueued_deltas": enqueued_total,
             "superseded_drafts": superseded_total,

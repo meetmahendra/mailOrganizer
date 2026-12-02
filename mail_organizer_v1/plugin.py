@@ -16,7 +16,9 @@ import asyncio
 from collections.abc import Callable, Mapping
 import json
 import logging
-from typing import Any
+from pathlib import Path
+import sys
+from typing import Any, ClassVar
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse
@@ -77,6 +79,29 @@ from mail_organizer_v1.surfaces.whatsapp_surface import (
 )
 
 logger = logging.getLogger("mail_organizer_v1.plugin")
+
+
+def _ensure_compat_apps_namespace_path() -> None:
+    """Ensure `apps.mail_organizer` resolves to this V2 distribution even alongside editable monorepos."""
+    compat_apps_dir = Path(__file__).resolve().parents[1] / "apps"
+    if not (compat_apps_dir / "mail_organizer").is_dir():
+        return
+    try:
+        import apps as apps_pkg
+    except ImportError:
+        return
+    pkg_path = getattr(apps_pkg, "__path__", None)
+    target = str(compat_apps_dir)
+    if pkg_path is not None and target not in pkg_path:
+        pkg_path.insert(0, target)
+        for mod_key in [
+            k
+            for k in list(sys.modules)
+            if k == "apps.mail_organizer" or k.startswith("apps.mail_organizer.")
+        ]:
+            existing_file = getattr(sys.modules.get(mod_key), "__file__", None) or ""
+            if target not in existing_file:
+                sys.modules.pop(mod_key, None)
 
 
 class _MailOrganizerWhatsAppDispatchBridge:
@@ -175,6 +200,11 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
     ]
     dashboard_url: str = "/admin/apps/mail-organizer/workspace"
     has_poller: bool = True
+    _active_instance: ClassVar["MailOrganizerApplication | None"] = None
+
+    @classmethod
+    def get_active_instance(cls) -> "MailOrganizerApplication | None":
+        return cls._active_instance
 
     def __init__(
         self,
@@ -337,6 +367,9 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         self._wa_bridge = _MailOrganizerWhatsAppDispatchBridge(self._container)
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._poller_active: bool = False
+        self._manual_stop_requested: bool = False
+        type(self)._active_instance = self
+        _ensure_compat_apps_namespace_path()
 
     @property
     def container(self) -> MailOrganizerContainer:
@@ -562,9 +595,30 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             return None
         return "RUNNING" if self._poller_active else "STOPPED"
 
-    def start_poller(self) -> bool:
+    def get_poller_telemetry(self) -> dict[str, Any]:
+        """Return live V2 poller & enrichment telemetry for `/ops/daemons`."""
+        self._prune_finished_tasks()
+        running = bool(self._poller_active)
+        interval_sec = max(
+            1, int(round(self._container.poller_daemon.poll_interval_seconds))
+        )
+        processed = (
+            self._container.enrichment_worker.jobs_processed
+            + self._container.poller_daemon.enqueued_deltas_total
+        )
+        return {
+            "is_running": running,
+            "status": "RUNNING" if running else "STOPPED",
+            "cycles_completed": self._container.poller_daemon.cycles_completed,
+            "emails_processed": processed,
+            "sentinel_active": bool(self._manual_stop_requested and not running),
+            "poll_interval_seconds": interval_sec,
+        }
+
+    def start_poller(self, *, force: bool = False) -> bool:
         """Start background worker, poller, undo-hold sweeper & `02:00` maintenance tasks."""
         self._prune_finished_tasks()
+        self._manual_stop_requested = False
         if self._poller_active and self._bg_tasks:
             return True
         self._poller_active = True
@@ -573,7 +627,11 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         except RuntimeError:
             loop = None
 
-        if loop is not None and self._container.settings.enable_background_daemons and not self._bg_tasks:
+        if (
+            loop is not None
+            and (self._container.settings.enable_background_daemons or force)
+            and not self._bg_tasks
+        ):
             self._bg_tasks.extend(
                 [
                     loop.create_task(
@@ -596,9 +654,11 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             )
         return True
 
-    def stop_poller(self) -> bool:
+    def stop_poller(self, *, manual: bool = False) -> bool:
         """Signal all background tasks to halt."""
         self._poller_active = False
+        if manual:
+            self._manual_stop_requested = True
         self._container.enrichment_worker.stop()
         self._container.poller_daemon.stop()
         self._container.undo_coordinator.stop()
@@ -609,11 +669,11 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         self._bg_tasks.clear()
         return True
 
-    def toggle_poller(self) -> tuple[bool, str]:
+    def toggle_poller(self, *, force: bool = False) -> tuple[bool, str]:
         if self._poller_active:
-            self.stop_poller()
+            self.stop_poller(manual=force)
             return False, "Mail Organizer background poller and enrichment daemons stopped."
-        self.start_poller()
+        self.start_poller(force=force)
         return True, "Mail Organizer background poller and enrichment daemons started."
 
     def _prune_finished_tasks(self) -> None:
