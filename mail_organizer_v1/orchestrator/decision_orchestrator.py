@@ -104,6 +104,7 @@ from mail_organizer_v1.domain.semantic_atom_graph import (
     CandidateAtomInput,
     mutate_slot_atoms,
 )
+from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import verify_outbound_draft_safety
 from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
 from mail_organizer_v1.orchestrator.async_enrichment_worker import AsyncEnrichmentWorker
@@ -325,7 +326,7 @@ class UserDecisionOrchestrator:
 
             profile = prof_repo.get_user_profile(user_id)
             owned_domains = profile.owned_domains if profile is not None else ()
-            owner_title = profile.current_title if profile else ""
+            self_aliases = profile.self_aliases if profile is not None else ()
             resolved_att = (
                 tuple(attached_vault_ids)
                 if attached_vault_ids is not None
@@ -338,6 +339,37 @@ class UserDecisionOrchestrator:
             )
             existing_draft_id = existing.draft_id if existing is not None else None
 
+        explicit_owner_name = ""
+        if self._tenant_service is not None:
+            for alias in self_aliases:
+                if "@" in alias:
+                    try:
+                        om = await self._tenant_service.lookup_org_member(clean_tid, alias)
+                        if om is not None and om.full_name.strip():
+                            explicit_owner_name = om.full_name.strip()
+                            break
+                    except Exception:
+                        pass
+        if not explicit_owner_name:
+            try:
+                from core_platform.app.identity.service import get_user_identity_service
+
+                p_user = get_user_identity_service().get_user_by_id(str(user_id))
+                if p_user is not None and getattr(p_user, "full_name", None):
+                    explicit_owner_name = str(p_user.full_name)
+            except Exception:
+                pass
+        owner_display_name = resolve_owner_display_name(
+            explicit_full_name=explicit_owner_name,
+            self_aliases=self_aliases,
+            current_title=profile.current_title if profile is not None else "",
+        )
+        atoms_ctx_xml = "\n".join(
+            f"<atom slot='{a.entity_slot_key}'>{a.rev_current_value}</atom>"
+            for a in active_atoms
+            if a.valid_until_utc is None
+        )
+
         # Compose & run 7-Gate Safety Verifier OUTSIDE write_lock so CloudDriveResolver never self-deadlocks
         composed = await compose_voice_gist_draft(
             thread_id=thread.thread_id,
@@ -346,7 +378,7 @@ class UserDecisionOrchestrator:
             cc_handles=resolved_cc,
             recipient_tiers=(rcpt_tier,),
             recipient_display_name=sender_name,
-            owner_display_name=owner_title,
+            owner_display_name=owner_display_name,
             raw_voice_gist=raw_voice_gist,
             pills=pills,
             is_bcc_recipient=thread.is_bcc_recipient,
@@ -354,6 +386,8 @@ class UserDecisionOrchestrator:
             channel=thread.channel,
             attached_vault_ids=resolved_att,
             inference_port=self._inference_port,
+            trusted_context_xml=atoms_ctx_xml,
+            require_sys2=(self._inference_port is not None),
             now_utc=now_utc,
             draft_id=existing_draft_id,
             draft_version=curr_ver + 1,

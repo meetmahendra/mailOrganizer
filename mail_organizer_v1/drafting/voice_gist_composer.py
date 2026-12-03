@@ -259,6 +259,7 @@ async def compose_voice_gist_draft(
     style_profiler: BayesianCohortStyleProfiler | None = None,
     inference_port: TriEngineInferencePort | None = None,
     trusted_context_xml: str = "",
+    require_sys2: bool = False,
     now_utc: datetime,
     speaker_tz: str = "Asia/Kolkata",
     draft_id: str | None = None,
@@ -315,40 +316,72 @@ async def compose_voice_gist_draft(
     sys2_split_tasks: tuple[str, ...] = ()
     covered_indices: tuple[int, ...] = tuple(range(len(sender_asks)))
 
-    body_text = ""
-    if inference_port is not None and not stepback_needed:
-        untrusted_payload = (
-            f"Subject: {reply_subject}\n"
-            f"EnabledOwnerClauses: {enabled_clauses}\n"
-            f"SenderAsks: {list(sender_asks)}\n"
-            f"TargetGreeting: {style.greeting_template} | TargetSignoff: {style.signoff_template}"
+    rendered_greeting = format_greeting_line(style.greeting_template, recipient_display_name)
+    rendered_signoff = (
+        ""
+        if style.signoff_template == "NONE" or not style.signoff_template.strip()
+        else (
+            f"{style.signoff_template}\n{owner_display_name}".strip()
+            if owner_display_name.strip()
+            else style.signoff_template
         )
-        try:
-            sys2_voice = await inference_port.run_structured_sys2(
-                call_id=f"sys2_voice_{thread_id}",
-                schema_cls=VoiceComposerLlmSchema,
-                temp=0.2,
-                max_in_tokens=4_000,
-                trusted_ctx=trusted_context_xml or f"Cohort={style.target_cohort.value}",
-                untrusted_data=untrusted_payload,
-            )
-            sys2_split_tasks = sys2_voice.split_internal_tasks
-            if sys2_voice.covered_ask_indices:
-                covered_indices = sys2_voice.covered_ask_indices
-            if sys2_voice.readback_chips:
-                chips = (*chips, *sys2_voice.readback_chips)
-            if sys2_voice.emotional_stepback:
-                stepback_needed = True
-                stepback_reason = "SYS2_EMOTIONAL_STEPBACK"
-            else:
-                body_text = sys2_voice.body_text.strip()
-                if sys2_voice.subject.strip():
-                    reply_subject = sys2_voice.subject.strip()
-        except PermissionError:
-            raise
-        except Exception:
-            body_text = ""
+    )
+    clean_rcpt_name = " ".join((recipient_display_name or "").strip().split())
+    first_tok = (
+        clean_rcpt_name.split("@", 1)[0].replace(".", " ").title().split()[0]
+        if (clean_rcpt_name and "@" in clean_rcpt_name and clean_rcpt_name.split("@", 1)[0].strip())
+        else (clean_rcpt_name.split()[0] if clean_rcpt_name else "")
+    )
 
+    body_text = ""
+    sys2_failed = False
+    if not stepback_needed:
+        if inference_port is not None:
+            untrusted_payload = (
+                f"Subject: {reply_subject}\n"
+                f"EnabledOwnerClauses: {enabled_clauses}\n"
+                f"SenderAsks: {list(sender_asks)}\n"
+                f"TargetGreeting: {rendered_greeting or 'NONE'} | TargetSignoff: {rendered_signoff or 'NONE'}"
+            )
+            try:
+                sys2_voice = await inference_port.run_structured_sys2(
+                    call_id=f"sys2_voice_{thread_id}",
+                    schema_cls=VoiceComposerLlmSchema,
+                    temp=0.2,
+                    max_in_tokens=4_000,
+                    trusted_ctx=trusted_context_xml or f"Cohort={style.target_cohort.value}",
+                    untrusted_data=untrusted_payload,
+                )
+                sys2_split_tasks = sys2_voice.split_internal_tasks
+                if sys2_voice.covered_ask_indices:
+                    covered_indices = sys2_voice.covered_ask_indices
+                if sys2_voice.readback_chips:
+                    chips = (*chips, *sys2_voice.readback_chips)
+                if sys2_voice.emotional_stepback:
+                    stepback_needed = True
+                    stepback_reason = "SYS2_EMOTIONAL_STEPBACK"
+                else:
+                    raw_llm_body = sys2_voice.body_text.strip()
+                    if first_tok:
+                        raw_llm_body = raw_llm_body.replace("{First}", first_tok).replace(
+                            "{Name}", clean_rcpt_name or first_tok
+                        )
+                    else:
+                        raw_llm_body = re.sub(r"\s*\{(?:First|Name|Last)\}", "", raw_llm_body)
+                    body_text = raw_llm_body.strip()
+                    if not body_text:
+                        sys2_failed = True
+                    if sys2_voice.subject.strip():
+                        reply_subject = sys2_voice.subject.strip()
+            except PermissionError:
+                raise
+            except Exception:
+                body_text = ""
+                sys2_failed = True
+        elif require_sys2:
+            sys2_failed = True
+
+    draft_status = DraftStatus.STAGED
     if stepback_needed:
         draft_mode = DraftMode.OWNER_WORDS_TALKING_POINTS
         dispatch_mode = DraftDispatchMode.STAGE_NATIVE_DRAFT
@@ -358,6 +391,13 @@ async def compose_voice_gist_draft(
             sender_asks=sender_asks,
             stepback_reason=stepback_reason or "SENSITIVE_TOPIC",
         )
+    elif require_sys2 and sys2_failed:
+        # Fail-closed per STEP_04C § 3.4: zero canned/echoed fallback prose on live paths!
+        draft_status = DraftStatus.DRAFT_GENERATION_FAILED
+        draft_mode = DraftMode.FULL_PROSE_DRAFT
+        dispatch_mode = DraftDispatchMode.STAGE_NATIVE_DRAFT
+        body_text = ""
+        allow_1tap = False
     else:
         draft_mode = DraftMode.FULL_PROSE_DRAFT
         dispatch_mode = (
@@ -386,7 +426,7 @@ async def compose_voice_gist_draft(
         draft_id=draft_id or f"draft_{uuid.uuid4().hex[:12]}",
         thread_id=thread_id,
         draft_version=max(1, draft_version),
-        status=DraftStatus.STAGED,
+        status=draft_status,
         draft_mode=draft_mode,
         dispatch_mode=dispatch_mode,
         to_handles=clean_to,

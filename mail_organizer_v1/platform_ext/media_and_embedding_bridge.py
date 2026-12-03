@@ -221,7 +221,7 @@ class MediaAndEmbeddingBridge:
         openai_base_url: str = "https://api.openai.com/v1",
         ollama_base_url: str | None = None,
         audio_model: str | None = None,
-        embedding_model: str = "text-embedding-004",
+        embedding_model: str = "gemini-embedding-001",
         sovereignty_mode: SovereigntyMode = SovereigntyMode.PLATFORM_MANAGED,
         enable_local_ollama_http: bool = False,
     ) -> None:

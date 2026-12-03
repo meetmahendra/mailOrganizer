@@ -194,6 +194,12 @@ class MailOrganizerSettings(BaseSettings):
         le=60.0,
         description="Per-request HTTP timeout in seconds before tripping connector breaker.",
     )
+    embedding_model: str = Field(
+        default="gemini-embedding-001",
+        min_length=3,
+        max_length=128,
+        description="Default text embedding model identifier (e.g. gemini-embedding-001).",
+    )
 
     # ── Endpoints, Webhook Secrets & Master Key Material ──────────────────────
     gmail_base_url: str = Field(

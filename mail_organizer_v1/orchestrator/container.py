@@ -74,6 +74,9 @@ from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
     UndoHoldCoordinator,
 )
 from mail_organizer_v1.platform_ext.inbound_queue import DurableInboundQueue
+from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
+    MediaAndEmbeddingBridge,
+)
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import (
     ExternalOAuthAndWebhookBroker,
 )
@@ -237,7 +240,16 @@ class MailOrganizerContainer:
         self.embedding_port: EmbeddingPort = (
             embedding_port
             if embedding_port is not None
-            else GatewayEmbeddingAdapter(clock=self.clock)
+            else GatewayEmbeddingAdapter(
+                bridge=MediaAndEmbeddingBridge(
+                    http_client=self._http_client,
+                    embedding_model=self.settings.embedding_model,
+                    sovereignty_mode=self.settings.default_sovereignty_mode,
+                ),
+                tenant_id=self.settings.default_tenant_id,
+                sovereignty_mode=self.settings.default_sovereignty_mode,
+                clock=self.clock,
+            )
         )
         self.mail_port: MailProviderPort = (
             mail_port

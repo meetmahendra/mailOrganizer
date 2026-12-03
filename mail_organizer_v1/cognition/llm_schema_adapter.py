@@ -743,11 +743,65 @@ class DeterministicOfflineInferenceAdapter:
                 ),
             )
         if schema_cls.__name__ in {"Sys2VoiceComposerSchema", "VoiceComposerLlmSchema"}:
+            subj_match = re.search(r"^Subject:\s*(.+)$", untrusted_data or "", re.MULTILINE)
+            clauses_match = re.search(
+                r"^EnabledOwnerClauses:\s*(\[.*\])$", untrusted_data or "", re.MULTILINE
+            )
+            asks_match = re.search(
+                r"^SenderAsks:\s*(\[.*\])$", untrusted_data or "", re.MULTILINE
+            )
+            tgt_match = re.search(
+                r"^TargetGreeting:\s*(.*?)\s*\|\s*TargetSignoff:\s*(.*)\Z",
+                untrusted_data or "",
+                re.MULTILINE | re.DOTALL,
+            )
+            subj_out = subj_match.group(1).strip() if subj_match else "Re: Update"
+            body_out = snippet
+            cov_indices: tuple[int, ...] = ()
+            if clauses_match:
+                import ast as _ast
+
+                try:
+                    parsed_clauses = _ast.literal_eval(clauses_match.group(1))
+                    if isinstance(parsed_clauses, list) and parsed_clauses:
+                        joined = " ".join(
+                            (
+                                f"{str(c).strip()}."
+                                if str(c).strip() and str(c).strip()[-1] not in ".!?"
+                                else str(c).strip()
+                            )
+                            for c in parsed_clauses
+                            if str(c).strip()
+                        )
+                        g_txt = tgt_match.group(1).strip() if tgt_match else ""
+                        s_txt = tgt_match.group(2).strip() if tgt_match else ""
+                        parts = [
+                            p
+                            for p in (
+                                "" if g_txt == "NONE" else g_txt,
+                                joined,
+                                "" if s_txt == "NONE" else s_txt,
+                            )
+                            if p
+                        ]
+                        if parts:
+                            body_out = "\n\n".join(parts)
+                except Exception:
+                    pass
+            if asks_match:
+                import ast as _ast
+
+                try:
+                    parsed_asks = _ast.literal_eval(asks_match.group(1))
+                    if isinstance(parsed_asks, list):
+                        cov_indices = tuple(range(len(parsed_asks)))
+                except Exception:
+                    pass
             return schema_cls.model_validate(
                 {
-                    "subject": "Re: Update",
-                    "body_text": snippet,
-                    "covered_ask_indices": (),
+                    "subject": subj_out,
+                    "body_text": body_out,
+                    "covered_ask_indices": cov_indices,
                     "split_internal_tasks": (),
                     "readback_chips": (),
                     "emotional_stepback": False,

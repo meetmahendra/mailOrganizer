@@ -517,14 +517,58 @@ def format_greeting_line(greeting_template: str, recipient_display_name: str) ->
     if greeting_template == "NONE" or not greeting_template.strip():
         return ""
     clean_name = " ".join((recipient_display_name or "").strip().split())
-    if not clean_name or "@" in clean_name:
-        first_token = clean_name.split("@", 1)[0].replace(".", " ").title() if clean_name else "there"
-        full_name = first_token
-        first_name = first_token.split()[0] if first_token.split() else "there"
+    if not clean_name:
+        return greeting_template.replace("{Name}", "there").replace("{First}", "there")
+    if "@" in clean_name:
+        local = clean_name.split("@", 1)[0].strip()
+        humanized = " ".join(
+            tok.capitalize() for tok in re.split(r"[._\-+]+", local) if tok and not tok.isdigit()
+        )
+        full_name = humanized or "there"
+        first_name = humanized.split()[0] if humanized.split() else "there"
     else:
         full_name = clean_name
         first_name = clean_name.split()[0]
     return greeting_template.replace("{Name}", full_name).replace("{First}", first_name)
+
+
+def resolve_owner_display_name(
+    *,
+    explicit_full_name: str = "",
+    self_aliases: Sequence[str] = (),
+    current_title: str = "",
+) -> str:
+    """Resolve owner's human display name (+ optional real title) for email sign-offs."""
+    clean_explicit = " ".join((explicit_full_name or "").strip().split())
+    human_name = ""
+    if clean_explicit and clean_explicit.lower() not in {
+        "account owner",
+        "system administrator",
+        "devops",
+    }:
+        human_name = clean_explicit
+    else:
+        for raw_alias in self_aliases:
+            alias = raw_alias.strip()
+            if "@" in alias and not alias.startswith("+"):
+                local = alias.split("@", 1)[0].strip()
+                parts = [
+                    tok.capitalize()
+                    for tok in re.split(r"[._\-+]+", local)
+                    if tok and not tok.isdigit()
+                ]
+                if parts:
+                    human_name = " ".join(parts)
+                    break
+
+    clean_title = " ".join((current_title or "").strip().split())
+    has_real_title = bool(
+        clean_title
+        and clean_title.lower() not in {"account owner", "owner", "user"}
+    )
+    if human_name and has_real_title and clean_title.lower() not in human_name.lower():
+        return f"{human_name}\n{clean_title}"
+    return human_name
 
 
 proc_c06_style_profiler = BayesianCohortStyleProfiler
@@ -542,5 +586,6 @@ __all__ = [
     "select_dominant_recipient_tier",
     "extract_message_style_features",
     "format_greeting_line",
+    "resolve_owner_display_name",
     "proc_c06_style_profiler",
 ]

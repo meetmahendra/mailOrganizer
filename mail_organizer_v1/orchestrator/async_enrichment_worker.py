@@ -172,6 +172,7 @@ from mail_organizer_v1.domain.thread_state_machine import (
 from mail_organizer_v1.drafting.bayesian_style import (
     BayesianCohortStyleProfiler,
     count_prose_words,
+    resolve_owner_display_name,
 )
 from mail_organizer_v1.drafting.cascade_composer import (
     CascadeSubTaskSpec,
@@ -401,6 +402,46 @@ class AsyncEnrichmentWorker:
     @property
     def jobs_processed(self) -> int:
         return self._jobs_processed
+
+    async def _resolve_owner_full_name(
+        self,
+        tenant_id: str,
+        user_id: int,
+        self_aliases: Sequence[str] | frozenset[str] = (),
+        current_title: str = "",
+    ) -> str:
+        """Resolve human owner display name (+ optional title) from OrgDirectory, PlatformUser, or self_aliases."""
+        if self._tenant_service is not None:
+            for alias in self_aliases:
+                if "@" in alias:
+                    try:
+                        om = await self._tenant_service.lookup_org_member(tenant_id, alias)
+                        if om is not None and om.full_name.strip():
+                            return resolve_owner_display_name(
+                                explicit_full_name=om.full_name.strip(),
+                                self_aliases=tuple(self_aliases),
+                                current_title=current_title or om.role_title,
+                            )
+                    except Exception:
+                        pass
+        try:
+            from core_platform.app.identity.service import get_user_identity_service
+
+            p_user = get_user_identity_service().get_user_by_id(str(user_id))
+            if p_user is not None and getattr(p_user, "full_name", None):
+                resolved = resolve_owner_display_name(
+                    explicit_full_name=str(p_user.full_name),
+                    self_aliases=tuple(self_aliases),
+                    current_title=current_title,
+                )
+                if resolved:
+                    return resolved
+        except Exception:
+            pass
+        return resolve_owner_display_name(
+            self_aliases=tuple(self_aliases),
+            current_title=current_title,
+        )
 
     def _iter_vault_coords(self) -> list[tuple[str, int]]:
         coords: dict[tuple[str, int], None] = {}
@@ -1221,6 +1262,9 @@ class AsyncEnrichmentWorker:
                 session, self._cipher, keys, clock=self._clock
             )
             u_prof = prof_repo.get_user_profile(uid)
+            parent_self_aliases: tuple[str, ...] = (
+                u_prof.self_aliases if u_prof is not None else ()
+            )
             if u_prof is not None and u_prof.current_title:
                 parent_owner_title = u_prof.current_title
 
@@ -1477,16 +1521,28 @@ class AsyncEnrichmentWorker:
                 if self._flywheel is not None
                 else BayesianCohortStyleProfiler()
             )
+            parent_owner_name = await self._resolve_owner_full_name(
+                clean_tid, uid, parent_self_aliases, current_title=parent_owner_title
+            )
+            _ = parent_owner_title
+            atoms_xml = "\n".join(
+                f"<atom slot='{a.entity_slot_key}'>{a.rev_current_value}</atom>"
+                for a in active_atoms_for_restage
+                if a.valid_until_utc is None
+            )
             compose_out = await compose_voice_gist_draft(
                 thread_id=parent_thread_id,
                 parent_subject=parent_subj_for_restage,
                 to_handles=rcpts,
                 recipient_tiers=(parent_tier,),
                 recipient_display_name=parent_recipient_display_name,
-                owner_display_name=parent_owner_title,
+                owner_display_name=parent_owner_name,
                 raw_voice_gist=clean_reply,
                 is_bcc_recipient=parent_is_bcc,
                 style_profiler=style_prof,
+                inference_port=self._inference_port,
+                trusted_context_xml=atoms_xml,
+                require_sys2=True,
                 now_utc=now_utc,
             )
             safety_rep = await verify_outbound_draft_safety(
@@ -3007,6 +3063,16 @@ class AsyncEnrichmentWorker:
             )
 
         verified_draft_dto: StagedDraftDto | None = None
+        resolved_vault_answers: tuple[str, ...] = (
+            route_res.sys2_gaps.resolved_answers
+            if route_res.sys2_gaps is not None
+            else ()
+        )
+        packed_ctx_xml = (
+            route_res.packed_context.trusted_ctx_xml
+            if route_res.packed_context is not None
+            else ""
+        )
         if (
             not route_res.header_gate.bypass_llm
             and eff_ui_zone == UiZone.ACTION_QUEUE
@@ -3019,7 +3085,18 @@ class AsyncEnrichmentWorker:
                 if self._flywheel is not None
                 else BayesianCohortStyleProfiler()
             )
+            owner_full_name = await self._resolve_owner_full_name(
+                clean_tid, uid, self_aliases, current_title=owner_title
+            )
+            authoritative_resolutions = tuple(
+                f.rev_current_value
+                for f in extracted_facts
+                if f.atom_kind == AtomKind.RESOLUTION
+                and f.epistemic_status == EpistemicStatus.AUTHORITATIVE
+                and f.rev_current_value.strip()
+            )
             cand_draft: StagedDraftDto | None = None
+            covered_indices_out: tuple[int, ...] = ()
             if route_res.recipient_action == RecipientAction.CASCADE_TO_TEAM:
                 team_target = (
                     f"team@{owned_domains[0]}"
@@ -3040,7 +3117,9 @@ class AsyncEnrichmentWorker:
                             instructions=authored_clean[:240] or persisted_subj,
                         ),
                     ),
-                    owner_display_name=owner_title,
+                    owner_display_name=owner_full_name,
+                    inference_port=self._inference_port,
+                    trusted_context_xml=packed_ctx_xml,
                     now_utc=now_utc,
                 )
                 cand_draft = casc_out.staged_team_draft
@@ -3056,12 +3135,28 @@ class AsyncEnrichmentWorker:
                     recipient_display_name=contact_rec.display_name,
                     occasion_kind=active_occasion_kind,
                     relationship_tier=eff_tier,
-                    owner_display_name=owner_title,
+                    owner_display_name=owner_full_name,
                     has_active_crisis_or_dispute=has_crisis,
                     now_utc=now_utc,
                 )
                 cand_draft = occ_out.staged_draft
-            else:
+            elif (
+                sender_ambig == SenderAmbiguityReason.MISSING_PROMISED_ATTACHMENT
+                or bool(resolved_vault_answers)
+                or bool(authoritative_resolutions)
+            ):
+                # Lazy Drafting Law: only stage automatically when missing attachment is unambiguous,
+                # SYS2 already resolved verified answers from durable vault atoms, or an authoritative
+                # resolution artifact cleared a hold constraint (0 ungrounded drafts).
+                auto_gist = (
+                    f"It looks like the attachment for {persisted_subj} did not come through — please share {persisted_subj} so we can review."
+                    if sender_ambig == SenderAmbiguityReason.MISSING_PROMISED_ATTACHMENT
+                    else (
+                        "; ".join(resolved_vault_answers)
+                        if resolved_vault_answers
+                        else "; ".join(authoritative_resolutions)
+                    )
+                )
                 vg_out = await compose_voice_gist_draft(
                     thread_id=persisted_thread_id,
                     parent_subject=persisted_subj,
@@ -3073,16 +3168,8 @@ class AsyncEnrichmentWorker:
                     recipient_display_name=(
                         contact_rec.display_name if contact_rec else sender_canon
                     ),
-                    owner_display_name=owner_title,
-                    raw_voice_gist=(
-                        f"It looks like the attachment for {persisted_subj} did not come through — please share {persisted_subj} so we can review."
-                        if sender_ambig == SenderAmbiguityReason.MISSING_PROMISED_ATTACHMENT
-                        else (
-                            "Acknowledge and confirm next steps"
-                            if not sender_asks
-                            else f"Address: {sender_asks[0]}"
-                        )
-                    ),
+                    owner_display_name=owner_full_name,
+                    raw_voice_gist=auto_gist,
                     sender_asks=sender_asks,
                     tone_flag=tone_flag,
                     occasion_kind=active_occasion_kind,
@@ -3093,9 +3180,13 @@ class AsyncEnrichmentWorker:
                         a.vault_file_id for a in verified_attachments
                     ),
                     style_profiler=style_prof,
+                    inference_port=self._inference_port,
+                    trusted_context_xml=packed_ctx_xml,
+                    require_sys2=True,
                     now_utc=now_utc,
                 )
                 cand_draft = vg_out.staged_draft
+                covered_indices_out = vg_out.covered_ask_indices
                 allow_1tap = allow_1tap and vg_out.allow_one_tap_approve
 
             if cand_draft is not None:
@@ -3106,14 +3197,17 @@ class AsyncEnrichmentWorker:
                     is_bcc_recipient=route_res.is_bcc_recipient,
                     allowed_bcc_reply_handle=sender_canon,
                     sender_asks=sender_asks,
+                    explicit_covered_ask_indices=covered_indices_out or None,
                     recipient_tier=eff_tier,
                     target_dek_scope=eff_dek_scope,
                     active_atoms=tuple(
                         a for a in all_sit_atoms if a.valid_until_utc is None
                     ),
-                    source_grounding_texts=(authored_clean, env.subject),
+                    source_grounding_texts=(authored_clean, env.subject, *resolved_vault_answers),
                     owned_domains=owned_domains,
                     cloud_drive_port=self._cloud_drive_port,
+                    inference_port=self._inference_port,
+                    trusted_context_xml=packed_ctx_xml,
                     now_utc=now_utc,
                 )
                 verified_draft_dto = safety_rep.verified_draft

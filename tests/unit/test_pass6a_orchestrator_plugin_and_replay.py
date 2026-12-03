@@ -920,3 +920,146 @@ async def test_ops_daemons_mail_poller_manager_compat_bridge(
         assert mgr.is_running() is True
     finally:
         app.on_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lazy_drafting_fail_closed_composer_anti_echo_and_gemini_embedding(
+    tmp_path: Path,
+) -> None:
+    """Verify lazy inbound drafting, fail-closed `require_sys2=True`, anti-echo gate & `gemini-embedding-001`."""
+    from mail_organizer_v1.cognition.llm_schema_adapter import (
+        DeterministicOfflineInferenceAdapter,
+        Sys2UnavailableError,
+    )
+    from mail_organizer_v1.contracts.enums import DraftMode, DraftStatus
+    from mail_organizer_v1.contracts.envelopes import StagedDraftDto
+    from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
+    from mail_organizer_v1.drafting.safety_verifier import verify_outbound_draft_safety
+    from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
+    from mail_organizer_v1.platform_ext.media_and_embedding_bridge import MediaAndEmbeddingBridge
+
+    # 1. Default embedding model is gemini-embedding-001
+    settings = MailOrganizerSettings(
+        vaults_root_dir=tmp_path / "vaults_lazy",
+        enable_background_daemons=False,
+    )
+    assert settings.embedding_model == "gemini-embedding-001"
+    bridge = MediaAndEmbeddingBridge()
+    assert bridge._embedding_model == "gemini-embedding-001"
+
+    # 2. Owner display name resolves human name, never job title or 'Account Owner'
+    assert (
+        resolve_owner_display_name(
+            explicit_full_name="Priya Kulkarni",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+        )
+        == "Priya Kulkarni"
+    )
+    assert (
+        resolve_owner_display_name(
+            explicit_full_name="Account Owner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+        )
+        == "Priya Kulkarni"
+    )
+
+    # 3. Fail-closed composer when SYS2 throws on require_sys2=True (0 fallback prose!)
+    from mail_organizer_v1.cognition.llm_schema_adapter import SchemaT
+    from mail_organizer_v1.contracts.enums import DraftDispatchMode
+
+    class _FailingSys2Adapter(DeterministicOfflineInferenceAdapter):
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[SchemaT],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> SchemaT:
+            _ = (call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data)
+            raise Sys2UnavailableError("Simulated Gemini 503 outage")
+
+    now = datetime(2026, 8, 17, 10, 0, tzinfo=timezone.utc)
+    failed_out = await compose_voice_gist_draft(
+        thread_id="thr_fail_closed",
+        parent_subject="Supply Chain Control Tower Blueprint - billable effort",
+        to_handles=("markus@nordiccloud.se",),
+        recipient_display_name="Markus Keller",
+        owner_display_name="Priya Kulkarni",
+        raw_voice_gist="Tell Markus no way we do 380 hours, confirm 390 hours",
+        inference_port=_FailingSys2Adapter(),
+        require_sys2=True,
+        now_utc=now,
+    )
+    assert failed_out.staged_draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+    assert failed_out.allow_one_tap_approve is False
+    assert failed_out.staged_draft.body_text == ""
+    assert len(failed_out.staged_draft.voice_gist_pills) >= 1
+
+    # 4. GATE-3 anti-echo & GATE-4 {First} placeholder rejection
+    echoed_draft = StagedDraftDto(
+        draft_id="dr_echo_1",
+        thread_id="thr_echo_1",
+        draft_version=1,
+        status=DraftStatus.STAGED,
+        draft_mode=DraftMode.FULL_PROSE_DRAFT,
+        dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+        to_handles=("markus@nordiccloud.se",),
+        cc_handles=(),
+        subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+        body_text=(
+            "Hello {First},\n\n"
+            "Address: Are we still working off the 380 hours for the Supply Chain Control Tower Blueprint, or did that change?\n\n"
+            "Best regards,\nPriya Kulkarni"
+        ),
+        voice_gist_pills=(),
+        track_changes_html_tokens=(),
+        readback_chips=(),
+        attached_vault_ids=(),
+        mixed_domain_warning=False,
+        unshared_cloud_link_warning=False,
+        unshared_drive_urls=(),
+        send_after_utc=None,
+    )
+    safety_rep = await verify_outbound_draft_safety(
+        echoed_draft,
+        sender_asks=(
+            "Are we still working off the 380 hours for the Supply Chain Control Tower Blueprint, or did that change?",
+        ),
+        now_utc=now,
+    )
+    assert safety_rep.gate3_dq4_passed is False
+    assert safety_rep.gate4_dq5_passed is False
+    assert safety_rep.verified_draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+    assert safety_rep.allow_one_tap_approve is False
+
+    # 5. Lazy inbound triage: unanswered client question produces 0 staged drafts (NEEDS_DECISION)
+    clock = ManualSteppingClock(now)
+    container = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        inference_port=DeterministicOfflineInferenceAdapter(),
+    )
+    container.ensure_user_vault("meridian", 4)
+    res = await container.enrichment_worker.process_omnichannel_envelope(
+        RawIngressEnvelope(
+            tenant_id="meridian",
+            user_id=4,
+            channel=ChannelKind.EMAIL,
+            external_msg_id="msg_markus_1",
+            external_thread_id="thr_markus_1",
+            direction=EventDirection.INBOUND,
+            sender_handle="markus@nordiccloud.se",
+            sender_display_name="Markus Keller",
+            to_handles=("priya.kulkarni@meridianadvisory.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            headers_map={},
+            spf_dkim_status="PASS",
+            subject="Supply Chain Control Tower Blueprint - billable effort",
+            body_text="Are we still working off the 380 hours for the Supply Chain Control Tower Blueprint, or did that change?",
+            occurred_at_utc=now,
+        )
+    )
+    assert res["draft_id"] is None

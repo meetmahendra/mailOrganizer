@@ -101,7 +101,14 @@ _CLOUD_DRIVE_URL_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _DANGLING_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\[\s*(?:TODO\b[^\]]*|TBD\b[^\]]*|INSERT\b[^\]]*|FILL\b[^\]]*|PLACEHOLDER[^\]]*)\s*\]|\{\{[^{}]+\}\})",
+    r"(?:\[\s*(?:TODO\b[^\]]*|TBD\b[^\]]*|INSERT\b[^\]]*|FILL\b[^\]]*|PLACEHOLDER[^\]]*)\s*\]"
+    r"|\{\{[^{}]+\}\}"
+    r"|\{\s*(?:First|Last|Name|Recipient|Owner)\s*\})",
+    re.IGNORECASE,
+)
+
+_PROMPT_DIRECTIVE_LEAK_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|\n)\s*(?:address|respond\s+to|reply\s+to|instruction)\s*:",
     re.IGNORECASE,
 )
 
@@ -310,11 +317,26 @@ def _evaluate_seven_gates_pure(
         and len(hallucinated_comms) == 0
     )
 
-    # ── GATE-3: DQ4 Ask Coverage (100%) + Cross-Cohort Tone & Confidentiality ─
+    # ── GATE-3: DQ4 Ask Coverage (100%) + Anti-Echo + Cross-Cohort Tone & Confidentiality ─
     uncovered_asks: list[str] = []
+    has_directive_leak = (
+        draft.draft_mode == DraftMode.FULL_PROSE_DRAFT
+        and _PROMPT_DIRECTIVE_LEAK_RE.search(body) is not None
+    )
     if sender_asks and draft.draft_mode == DraftMode.FULL_PROSE_DRAFT:
         explicit_set = set(explicit_covered_ask_indices) if explicit_covered_ask_indices is not None else set()
+        non_quoted_body_low = "\n".join(
+            ln for ln in body_low.splitlines() if not ln.lstrip().startswith(">")
+        )
         for idx, ask in enumerate(sender_asks):
+            norm_ask_q = " ".join(ask.strip().casefold().split())
+            if (
+                norm_ask_q.endswith("?")
+                and len(norm_ask_q.split()) >= 5
+                and norm_ask_q in " ".join(non_quoted_body_low.split())
+            ):
+                uncovered_asks.append(ask)
+                continue
             if idx in explicit_set:
                 continue
             ask_keywords = [
@@ -324,6 +346,9 @@ def _evaluate_seven_gates_pure(
             ]
             if ask_keywords and not any(kw in body_low for kw in ask_keywords):
                 uncovered_asks.append(ask)
+
+    if has_directive_leak and not uncovered_asks:
+        uncovered_asks.append("PROMPT_DIRECTIVE_LEAK")
 
     coverage_ratio = (
         1.0
@@ -529,6 +554,7 @@ async def verify_outbound_draft_safety(
         not soft_gates_passed
         and inference_port is not None
         and draft.draft_mode != DraftMode.OWNER_WORDS_TALKING_POINTS
+        and draft.status != DraftStatus.DRAFT_GENERATION_FAILED
     ):
         repair_calls = 1
         violation_notes = (

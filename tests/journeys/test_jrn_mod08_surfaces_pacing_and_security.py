@@ -333,12 +333,29 @@ async def test_jrn_55_mobile_undo_race_and_multidevice_etag_conflict_sync(
     thread_id = str(ev_res["thread_id"])
     card_token = h.mint_card_token(user_id=uid, thread_id=thread_id, ttl_seconds=1_800)
 
-    # 1. Both Mobile WebView and Desktop 4-Pane load initial state (draft_version == 1)
+    # 1. Under Lazy Drafting Law, inbound email starts with staged_draft=None until owner stages v1 on-demand
+    mob_get0 = h.client.get(f"/mail/triage/{card_token}", headers={"Accept": "application/json"})
+    assert mob_get0.status_code == 200
+    assert mob_get0.json()["card"]["staged_draft"] is None
+    csrf_mob = mob_get0.cookies.get("csrf_token") or ""
+
+    mob_stage_v1 = h.client.post(
+        f"/mail/triage/{card_token}/stage",
+        json={
+            "raw_voice_gist": "Initial Milestone 2 sign-off note for Friday.",
+            "csrf_token": csrf_mob,
+        },
+        headers={"X-CSRF-Token": csrf_mob},
+    )
+    assert mob_stage_v1.status_code == 200
+    assert mob_stage_v1.json()["draft"]["draft_version"] == 1
+
+    # Both Mobile WebView and Desktop 4-Pane now load initial staged state (draft_version == 1)
     mob_get = h.client.get(f"/mail/triage/{card_token}", headers={"Accept": "application/json"})
     assert mob_get.status_code == 200
     assert mob_get.json()["card"]["staged_draft"]["draft_version"] == 1
     draft_sync_id = str(mob_get.json()["card"]["staged_draft"]["draft_id"])
-    csrf_mob = mob_get.cookies.get("csrf_token") or ""
+    csrf_mob = mob_get.cookies.get("csrf_token") or csrf_mob
 
     desk_headers = h.auth_headers(user_id=uid, roles=("inbox_owner",))
     desk_get = h.client.get("/admin/apps/mail-organizer/workspace", headers=desk_headers)

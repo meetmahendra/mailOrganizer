@@ -110,6 +110,7 @@ from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
 from mail_organizer_v1.domain.gap_one_tap_chase import format_internal_email_o1_subject
 from mail_organizer_v1.domain.multi_actor_stance import reverify_on_open
 from mail_organizer_v1.domain.pacing_and_breaker import evaluate_complexity_circuit_breaker
+from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import (
     extract_cloud_drive_urls,
     verify_outbound_draft_safety,
@@ -1046,10 +1047,35 @@ class MobileCardSurfaceService:
 
             profile = prof_repo.get_user_profile(claims.user_id)
             owned_domains = profile.owned_domains if profile is not None else ()
+            self_aliases = profile.self_aliases if profile is not None else ()
             resolved_att = (
                 tuple(attached_vault_ids)
                 if attached_vault_ids is not None
                 else (existing.attached_vault_ids if existing is not None else ())
+            )
+            active_atoms = (
+                atom_repo.list_situation_hot_atoms(thread.situation_id)
+                if thread.situation_id is not None
+                else []
+            )
+            explicit_owner_name = ""
+            try:
+                from core_platform.app.identity.service import get_user_identity_service
+
+                p_user = get_user_identity_service().get_user_by_id(str(claims.user_id))
+                if p_user is not None and getattr(p_user, "full_name", None):
+                    explicit_owner_name = str(p_user.full_name)
+            except Exception:
+                pass
+            owner_display_name = resolve_owner_display_name(
+                explicit_full_name=explicit_owner_name,
+                self_aliases=self_aliases,
+                current_title=profile.current_title if profile is not None else "",
+            )
+            atoms_ctx_xml = "\n".join(
+                f"<atom slot='{a.entity_slot_key}'>{a.rev_current_value}</atom>"
+                for a in active_atoms
+                if a.valid_until_utc is None
             )
 
             composed = await compose_voice_gist_draft(
@@ -1059,7 +1085,7 @@ class MobileCardSurfaceService:
                 cc_handles=resolved_cc,
                 recipient_tiers=(overlay.recipient_tier,),
                 recipient_display_name=overlay.sender_display_name,
-                owner_display_name=profile.current_title if profile else "",
+                owner_display_name=owner_display_name,
                 raw_voice_gist=raw_voice_gist,
                 pills=pills,
                 sender_asks=overlay.sender_asks,
@@ -1069,16 +1095,13 @@ class MobileCardSurfaceService:
                 channel=thread.channel,
                 attached_vault_ids=resolved_att,
                 inference_port=self._inference_port,
+                trusted_context_xml=atoms_ctx_xml,
+                require_sys2=(self._inference_port is not None),
                 now_utc=now_utc,
                 draft_id=existing.draft_id if existing is not None else None,
                 draft_version=curr_ver + 1,
             )
 
-            active_atoms = (
-                atom_repo.list_situation_hot_atoms(thread.situation_id)
-                if thread.situation_id is not None
-                else []
-            )
             safety_rep = await verify_outbound_draft_safety(
                 composed.staged_draft,
                 tenant_id=claims.tenant_id,
