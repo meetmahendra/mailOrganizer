@@ -333,7 +333,7 @@ class UndoHoldCoordinator:
         for tenant_id, user_id in self._iter_vault_coords():
             if (
                 isinstance(self._vault_pool, SovereignVaultPool)
-                and self._vault_pool.get_registered_keys(tenant_id, user_id) is None
+                and not self._vault_pool.can_access_vault_in_background(tenant_id, user_id)
             ):
                 continue
             try:

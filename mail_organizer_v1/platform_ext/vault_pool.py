@@ -381,6 +381,7 @@ class SovereignVaultPool:
         self._handles: OrderedDict[tuple[str, int], ActiveVaultEntry] = OrderedDict()
         self._registered_keys: dict[tuple[str, int], _RegisteredKeyBuffers] = {}
         self._known_26table_vaults: set[tuple[str, int]] = set()
+        self._explicitly_locked_coords: set[tuple[str, int]] = set()
         self._pool_lock: asyncio.Lock = asyncio.Lock()
 
     @property
@@ -772,6 +773,7 @@ class SovereignVaultPool:
     def register_unlocked_keys(self, keys: UnlockedVaultKeys) -> None:
         """Register or replace active unlocked key material for `(keys.tenant_id, keys.user_id)`."""
         coord = (keys.tenant_id.strip(), keys.user_id)
+        self._explicitly_locked_coords.discard(coord)
         old_reg = self._registered_keys.pop(coord, None)
         if old_reg is not None:
             old_reg.zero()
@@ -786,6 +788,20 @@ class SovereignVaultPool:
     def get_registered_keys(self, tenant_id: str, user_id: int) -> UnlockedVaultKeys | None:
         reg = self._registered_keys.get((tenant_id.strip(), user_id))
         return reg.unlocked_keys if reg is not None else None
+
+    def can_access_vault_in_background(self, tenant_id: str, user_id: int) -> bool:
+        """Return True if vault is unlocked in RAM or auto-unlockable on cold boot (`not explicitly locked`)."""
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        coord = (clean_tid, uid)
+        if self.get_registered_keys(clean_tid, uid) is not None:
+            return True
+        if coord in self._explicitly_locked_coords:
+            return False
+        return (
+            self._user_salt_resolver is not None
+            and self.resolve_vault_path(clean_tid, uid).is_file()
+        )
 
     def open_mode_b_handover_lease(
         self,
@@ -855,6 +871,7 @@ class SovereignVaultPool:
         """Evict `(tenant_id, user_id)` handle and zero all in-RAM DEK & vector buffers."""
         coord = (tenant_id.strip(), user_id)
         async with self._pool_lock:
+            self._explicitly_locked_coords.add(coord)
             removed = False
             reg = self._registered_keys.pop(coord, None)
             if reg is not None:
