@@ -76,11 +76,70 @@ class LearningFlywheel:
         tenant_id: str,
         user_id: int,
     ) -> BayesianCohortStyleProfiler:
-        """Return isolated per-user `BayesianCohortStyleProfiler` instance."""
-        key = (tenant_id.strip(), int(user_id))
+        """Return isolated per-user `BayesianCohortStyleProfiler`, lazy-hydrating from `vault.db` on cold miss."""
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        key = (clean_tid, uid)
         if key not in self._user_profilers:
-            self._user_profilers[key] = BayesianCohortStyleProfiler()
+            loaded = self._try_load_profiler_from_vault_disk(clean_tid, uid)
+            self._user_profilers[key] = (
+                loaded if loaded is not None else BayesianCohortStyleProfiler()
+            )
         return self._user_profilers[key]
+
+    def _try_load_profiler_from_vault_disk(
+        self,
+        tenant_id: str,
+        user_id: int,
+    ) -> BayesianCohortStyleProfiler | None:
+        """Lazy-load `cohort_style_priors` from `mo2_user_profiles` when `_user_profilers` is cold."""
+        from mail_organizer_v1.contracts.enums import DekScope
+        from mail_organizer_v1.contracts.privacy import AadCoordinates
+        from mail_organizer_v1.platform_ext.vault_pool import SovereignVaultPool
+        import json
+        import sqlite3
+
+        if not isinstance(self._vault_pool, SovereignVaultPool):
+            return None
+        keys = self._vault_pool.get_registered_keys(tenant_id, user_id)
+        if keys is None:
+            return None
+        vault_path = self._vault_pool.resolve_vault_path(tenant_id, user_id)
+        if not vault_path.is_file():
+            return None
+        conn = sqlite3.connect(str(vault_path))
+        try:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mo2_user_profiles'"
+            ).fetchone()
+            if has_tbl is None:
+                return None
+            row = conn.execute(
+                "SELECT cohort_style_priors_enc FROM mo2_user_profiles WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is None or not row[0]:
+                return None
+            raw_json = self._cipher.decrypt_text(
+                str(row[0]),
+                AadCoordinates(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    table_name="mo2_user_profiles",
+                    row_pk=str(user_id),
+                    column_name="cohort_style_priors_enc",
+                    dek_scope=DekScope.WORK,
+                ),
+                keys,
+            )
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and parsed:
+                return BayesianCohortStyleProfiler.from_cohort_priors_dict(parsed)
+        except Exception:
+            return None
+        finally:
+            conn.close()
+        return None
 
     def hydrate_cohort_priors_for_user(
         self,
@@ -175,6 +234,15 @@ class LearningFlywheel:
             if isinstance(v, (int, float))
         }
 
+        key_pair = (keys.tenant_id.strip(), int(keys.user_id))
+        if key_pair not in self._user_profilers:
+            existing_prof = prof_repo.get_user_profile(keys.user_id)
+            if existing_prof is not None and existing_prof.cohort_style_priors:
+                self._user_profilers[key_pair] = (
+                    BayesianCohortStyleProfiler.from_cohort_priors_dict(
+                        existing_prof.cohort_style_priors
+                    )
+                )
         user_profiler = self.get_style_profiler_for_user(keys.tenant_id, keys.user_id)
         swept_hmacs: set[str] = set()
         swept_domains: set[str] = set()

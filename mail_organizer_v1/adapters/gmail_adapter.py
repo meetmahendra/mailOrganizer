@@ -700,6 +700,44 @@ class GmailRestAdapter:
             page_token = next_tok.strip()
         return collected
 
+    async def list_thread_ids(
+        self,
+        tenant_id: str,
+        user_id: int,
+        *,
+        max_total: int = 500,
+        access_token: str | None = None,
+    ) -> list[str]:
+        """List external Gmail thread IDs via `GET /threads` for 1-time HMAC backfill."""
+        collected: list[str] = []
+        page_token: str | None = None
+        while len(collected) < max_total:
+            params: dict[str, Any] = {"maxResults": min(100, max_total - len(collected))}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = await self._request_gmail(
+                "GET",
+                "/threads",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                access_token=access_token,
+                params=params,
+            )
+            if not resp.is_success:
+                break
+            body = resp.json()
+            thrs = body.get("threads", []) if isinstance(body, dict) else []
+            for item in thrs:
+                if isinstance(item, dict) and item.get("id"):
+                    tid_str = str(item["id"]).strip()
+                    if tid_str and not tid_str.startswith("ext:"):
+                        collected.append(tid_str)
+            next_tok = body.get("nextPageToken") if isinstance(body, dict) else None
+            if not isinstance(next_tok, str) or not next_tok.strip():
+                break
+            page_token = next_tok.strip()
+        return collected
+
     async def _fetch_messages_by_ids(
         self,
         tenant_id: str,
@@ -927,6 +965,13 @@ class GmailRestAdapter:
             tenant_id, user_id, ids[:max_results], access_token=access_token
         )
 
+    @staticmethod
+    def _clean_gmail_thread_id(raw_thread_id: str) -> str | None:
+        cleaned = raw_thread_id.strip()
+        if not cleaned or cleaned.startswith("ext:") or cleaned.startswith("o1:"):
+            return None
+        return cleaned
+
     async def has_external_sent_reply_since(
         self,
         tenant_id: str,
@@ -937,9 +982,12 @@ class GmailRestAdapter:
         access_token: str | None = None,
     ) -> bool:
         """Return True if native `SENT` reply exists on thread after `since_utc`."""
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
+        if wire_tid is None:
+            return False
         resp = await self._request_gmail(
             "GET",
-            f"/threads/{external_thread_id.strip()}",
+            f"/threads/{wire_tid}",
             tenant_id=tenant_id,
             user_id=user_id,
             access_token=access_token,
@@ -1075,9 +1123,10 @@ class GmailRestAdapter:
                 attachments=attachments,
             )
         )
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
         msg_obj: dict[str, Any] = {"raw": _b64url_encode(raw_mime)}
-        if external_thread_id.strip():
-            msg_obj["threadId"] = external_thread_id.strip()
+        if wire_tid is not None:
+            msg_obj["threadId"] = wire_tid
         req_json: dict[str, Any] = {"message": msg_obj}
         if self._is_sos_simulator():
             req_json.update(
@@ -1089,8 +1138,8 @@ class GmailRestAdapter:
                     "body_text": body_text,
                 }
             )
-            if external_thread_id.strip():
-                req_json["threadId"] = external_thread_id.strip()
+            if wire_tid is not None:
+                req_json["threadId"] = wire_tid
 
         try:
             resp = await self._request_gmail(
@@ -1165,9 +1214,10 @@ class GmailRestAdapter:
                 attachments=attachments,
             )
         )
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
         msg_obj: dict[str, Any] = {"raw": _b64url_encode(raw_mime)}
-        if external_thread_id.strip():
-            msg_obj["threadId"] = external_thread_id.strip()
+        if wire_tid is not None:
+            msg_obj["threadId"] = wire_tid
         req_json = {"id": clean_draft_id, "message": msg_obj}
         endpoint = f"/drafts/{clean_draft_id}"
 
@@ -1243,9 +1293,10 @@ class GmailRestAdapter:
                 attachments=attachments,
             )
         )
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
         req_json: dict[str, Any] = {"raw": _b64url_encode(raw_mime)}
-        if external_thread_id.strip():
-            req_json["threadId"] = external_thread_id.strip()
+        if wire_tid is not None:
+            req_json["threadId"] = wire_tid
         if self._is_sos_simulator():
             req_json["to"] = ", ".join(h.strip() for h in to_handles if h.strip())
             req_json["cc"] = ", ".join(h.strip() for h in cc_handles if h.strip())

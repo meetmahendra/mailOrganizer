@@ -203,6 +203,33 @@ def get_empty_vault_template_bytes() -> bytes:
         raw_mem.close()
 
 
+_ADDITIVE_VAULT_COLUMN_MIGRATIONS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("mo2_threads", "external_thread_id_enc", "TEXT"),
+    ("mo2_threads", "overlay_meta_enc", "TEXT"),
+    ("mo2_staged_drafts", "ai_baseline_body_enc", "TEXT"),
+)
+
+
+def _apply_additive_vault_columns(conn: sqlite3.Connection | Connection) -> None:
+    """Idempotently backfill additive nullable encrypted columns onto existing `vault.db` files."""
+    existing_tables = inspect_vault_tables(conn)
+    for table_name, col_name, col_ddl in _ADDITIVE_VAULT_COLUMN_MIGRATIONS:
+        if table_name not in existing_tables:
+            continue
+        if isinstance(conn, sqlite3.Connection):
+            sqlite_cols = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+            present = {str(r[1]) for r in sqlite_cols}
+            if col_name not in present:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl};")
+        else:
+            sa_cols = conn.exec_driver_sql(f"PRAGMA table_info({table_name});").fetchall()
+            present = {str(r[1]) for r in sa_cols}
+            if col_name not in present:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl};"
+                )
+
+
 def ensure_vault_schema(
     conn: sqlite3.Connection | Engine | Connection | Path | str,
     target_version: int = CURRENT_VAULT_SCHEMA_VERSION,
@@ -230,6 +257,7 @@ def ensure_vault_schema(
             UserVaultBase.metadata.create_all(bind=conn, checkfirst=True)
         with conn.begin() as sa_conn:
             apply_vault_pragmas(sa_conn)
+            _apply_additive_vault_columns(sa_conn)
             sa_conn.exec_driver_sql(f"PRAGMA user_version = {target_version};")
             sa_conn.execute(
                 text(
@@ -246,6 +274,7 @@ def ensure_vault_schema(
     if isinstance(conn, sqlite3.Connection):
         apply_vault_pragmas(conn)
         _create_vault_tables_on_sqlite_conn(conn)
+        _apply_additive_vault_columns(conn)
         conn.execute(f"PRAGMA user_version = {target_version};")
         conn.execute(
             "UPDATE mo2_vault_header SET schema_version = ? "
@@ -260,6 +289,7 @@ def ensure_vault_schema(
 
     apply_vault_pragmas(conn)
     UserVaultBase.metadata.create_all(bind=conn, checkfirst=True)
+    _apply_additive_vault_columns(conn)
     conn.exec_driver_sql(f"PRAGMA user_version = {target_version};")
     conn.execute(
         text(

@@ -21,7 +21,7 @@ Covers all 26 per-user `vault.db` SQLite tables under `MO2:v1:` / `MO2B\\x01` AE
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 import json
 import math
@@ -29,7 +29,7 @@ from typing import Any, Final
 import uuid
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -355,6 +355,7 @@ class ThreadRecord(BaseModel):
 
     thread_id: str
     external_thread_hmac: str
+    external_thread_id: str | None = None
     channel: ChannelKind
     project_id: str | None = None
     situation_id: str | None = None
@@ -376,6 +377,7 @@ class ThreadRecord(BaseModel):
     precomputed_diff: str | None = None
     cnt_rev_rows: tuple[CntRevDiffRow, ...] = ()
     loss_aversion_banner: str | None = None
+    overlay_meta: dict[str, Any] = Field(default_factory=dict)
     updated_at_utc: datetime
 
 
@@ -2011,6 +2013,13 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         row = self._session.get(ThreadModel, thread_id)
         return self._decode_thread(row) if row is not None else None
 
+    @staticmethod
+    def _is_synthetic_ext_id(raw_ext_id: str | None) -> bool:
+        if raw_ext_id is None:
+            return True
+        cleaned = raw_ext_id.strip()
+        return not cleaned or cleaned.startswith("ext:")
+
     def upsert_thread(
         self,
         *,
@@ -2036,17 +2045,85 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         precomputed_diff: str | None = None,
         cnt_rev_rows: Sequence[CntRevDiffRow] = (),
         loss_aversion_banner: str | None = None,
+        overlay_meta: Mapping[str, Any] | None = None,
         thread_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> ThreadRecord:
         ts = now_utc if now_utc is not None else self._now_utc()
-        ext_hmac = self._hmac(external_thread_id)
+        clean_ext = external_thread_id.strip()
+        ext_hmac = self._hmac(clean_ext)
         row = self._session.scalar(
             select(ThreadModel).where(ThreadModel.external_thread_hmac == ext_hmac)
         )
         if row is None and thread_id is not None:
             row = self._session.get(ThreadModel, thread_id)
         tid = row.thread_id if row is not None else (thread_id or str(uuid.uuid4()))
+
+        existing_ext_id: str | None = None
+        existing_meta: dict[str, Any] = {}
+        if row is not None:
+            prev_scope = DekScope(row.dek_scope)
+            existing_ext_id = self._dec_opt(
+                row.external_thread_id_enc,
+                "mo2_threads",
+                tid,
+                "external_thread_id_enc",
+                prev_scope,
+            )
+            if row.overlay_meta_enc is not None:
+                raw_meta = self._dec(
+                    row.overlay_meta_enc,
+                    "mo2_threads",
+                    tid,
+                    "overlay_meta_enc",
+                    prev_scope,
+                )
+                parsed_meta = json.loads(raw_meta)
+                if isinstance(parsed_meta, dict):
+                    existing_meta = parsed_meta
+
+        if not self._is_synthetic_ext_id(clean_ext) and (
+            row is None or clean_ext != tid or existing_ext_id is None
+        ):
+            eff_ext_id: str | None = clean_ext
+        else:
+            eff_ext_id = (
+                existing_ext_id if not self._is_synthetic_ext_id(existing_ext_id) else None
+            )
+
+        ext_id_enc = self._enc_opt(
+            eff_ext_id, "mo2_threads", tid, "external_thread_id_enc", dek_scope
+        )
+
+        merged_meta = dict(existing_meta)
+        if overlay_meta is not None:
+            for k, v in overlay_meta.items():
+                if (
+                    k == "sender_handle"
+                    and v in ("", "counterparty@example.com")
+                    and existing_meta.get("sender_handle")
+                    not in (None, "", "counterparty@example.com")
+                ):
+                    continue
+                merged_meta[str(k)] = v
+        if eff_ext_id and merged_meta.get("external_thread_id") in (
+            None,
+            "",
+            f"ext:{tid}",
+        ):
+            merged_meta["external_thread_id"] = eff_ext_id
+
+        overlay_enc = (
+            self._enc(
+                json.dumps(merged_meta, separators=(",", ":")),
+                "mo2_threads",
+                tid,
+                "overlay_meta_enc",
+                dek_scope,
+            )
+            if merged_meta
+            else None
+        )
 
         subj_enc = self._enc(subject, "mo2_threads", tid, "subject_enc", dek_scope)
         summary_enc = self._enc_opt(
@@ -2078,6 +2155,7 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             row = ThreadModel(
                 thread_id=tid,
                 external_thread_hmac=ext_hmac,
+                external_thread_id_enc=ext_id_enc,
                 channel=channel.value,
                 project_id=project_id,
                 situation_id=situation_id,
@@ -2099,10 +2177,23 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                 precomputed_diff_enc=diff_enc,
                 cnt_rev_table_enc=cnt_rev_enc,
                 loss_aversion_banner_enc=banner_enc,
+                overlay_meta_enc=overlay_enc,
                 updated_at_utc=format_utc_iso(ts),
             )
             self._session.add(row)
         else:
+            if eff_ext_id is not None:
+                target_hmac = self._hmac(eff_ext_id)
+                if row.external_thread_hmac != target_hmac:
+                    collision = self._session.scalar(
+                        select(ThreadModel.thread_id).where(
+                            ThreadModel.external_thread_hmac == target_hmac,
+                            ThreadModel.thread_id != tid,
+                        )
+                    )
+                    if collision is None:
+                        row.external_thread_hmac = target_hmac
+            row.external_thread_id_enc = ext_id_enc
             row.project_id = project_id
             row.situation_id = situation_id
             row.dek_scope = dek_scope.value
@@ -2123,9 +2214,102 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             row.precomputed_diff_enc = diff_enc
             row.cnt_rev_table_enc = cnt_rev_enc
             row.loss_aversion_banner_enc = banner_enc
+            row.overlay_meta_enc = overlay_enc
             row.updated_at_utc = format_utc_iso(ts)
         self._session.flush()
         return self._decode_thread(row)
+
+    def update_thread_overlay_meta(
+        self,
+        thread_id: str,
+        overlay_patch: Mapping[str, Any],
+        *,
+        external_thread_id: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> ThreadRecord | None:
+        """Merge and persist encrypted `overlay_meta_enc` (and optional `external_thread_id`) on `thread_id`."""
+        row = self._session.get(ThreadModel, thread_id)
+        if row is None:
+            return None
+        scope = DekScope(row.dek_scope)
+        if scope == DekScope.PERSONAL and not self._personal_unlocked:
+            raise PrivacyScopeSealedError("Cannot modify overlay metadata on sealed PERSONAL thread.")
+        ts = now_utc if now_utc is not None else self._now_utc()
+        existing_meta: dict[str, Any] = {}
+        if row.overlay_meta_enc is not None:
+            parsed = json.loads(
+                self._dec(row.overlay_meta_enc, "mo2_threads", thread_id, "overlay_meta_enc", scope)
+            )
+            if isinstance(parsed, dict):
+                existing_meta = parsed
+        for k, v in overlay_patch.items():
+            if (
+                k == "sender_handle"
+                and v in ("", "counterparty@example.com")
+                and existing_meta.get("sender_handle")
+                not in (None, "", "counterparty@example.com")
+            ):
+                continue
+            existing_meta[str(k)] = v
+        if external_thread_id is not None and not self._is_synthetic_ext_id(external_thread_id):
+            clean_ext = external_thread_id.strip()
+            row.external_thread_id_enc = self._enc(
+                clean_ext, "mo2_threads", thread_id, "external_thread_id_enc", scope
+            )
+            existing_meta["external_thread_id"] = clean_ext
+        row.overlay_meta_enc = (
+            self._enc(
+                json.dumps(existing_meta, separators=(",", ":")),
+                "mo2_threads",
+                thread_id,
+                "overlay_meta_enc",
+                scope,
+            )
+            if existing_meta
+            else None
+        )
+        row.updated_at_utc = format_utc_iso(ts)
+        self._session.flush()
+        return self._decode_thread(row)
+
+    def resolve_thread_counterparty(
+        self,
+        thread_id: str,
+        self_aliases: Collection[str] = (),
+    ) -> ContactRecord | None:
+        """Resolve primary non-self counterparty `ContactRecord` for `thread_id` from `mo2_interaction_events`."""
+        stmt = select(InteractionEventModel).where(InteractionEventModel.thread_id == thread_id)
+        if not self._personal_unlocked:
+            stmt = stmt.where(InteractionEventModel.dek_scope == DekScope.WORK.value)
+        stmt = stmt.order_by(
+            InteractionEventModel.occurred_at_utc.desc(),
+            InteractionEventModel.event_id.desc(),
+        )
+        events = self._session.scalars(stmt).all()
+        if not events:
+            return None
+        self_set = {canonicalize_handle(a) for a in self_aliases if a.strip()}
+        contact_repo = ContactAndIdentityRepo(
+            self._session,
+            self._cipher,
+            self._keys,
+            ram_index=self._ram_index,
+            clock=self._clock,
+        )
+        fallback_contact: ContactRecord | None = None
+        for ev in events:
+            if not ev.sender_contact_id:
+                continue
+            contact = contact_repo.get_by_id(ev.sender_contact_id)
+            if contact is None:
+                continue
+            if canonicalize_handle(contact.primary_handle) in self_set:
+                continue
+            if ev.direction == EventDirection.INBOUND:
+                return contact
+            if fallback_contact is None:
+                fallback_contact = contact
+        return fallback_contact
 
     def list_threads_by_zone(self, ui_zone: UiZone | None = None) -> list[ThreadRecord]:
         stmt = select(ThreadModel)
@@ -2303,9 +2487,28 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                 )
             )
             cnt_rows = tuple(CntRevDiffRow.model_validate(item) for item in parsed)
+        overlay_dict: dict[str, Any] = {}
+        if row.overlay_meta_enc is not None:
+            parsed_meta = json.loads(
+                self._dec(row.overlay_meta_enc, "mo2_threads", tid, "overlay_meta_enc", scope)
+            )
+            if isinstance(parsed_meta, dict):
+                overlay_dict = parsed_meta
+        ext_id = self._dec_opt(
+            row.external_thread_id_enc,
+            "mo2_threads",
+            tid,
+            "external_thread_id_enc",
+            scope,
+        )
+        if ext_id is None:
+            cand_ext = overlay_dict.get("external_thread_id")
+            if isinstance(cand_ext, str) and not self._is_synthetic_ext_id(cand_ext):
+                ext_id = cand_ext.strip()
         return ThreadRecord(
             thread_id=tid,
             external_thread_hmac=row.external_thread_hmac,
+            external_thread_id=ext_id,
             channel=ChannelKind(row.channel),
             project_id=row.project_id,
             situation_id=row.situation_id,
@@ -2341,6 +2544,7 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                 "loss_aversion_banner_enc",
                 scope,
             ),
+            overlay_meta=overlay_dict,
             updated_at_utc=parse_utc_iso(row.updated_at_utc),
         )
 
@@ -3586,6 +3790,8 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
         *,
         native_draft_id: str | None = None,
         dq1_edit_distance: float | None = None,
+        ai_baseline_body: str | None = None,
+        is_user_edit: bool = False,
         now_utc: datetime | None = None,
     ) -> StagedDraftDto:
         """Persist a new draft or atomically bump `draft_version` on an existing thread draft."""
@@ -3651,6 +3857,18 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
         )
 
         if existing is None:
+            initial_baseline = (
+                ai_baseline_body
+                if ai_baseline_body is not None
+                else (draft.body_text if not is_user_edit and draft.body_text else None)
+            )
+            baseline_enc = self._enc_opt(
+                initial_baseline,
+                "mo2_staged_drafts",
+                did,
+                "ai_baseline_body_enc",
+                scope,
+            )
             existing = StagedDraftModel(
                 draft_id=did,
                 thread_id=draft.thread_id,
@@ -3662,6 +3880,7 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
                 recipients_enc=rec_enc,
                 subject_enc=subj_enc,
                 body_enc=body_enc,
+                ai_baseline_body_enc=baseline_enc,
                 voice_gist_pills_enc=pills_enc,
                 track_changes_spans_enc=spans_enc,
                 attached_vault_ids_enc=att_enc,
@@ -3680,6 +3899,22 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
             existing.recipients_enc = rec_enc
             existing.subject_enc = subj_enc
             existing.body_enc = body_enc
+            if ai_baseline_body is not None:
+                existing.ai_baseline_body_enc = self._enc(
+                    ai_baseline_body,
+                    "mo2_staged_drafts",
+                    did,
+                    "ai_baseline_body_enc",
+                    scope,
+                )
+            elif existing.ai_baseline_body_enc is None and not is_user_edit and draft.body_text:
+                existing.ai_baseline_body_enc = self._enc(
+                    draft.body_text,
+                    "mo2_staged_drafts",
+                    did,
+                    "ai_baseline_body_enc",
+                    scope,
+                )
             existing.voice_gist_pills_enc = pills_enc
             existing.track_changes_spans_enc = spans_enc
             existing.attached_vault_ids_enc = att_enc
@@ -3692,6 +3927,20 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
 
         self._session.flush()
         return self._decode_draft(existing, scope)
+
+    def get_ai_baseline_body(self, draft_id: str) -> str | None:
+        """Decrypt and return the original AI-staged baseline body for `DQ1` edit-distance telemetry."""
+        row = self._session.get(StagedDraftModel, draft_id)
+        if row is None or row.ai_baseline_body_enc is None:
+            return None
+        scope = self._resolve_thread_scope(row.thread_id)
+        return self._dec(
+            row.ai_baseline_body_enc,
+            "mo2_staged_drafts",
+            row.draft_id,
+            "ai_baseline_body_enc",
+            scope,
+        )
 
     def get_draft(self, draft_id: str) -> StagedDraftDto | None:
         row = self._session.get(StagedDraftModel, draft_id)

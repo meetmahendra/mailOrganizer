@@ -117,6 +117,11 @@ from mail_organizer_v1.drafting.safety_verifier import (
 )
 from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
 from mail_organizer_v1.platform_ext.vault_cipher import VaultCipher
+from mail_organizer_v1.platform_ext.vault_pool import (
+    SovereignVaultPool,
+    format_utc_iso,
+    parse_utc_iso,
+)
 from mail_organizer_v1.storage.repositories import (
     AttachmentAndExtLinkRepo,
     CommitmentAndOccasionRepo,
@@ -125,6 +130,7 @@ from mail_organizer_v1.storage.repositories import (
     SemanticAtomAndFactRepo,
     StaleCardVersionError,
     ThreadAndEventRepo,
+    ThreadRecord,
     VaultProfileAndConsentRepo,
     canonicalize_handle,
 )
@@ -535,6 +541,205 @@ class MobileCardSurfaceService:
         finally:
             sess.close()
 
+    @staticmethod
+    def _overlay_to_meta_dict(overlay: ThreadCardOverlayMeta) -> dict[str, Any]:
+        return {
+            "external_thread_id": overlay.external_thread_id,
+            "sender_handle": overlay.sender_handle,
+            "sender_display_name": overlay.sender_display_name,
+            "recipient_tier": overlay.recipient_tier.value,
+            "contested_slot_keys": list(overlay.contested_slot_keys),
+            "contradiction_count": overlay.contradiction_count,
+            "gap_items": [dict(g) for g in overlay.gap_items],
+            "revocation_checklist": [
+                r.model_dump(mode="json") for r in overlay.revocation_checklist
+            ],
+            "crm_context_strip": overlay.crm_context_strip,
+            "attachment_vault_ids": list(overlay.attachment_vault_ids),
+            "explicit_amount_mismatch_hold": overlay.explicit_amount_mismatch_hold,
+            "amount_mismatch_summary": overlay.amount_mismatch_summary,
+            "sender_asks": list(overlay.sender_asks),
+            "tone_flag": overlay.tone_flag,
+            "bcc_handles": list(overlay.bcc_handles),
+            "event_occurred_at_utc": (
+                format_utc_iso(overlay.event_occurred_at_utc)
+                if overlay.event_occurred_at_utc is not None
+                else None
+            ),
+            "prechecked_cloud_url_acls": dict(overlay.prechecked_cloud_url_acls),
+        }
+
+    def _hydrate_overlay_from_thread_record(
+        self,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        user_id: int,
+        thread: ThreadRecord,
+        mem_overlay: ThreadCardOverlayMeta | None = None,
+    ) -> ThreadCardOverlayMeta:
+        meta = thread.overlay_meta
+        ext_tid = (
+            thread.external_thread_id
+            or (
+                mem_overlay.external_thread_id
+                if mem_overlay is not None
+                and not mem_overlay.external_thread_id.startswith("ext:")
+                else None
+            )
+            or str(meta.get("external_thread_id") or "")
+            or (mem_overlay.external_thread_id if mem_overlay is not None else "")
+            or f"ext:{thread.thread_id}"
+        )
+
+        sender_handle = (
+            mem_overlay.sender_handle
+            if mem_overlay is not None
+            and mem_overlay.sender_handle not in ("", "counterparty@example.com")
+            else str(meta.get("sender_handle") or "")
+        )
+        sender_display_name = (
+            mem_overlay.sender_display_name
+            if mem_overlay is not None
+            and mem_overlay.sender_display_name not in ("", "Counterparty")
+            else str(meta.get("sender_display_name") or "")
+        )
+        rcpt_tier: RelationshipTier | None = (
+            mem_overlay.recipient_tier
+            if mem_overlay is not None
+            and mem_overlay.sender_handle not in ("", "counterparty@example.com")
+            else None
+        )
+        if rcpt_tier is None:
+            raw_tier = meta.get("recipient_tier")
+            if isinstance(raw_tier, RelationshipTier):
+                rcpt_tier = raw_tier
+            elif isinstance(raw_tier, str) and raw_tier in {m.value for m in RelationshipTier}:
+                rcpt_tier = RelationshipTier(raw_tier)
+
+        if sender_handle in ("", "counterparty@example.com"):
+            prof_repo = VaultProfileAndConsentRepo(
+                session, self._cipher, keys, clock=self._clock
+            )
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            prof = prof_repo.get_user_profile(user_id)
+            aliases = prof.self_aliases if prof is not None else ()
+            cp = thr_repo.resolve_thread_counterparty(thread.thread_id, aliases)
+            if cp is not None:
+                sender_handle = cp.primary_handle
+                sender_display_name = cp.display_name
+                rcpt_tier = cp.relationship_tier
+
+        raw_rev = meta.get("revocation_checklist")
+        rev_items: tuple[RevocationChecklistItem, ...] = (
+            mem_overlay.revocation_checklist
+            if mem_overlay is not None and mem_overlay.revocation_checklist
+            else (
+                tuple(
+                    r
+                    if isinstance(r, RevocationChecklistItem)
+                    else RevocationChecklistItem.model_validate(r)
+                    for r in raw_rev
+                )
+                if isinstance(raw_rev, (list, tuple))
+                else ()
+            )
+        )
+        raw_evt_dt = meta.get("event_occurred_at_utc")
+        evt_dt: datetime | None = (
+            mem_overlay.event_occurred_at_utc
+            if mem_overlay is not None and mem_overlay.event_occurred_at_utc is not None
+            else (
+                raw_evt_dt
+                if isinstance(raw_evt_dt, datetime)
+                else (
+                    parse_utc_iso(raw_evt_dt)
+                    if isinstance(raw_evt_dt, str) and raw_evt_dt.strip()
+                    else None
+                )
+            )
+        )
+        raw_acls = meta.get("prechecked_cloud_url_acls")
+        acls_dict: dict[str, bool] = (
+            dict(mem_overlay.prechecked_cloud_url_acls)
+            if mem_overlay is not None and mem_overlay.prechecked_cloud_url_acls
+            else (
+                {str(k): bool(v) for k, v in raw_acls.items()}
+                if isinstance(raw_acls, Mapping)
+                else {}
+            )
+        )
+
+        return ThreadCardOverlayMeta(
+            external_thread_id=ext_tid,
+            sender_handle=sender_handle or "counterparty@example.com",
+            sender_display_name=sender_display_name or sender_handle or "Counterparty",
+            recipient_tier=rcpt_tier or RelationshipTier.CLIENT,
+            contested_slot_keys=(
+                mem_overlay.contested_slot_keys
+                if mem_overlay is not None and mem_overlay.contested_slot_keys
+                else tuple(str(k) for k in meta.get("contested_slot_keys", ()))
+            ),
+            contradiction_count=(
+                mem_overlay.contradiction_count
+                if mem_overlay is not None and mem_overlay.contradiction_count > 0
+                else int(meta.get("contradiction_count") or 0)
+            ),
+            gap_items=(
+                mem_overlay.gap_items
+                if mem_overlay is not None and mem_overlay.gap_items
+                else tuple(
+                    {str(k): str(v) for k, v in item.items()}
+                    for item in meta.get("gap_items", ())
+                    if isinstance(item, Mapping)
+                )
+            ),
+            revocation_checklist=rev_items,
+            crm_context_strip=(
+                mem_overlay.crm_context_strip
+                if mem_overlay is not None and mem_overlay.crm_context_strip is not None
+                else (
+                    str(meta["crm_context_strip"])
+                    if meta.get("crm_context_strip") is not None
+                    else None
+                )
+            ),
+            attachment_vault_ids=(
+                mem_overlay.attachment_vault_ids
+                if mem_overlay is not None and mem_overlay.attachment_vault_ids
+                else tuple(str(v) for v in meta.get("attachment_vault_ids", ()))
+            ),
+            explicit_amount_mismatch_hold=bool(
+                (mem_overlay is not None and mem_overlay.explicit_amount_mismatch_hold)
+                or meta.get("explicit_amount_mismatch_hold", False)
+            ),
+            amount_mismatch_summary=(
+                mem_overlay.amount_mismatch_summary
+                if mem_overlay is not None and mem_overlay.amount_mismatch_summary is not None
+                else (
+                    str(meta["amount_mismatch_summary"])
+                    if meta.get("amount_mismatch_summary") is not None
+                    else None
+                )
+            ),
+            sender_asks=(
+                mem_overlay.sender_asks
+                if mem_overlay is not None and mem_overlay.sender_asks
+                else tuple(str(s) for s in meta.get("sender_asks", ()))
+            ),
+            tone_flag=(
+                mem_overlay.tone_flag
+                if mem_overlay is not None and mem_overlay.tone_flag != "NEUTRAL"
+                else str(meta.get("tone_flag") or "NEUTRAL")
+            ),
+            bcc_handles=(
+                mem_overlay.bcc_handles
+                if mem_overlay is not None and mem_overlay.bcc_handles
+                else tuple(str(h) for h in meta.get("bcc_handles", ()))
+            ),
+            event_occurred_at_utc=evt_dt,
+            prechecked_cloud_url_acls=acls_dict,
+        )
+
     def set_thread_overlay(
         self,
         tenant_id: str,
@@ -550,10 +755,54 @@ class MobileCardSurfaceService:
         user_id: int,
         thread_id: str,
     ) -> ThreadCardOverlayMeta:
-        return self._overlays.get(
-            (tenant_id, user_id, thread_id),
-            ThreadCardOverlayMeta(external_thread_id=f"ext:{thread_id}"),
-        )
+        key = (tenant_id, user_id, thread_id)
+        cached = self._overlays.get(key)
+        if (
+            cached is not None
+            and not cached.external_thread_id.startswith("ext:")
+            and cached.sender_handle not in ("", "counterparty@example.com")
+        ):
+            return cached
+
+        # Hydrate directly from `vault.db` (or standalone in-memory engine) on cold miss
+        try:
+            keys = self.resolve_keys(tenant_id, user_id)
+            if isinstance(self._vault_port, SovereignVaultPool):
+                vault_path = self._vault_port.resolve_vault_path(tenant_id, user_id)
+                if vault_path.is_file():
+                    eng = create_engine(f"sqlite:///{vault_path.as_posix()}", future=True)
+                    try:
+                        with Session(eng) as sess:
+                            thr_repo = ThreadAndEventRepo(
+                                sess, self._cipher, keys, clock=self._clock
+                            )
+                            thr = thr_repo.get_thread_by_id(thread_id)
+                            if thr is not None:
+                                hydrated = self._hydrate_overlay_from_thread_record(
+                                    sess, keys, user_id, thr, cached
+                                )
+                                self._overlays[key] = hydrated
+                                return hydrated
+                    finally:
+                        eng.dispose()
+            elif (tenant_id, user_id) in self._mem_engines:
+                with self._mem_engines[(tenant_id, user_id)]() as mem_sess:
+                    thr_repo = ThreadAndEventRepo(
+                        mem_sess, self._cipher, keys, clock=self._clock
+                    )
+                    thr = thr_repo.get_thread_by_id(thread_id)
+                    if thr is not None:
+                        hydrated = self._hydrate_overlay_from_thread_record(
+                            mem_sess, keys, user_id, thr, cached
+                        )
+                        self._overlays[key] = hydrated
+                        return hydrated
+        except Exception:
+            pass
+
+        if cached is not None:
+            return cached
+        return ThreadCardOverlayMeta(external_thread_id=f"ext:{thread_id}")
 
     async def seed_card_fixture(
         self,
@@ -591,6 +840,14 @@ class MobileCardSurfaceService:
         keys = self.resolve_keys(tenant_id, user_id)
         ext_tid = external_thread_id or (overlay.external_thread_id if overlay else f"ext:{thread_id}")
 
+        eff_overlay = overlay or ThreadCardOverlayMeta(
+            external_thread_id=ext_tid,
+            attachment_vault_ids=tuple(a.vault_file_id for a in attachments),
+        )
+        if not eff_overlay.attachment_vault_ids and attachments:
+            eff_overlay.attachment_vault_ids = tuple(a.vault_file_id for a in attachments)
+        seed_overlay_meta = self._overlay_to_meta_dict(eff_overlay)
+
         async with self.open_vault_session(tenant_id, user_id, write=True) as session:
             prof_repo = VaultProfileAndConsentRepo(
                 session, self._cipher, keys, clock=self._clock
@@ -619,6 +876,7 @@ class MobileCardSurfaceService:
                 card_summary=card_summary,
                 cnt_rev_rows=cnt_rev_rows,
                 loss_aversion_banner=loss_aversion_banner,
+                overlay_meta=seed_overlay_meta,
                 thread_id=thread_id,
                 now_utc=now_utc,
             )
@@ -664,12 +922,6 @@ class MobileCardSurfaceService:
                 for atom in atoms:
                     atom_repo.insert_atom(atom, recorded_at_utc=now_utc)
 
-        eff_overlay = overlay or ThreadCardOverlayMeta(
-            external_thread_id=ext_tid,
-            attachment_vault_ids=tuple(a.vault_file_id for a in attachments),
-        )
-        if not eff_overlay.attachment_vault_ids and attachments:
-            eff_overlay.attachment_vault_ids = tuple(a.vault_file_id for a in attachments)
         self.set_thread_overlay(tenant_id, user_id, thread_id, eff_overlay)
 
         return self.issue_card_token(
@@ -765,6 +1017,10 @@ class MobileCardSurfaceService:
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session, keys, claims.user_id, thread, self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id))
+            )
+            self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
             # 1. Check external sent reply drift (`has_external_sent_reply_since`)
             superseded_external = False
@@ -991,6 +1247,10 @@ class MobileCardSurfaceService:
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session, keys, claims.user_id, thread, self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id))
+            )
+            self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
             existing = self._get_latest_thread_draft(session, draft_repo, thread.thread_id)
             curr_ver = existing.draft_version if existing is not None else 0
@@ -1158,6 +1418,10 @@ class MobileCardSurfaceService:
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session, keys, claims.user_id, thread, self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id))
+            )
+            self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
             # 1. BCC Reply-All / CC leak guard (`HTTP 422`)
             if thread.is_bcc_recipient and reply_all:
@@ -1393,7 +1657,11 @@ class MobileCardSurfaceService:
                         ),
                     }
                 )
-                draft = draft_repo.stage_or_bump_draft(mutated, now_utc=now_utc)
+                draft = draft_repo.stage_or_bump_draft(
+                    mutated,
+                    is_user_edit=True,
+                    now_utc=now_utc,
+                )
                 active_expected_ver = draft.draft_version
 
             # Record explicit audit trail when manual mismatch or link override was confirmed
@@ -1561,7 +1829,18 @@ class MobileCardSurfaceService:
                     new_status=DraftStatus.QUEUED_OUTBOX,
                     now_utc=now_utc,
                 )
-                overlay = self.get_thread_overlay(tenant_id, user_id, draft.thread_id)
+                thread = thr_repo.get_thread_by_id(draft.thread_id)
+                overlay = (
+                    self._hydrate_overlay_from_thread_record(
+                        session,
+                        keys,
+                        user_id,
+                        thread,
+                        self._overlays.get((tenant_id, user_id, draft.thread_id)),
+                    )
+                    if thread is not None
+                    else self.get_thread_overlay(tenant_id, user_id, draft.thread_id)
+                )
                 outbox.enqueue(
                     app_id="mail_organizer",
                     target="gmail_send",
@@ -1579,10 +1858,9 @@ class MobileCardSurfaceService:
                     },
                     item_id=f"mo2_send_{queued.draft_id}_v{queued.draft_version}",
                 )
-                thread = thr_repo.get_thread_by_id(draft.thread_id)
                 if thread is not None:
                     thr_repo.upsert_thread(
-                        external_thread_id=overlay.external_thread_id,
+                        external_thread_id=thread.external_thread_id or overlay.external_thread_id,
                         channel=thread.channel,
                         dek_scope=thread.dek_scope,
                         ui_zone=UiZone.BRIEFING_WAITING,
@@ -1633,6 +1911,10 @@ class MobileCardSurfaceService:
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session, keys, claims.user_id, thread, self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id))
+            )
+            self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
             profile = prof_repo.get_user_profile(claims.user_id)
             last_wa_utc = profile.last_wa_inbound_utc if profile is not None else None

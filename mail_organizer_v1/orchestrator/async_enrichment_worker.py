@@ -918,24 +918,41 @@ class AsyncEnrichmentWorker:
             ext_ref = str(payload.get("external_ref_id") or f"tr_{job.job_id}")
             transcript_txt = str(payload.get("transcript_text") or "")
             sender_h = str(payload.get("counterparty_handle") or "caller@voice.local")
+            occ_raw = payload.get("occurred_at_utc") or payload.get("timestamp_iso")
+            occ_dt = (
+                parse_utc_iso(str(occ_raw))
+                if isinstance(occ_raw, str) and str(occ_raw).strip()
+                else now_utc
+            )
+            hdr_map: dict[str, str] = {"X-Audio-Channel": ch.value}
+            if isinstance(payload.get("recap_highlights"), list):
+                hdr_map["X-Recap-Highlights-Json"] = json.dumps(payload["recap_highlights"])
+            if isinstance(payload.get("recap_topic_minutes"), list):
+                hdr_map["X-Recap-Topic-Minutes-Json"] = json.dumps(
+                    payload["recap_topic_minutes"]
+                )
+            if isinstance(payload.get("action_items"), list) and payload["action_items"]:
+                hdr_map["X-Meeting-Action-Items"] = json.dumps(payload["action_items"])
             return [
                 RawIngressEnvelope(
                     tenant_id=job.tenant_id,
                     user_id=job.user_id,
                     channel=ch,
                     external_msg_id=ext_ref,
-                    external_thread_id=str(payload.get("external_thread_id") or f"tr_thr:{ext_ref}"),
+                    external_thread_id=str(
+                        payload.get("external_thread_id") or f"tr_thr:{ext_ref}"
+                    ),
                     direction=EventDirection.INBOUND,
                     sender_handle=sender_h,
                     sender_display_name=str(payload.get("speaker_name") or sender_h),
                     to_handles=(),
                     cc_handles=(),
                     bcc_detected=False,
-                    headers_map={"X-Audio-Channel": ch.value},
+                    headers_map=hdr_map,
                     spf_dkim_status="CONSENT_VERIFIED",
                     subject=str(payload.get("subject") or f"{ch.value.title()} Recap"),
                     body_text=transcript_txt,
-                    occurred_at_utc=now_utc,
+                    occurred_at_utc=occ_dt,
                 )
             ]
 
@@ -1294,23 +1311,28 @@ class AsyncEnrichmentWorker:
                 )
                 p_thr = thr_repo.get_thread_by_id(upd_chase.thread_id)
                 ext_tid = (
-                    self._external_thread_id_resolver(
-                        clean_tid, uid, upd_chase.thread_id
+                    p_thr.external_thread_id
+                    if p_thr is not None and p_thr.external_thread_id
+                    else (
+                        self._external_thread_id_resolver(
+                            clean_tid, uid, upd_chase.thread_id
+                        )
+                        if self._external_thread_id_resolver is not None
+                        else f"ext:{upd_chase.thread_id}"
                     )
-                    if self._external_thread_id_resolver is not None
-                    else f"ext:{upd_chase.thread_id}"
                 )
+                mismatch_overlay = {
+                    "explicit_amount_mismatch_hold": True,
+                    "amount_mismatch_summary": (
+                        f"Staff reply '{clean_reply}' differs from baseline {expected_amt}."
+                    ),
+                }
                 if self._overlay_callback is not None:
                     self._overlay_callback(
                         clean_tid,
                         uid,
                         upd_chase.thread_id,
-                        {
-                            "explicit_amount_mismatch_hold": True,
-                            "amount_mismatch_summary": (
-                                f"Staff reply '{clean_reply}' differs from baseline {expected_amt}."
-                            ),
-                        },
+                        mismatch_overlay,
                     )
                 if p_thr is not None:
                     thr_repo.upsert_thread(
@@ -1336,6 +1358,7 @@ class AsyncEnrichmentWorker:
                         precomputed_diff=p_thr.precomputed_diff,
                         cnt_rev_rows=p_thr.cnt_rev_rows,
                         loss_aversion_banner=p_thr.loss_aversion_banner,
+                        overlay_meta=mismatch_overlay,
                         thread_id=p_thr.thread_id,
                         now_utc=now_utc,
                     )
@@ -1459,14 +1482,34 @@ class AsyncEnrichmentWorker:
                 else ThreadWorkflowState.AWAITING_INTERNAL_INPUT
             )
             if p_thr is not None:
-                ext_tid = (
+                ext_tid = p_thr.external_thread_id or (
                     self._external_thread_id_resolver(
                         clean_tid, uid, p_thr.thread_id
                     )
                     if self._external_thread_id_resolver is not None
                     else f"ext:{p_thr.thread_id}"
                 )
-                if self._sender_info_resolver is not None:
+                ov_sh = p_thr.overlay_meta.get("sender_handle")
+                ov_sn = p_thr.overlay_meta.get("sender_display_name")
+                ov_tier_raw = p_thr.overlay_meta.get("recipient_tier")
+                if isinstance(ov_sh, str) and ov_sh and ov_sh != "counterparty@example.com":
+                    parent_to_handles = (ov_sh,)
+                    if isinstance(ov_sn, str) and ov_sn:
+                        parent_recipient_display_name = ov_sn
+                    if isinstance(ov_tier_raw, str):
+                        try:
+                            parent_tier = RelationshipTier(ov_tier_raw)
+                        except ValueError:
+                            pass
+                if not parent_to_handles:
+                    resolved_cp = thr_repo.resolve_thread_counterparty(
+                        p_thr.thread_id, parent_self_aliases
+                    )
+                    if resolved_cp is not None:
+                        parent_to_handles = (resolved_cp.primary_handle,)
+                        parent_recipient_display_name = resolved_cp.display_name
+                        parent_tier = resolved_cp.relationship_tier
+                if not parent_to_handles and self._sender_info_resolver is not None:
                     s_h, s_tier = self._sender_info_resolver(
                         clean_tid, uid, p_thr.thread_id
                     )
@@ -1743,6 +1786,26 @@ class AsyncEnrichmentWorker:
                 domain_swept = any(dc.is_domain_sweep_rule for dc in domain_contacts)
 
             contact_rec = c_repo.get_by_handle(sender_canon)
+            if (
+                contact_rec is None
+                and env.channel
+                in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO, ChannelKind.WHATSAPP}
+                and env.sender_display_name
+                and not env.sender_display_name.startswith("+")
+            ):
+                name_cands = c_repo.find_homonym_candidates(
+                    env.sender_display_name, exclude_contact_id=None
+                )
+                exact_cands = [
+                    c
+                    for c in name_cands
+                    if c.display_name.strip().lower()
+                    == env.sender_display_name.strip().lower()
+                ]
+                if len(exact_cands) == 1:
+                    contact_rec = exact_cands[0]
+                    sender_canon = contact_rec.primary_handle
+                    sender_hmac = self._cipher.blind_hmac(sender_canon, id_keys.k_hmac)
             if contact_rec is None and sender_canon:
                 inferred_tier = (
                     RelationshipTier.BULK_SWEEP
@@ -1892,6 +1955,16 @@ class AsyncEnrichmentWorker:
                 )
             finally:
                 ram_idx.clear_and_zero_ram()
+
+            if existing_situation_id is None and rrf_hits:
+                for hit in rrf_hits:
+                    if hit.situation_id is not None:
+                        existing_atoms = a_repo.list_situation_hot_atoms(hit.situation_id)
+                        if not open_commitments:
+                            open_commitments = cm_repo.list_commitments_by_filter(
+                                situation_id=hit.situation_id
+                            )
+                        break
 
         eff_tier = (
             contact_rec.relationship_tier
@@ -2637,6 +2710,8 @@ class AsyncEnrichmentWorker:
                 sender_contact_id=contact_rec.contact_id if contact_rec else None,
                 is_forwarded_copy=quote_res.is_pure_forward,
                 spf_dkim_status=env.spf_dkim_status,
+                recap_highlights=env.headers_map.get("X-Recap-Highlights-Json"),
+                recap_topic_minutes=env.headers_map.get("X-Recap-Topic-Minutes-Json"),
                 dense_embedding=dense_vec,
             )
 
@@ -3246,6 +3321,25 @@ class AsyncEnrichmentWorker:
                 )
                 else eff_wf_state
             )
+            durable_overlay_meta: dict[str, Any] = {
+                "external_thread_id": env.external_thread_id,
+                "sender_handle": sender_canon or env.sender_handle,
+                "sender_display_name": env.sender_display_name or sender_canon,
+                "recipient_tier": eff_tier.value,
+                "contested_slot_keys": list(consensus_res.contested_slot_keys),
+                "contradiction_count": len(consensus_res.contested_slot_keys),
+                "gap_items": list(gap_items_meta),
+                "revocation_checklist": [
+                    r.model_dump(mode="json") for r in revocation_items
+                ],
+                "crm_context_strip": crm_strip,
+                "attachment_vault_ids": [
+                    a.vault_file_id for a in verified_attachments
+                ],
+                "sender_asks": list(sender_asks),
+                "tone_flag": tone_flag,
+                "event_occurred_at_utc": env.occurred_at_utc.isoformat(),
+            }
             f_thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
                 channel=env.channel,
@@ -3265,6 +3359,7 @@ class AsyncEnrichmentWorker:
                 loss_aversion_banner=eff_mgr_banner,
                 cnt_rev_rows=cnt_rev_rows,
                 card_summary=persisted_card_summary,
+                overlay_meta=durable_overlay_meta,
                 thread_id=persisted_thread_id,
                 now_utc=now_utc,
             )
@@ -3375,6 +3470,13 @@ class AsyncEnrichmentWorker:
                 session, self._cipher, keys, clock=self._clock
             )
 
+            outbound_overlay: dict[str, Any] = {
+                "external_thread_id": env.external_thread_id,
+            }
+            if env.to_handles:
+                outbound_overlay.setdefault(
+                    "sender_handle", canonicalize_handle(env.to_handles[0]) or env.to_handles[0]
+                )
             thr = thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
                 channel=env.channel,
@@ -3386,6 +3488,7 @@ class AsyncEnrichmentWorker:
                 subject=env.subject or "(no subject)",
                 ball_in_court=BallInCourt.COUNTERPARTY,
                 allow_one_tap_approve=False,
+                overlay_meta=outbound_overlay,
                 now_utc=now_utc,
             )
             invalidated = draft_repo.invalidate_if_external_sent(

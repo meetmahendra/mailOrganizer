@@ -33,7 +33,9 @@ from sqlalchemy.orm import Session
 
 from core_platform.app.llm.typesafe_provider import TwoLanePriorityLimiter
 
-from mail_organizer_v1.adapters.gmail_adapter import GmailReauthRequiredError
+from mail_organizer_v1.adapters.gmail_adapter import GmailReauthRequiredError, GmailRestAdapter
+from mail_organizer_v1.adapters.transcript_ram_webhooks import EphemeralRamAudioAdapter
+from mail_organizer_v1.adapters.whatsapp_adapter import WhatsAppAdapter
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
     BallInCourt,
@@ -101,6 +103,9 @@ class PollerDaemon:
         inbound_queue: DurableInboundQueuePort,
         cipher: VaultCipherPort | None = None,
         mail_port: MailProviderPort | None = None,
+        whatsapp_adapter: WhatsAppAdapter | None = None,
+        audio_adapter: EphemeralRamAudioAdapter | None = None,
+        sandbox_origin: str | None = None,
         tenant_service: TenantOrgAndKnowledgePort | None = None,
         external_thread_id_resolver: Callable[[str, int, str], str] | None = None,
         sender_handle_resolver: Callable[[str, int, str], str] | None = None,
@@ -114,6 +119,13 @@ class PollerDaemon:
         self._inbound_queue = inbound_queue
         self._cipher: VaultCipherPort = cipher if cipher is not None else vault_pool
         self._mail_port = mail_port
+        self._whatsapp_adapter = whatsapp_adapter
+        self._audio_adapter = audio_adapter
+        self._sandbox_origin = (
+            sandbox_origin.strip().rstrip("/")
+            if sandbox_origin is not None and sandbox_origin.strip()
+            else None
+        )
         self._tenant_service = tenant_service
         self._external_thread_id_resolver = external_thread_id_resolver
         self._sender_handle_resolver = sender_handle_resolver
@@ -130,6 +142,7 @@ class PollerDaemon:
         self._is_running = False
         self._cycles_completed = 0
         self._enqueued_deltas_total = 0
+        self._backfilled_ext_tids_users: set[tuple[str, int]] = set()
 
     @property
     def is_running(self) -> bool:
@@ -290,6 +303,176 @@ class PollerDaemon:
                             ),
                         )
 
+        # ── 1b. Optional Omnichannel Sandbox Pull-Sync (Auto-Disabled in Production) ──
+        if self._sandbox_origin is not None:
+            boot_ready = False
+            owner_names_hint: list[str] = []
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, user_id, write=False
+            ) as o_handle:
+                o_keys: UnlockedVaultKeys = getattr(o_handle, "keys")
+                o_prof_repo = VaultProfileAndConsentRepo(
+                    o_handle.session, self._cipher, o_keys, clock=self._clock
+                )
+                o_prof = o_prof_repo.get_user_profile(user_id)
+                if o_prof is not None and o_prof.bootstrap_completed_utc is not None:
+                    boot_ready = True
+                    for al in o_prof.self_aliases:
+                        if "@" not in al and al.strip():
+                            owner_names_hint.append(al.strip())
+
+            if boot_ready:
+                try:
+                    async with self._limiter.acquire(PriorityLane.LOW.value):
+                        wa_events = (
+                            await self._whatsapp_adapter.fetch_sandbox_deliveries(
+                                clean_tid, user_id
+                            )
+                            if self._whatsapp_adapter is not None
+                            else []
+                        )
+                        call_jobs, mtg_jobs = (
+                            await self._audio_adapter.fetch_sandbox_calls_and_meetings(
+                                self._sandbox_origin,
+                                clean_tid,
+                                user_id,
+                                owner_names=owner_names_hint,
+                            )
+                            if self._audio_adapter is not None
+                            else ([], [])
+                        )
+
+                    if wa_events or call_jobs or mtg_jobs:
+                        unseen_wa = []
+                        unseen_calls = []
+                        unseen_mtgs = []
+                        async with self._vault_pool.acquire_user_session(
+                            clean_tid, user_id, write=False
+                        ) as chk_h:
+                            chk_keys: UnlockedVaultKeys = getattr(chk_h, "keys")
+                            chk_thr_repo = ThreadAndEventRepo(
+                                chk_h.session,
+                                self._cipher,
+                                chk_keys,
+                                clock=self._clock,
+                            )
+                            for wa_ev in wa_events:
+                                if not chk_thr_repo.exists_event_by_external_id(
+                                    wa_ev.envelope.external_msg_id
+                                ):
+                                    unseen_wa.append(wa_ev)
+                            for c_idem, c_pay in call_jobs:
+                                c_ref = str(c_pay.get("external_ref_id") or "")
+                                if c_ref and not chk_thr_repo.exists_event_by_external_id(c_ref):
+                                    unseen_calls.append((c_idem, c_pay))
+                            for m_idem, m_pay in mtg_jobs:
+                                m_ref = str(m_pay.get("external_ref_id") or "")
+                                if m_ref and not chk_thr_repo.exists_event_by_external_id(m_ref):
+                                    unseen_mtgs.append((m_idem, m_pay))
+
+                        for wa_ev in unseen_wa:
+                            j_wa = await self._inbound_queue.enqueue_idempotent(
+                                clean_tid,
+                                user_id,
+                                QueueJobKind.WA_INBOUND,
+                                wa_ev.idempotency_key,
+                                wa_ev.model_dump_json(),
+                            )
+                            if j_wa:
+                                enqueued_deltas += 1
+                        for c_idem, c_pay in unseen_calls:
+                            j_c = await self._inbound_queue.enqueue_idempotent(
+                                clean_tid,
+                                user_id,
+                                QueueJobKind.CALL_TRANSCRIPT,
+                                c_idem,
+                                json.dumps(c_pay, separators=(",", ":")),
+                            )
+                            if j_c:
+                                enqueued_deltas += 1
+                        for m_idem, m_pay in unseen_mtgs:
+                            j_m = await self._inbound_queue.enqueue_idempotent(
+                                clean_tid,
+                                user_id,
+                                QueueJobKind.MEETING_TRANSCRIPT,
+                                m_idem,
+                                json.dumps(m_pay, separators=(",", ":")),
+                            )
+                            if j_m:
+                                enqueued_deltas += 1
+                except Exception as exc:
+                    logger.debug(
+                        "[PollerDaemon] Sandbox omnichannel pull skipped for (%s, %s): %s",
+                        clean_tid,
+                        user_id,
+                        exc,
+                    )
+
+        # ── 1c. One-Time Legacy Vault external_thread_id_enc Backfill ─────────
+        user_coord = (clean_tid, user_id)
+        if (
+            user_coord not in self._backfilled_ext_tids_users
+            and isinstance(self._mail_port, GmailRestAdapter)
+        ):
+            has_null_ext = False
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, user_id, write=False
+            ) as bf_r:
+                null_row = bf_r.session.scalar(
+                    select(ThreadModel.thread_id)
+                    .where(
+                        ThreadModel.channel == "EMAIL",
+                        ThreadModel.external_thread_id_enc.is_(None),
+                    )
+                    .limit(1)
+                )
+                has_null_ext = null_row is not None
+            if not has_null_ext:
+                self._backfilled_ext_tids_users.add(user_coord)
+            else:
+                try:
+                    provider_tids = await self._mail_port.list_thread_ids(
+                        clean_tid, user_id, max_total=500
+                    )
+                    if provider_tids:
+                        async with self._vault_pool.acquire_user_session(
+                            clean_tid, user_id, write=True
+                        ) as bf_w:
+                            bf_keys: UnlockedVaultKeys = getattr(bf_w, "keys")
+                            bf_repo = ThreadAndEventRepo(
+                                bf_w.session,
+                                self._cipher,
+                                bf_keys,
+                                clock=self._clock,
+                            )
+                            hmac_to_ext = {
+                                self._cipher.blind_hmac(ptid, bf_keys.k_hmac): ptid
+                                for ptid in provider_tids
+                            }
+                            null_models = bf_w.session.scalars(
+                                select(ThreadModel).where(
+                                    ThreadModel.channel == "EMAIL",
+                                    ThreadModel.external_thread_id_enc.is_(None),
+                                )
+                            ).all()
+                            for n_row in null_models:
+                                matched_ext = hmac_to_ext.get(n_row.external_thread_hmac)
+                                if matched_ext:
+                                    bf_repo.update_thread_overlay_meta(
+                                        n_row.thread_id,
+                                        {"external_thread_id": matched_ext},
+                                        external_thread_id=matched_ext,
+                                        now_utc=now_utc,
+                                    )
+                    self._backfilled_ext_tids_users.add(user_coord)
+                except Exception as exc:
+                    logger.debug(
+                        "[PollerDaemon] Legacy external_thread_id backfill skipped for (%s, %s): %s",
+                        clean_tid,
+                        user_id,
+                        exc,
+                    )
+
         # ── 2. Pre-inspect active draft threads for native SENT drift ─────────
         drift_candidates: list[tuple[str, str, Any]] = []
         if self._mail_port is not None:
@@ -313,11 +496,13 @@ class PollerDaemon:
                     thr_rec = thr_repo_r.get_thread_by_id(d_row.thread_id)
                     if thr_rec is None:
                         continue
-                    ext_tid = f"ext:{thr_rec.thread_id}"
-                    if self._external_thread_id_resolver is not None:
-                        ext_tid = self._external_thread_id_resolver(
+                    ext_tid = thr_rec.external_thread_id or (
+                        self._external_thread_id_resolver(
                             clean_tid, user_id, thr_rec.thread_id
                         )
+                        if self._external_thread_id_resolver is not None
+                        else f"ext:{thr_rec.thread_id}"
+                    )
                     drift_candidates.append(
                         (thr_rec.thread_id, ext_tid, thr_rec.updated_at_utc)
                     )
@@ -351,7 +536,7 @@ class PollerDaemon:
                 superseded_drafts += inv_count
                 thr_obj = thr_repo.get_thread_by_id(drifted_tid)
                 if thr_obj is not None:
-                    ext_tid = (
+                    ext_tid = thr_obj.external_thread_id or (
                         self._external_thread_id_resolver(
                             clean_tid, user_id, thr_obj.thread_id
                         )
@@ -403,7 +588,7 @@ class PollerDaemon:
                 thr_m1 = thr_repo.get_thread_by_id(m1_row.thread_id)
                 if thr_m1 is None:
                     continue
-                ext_tid = (
+                ext_tid = thr_m1.external_thread_id or (
                     self._external_thread_id_resolver(
                         clean_tid, user_id, thr_m1.thread_id
                     )
@@ -490,6 +675,14 @@ class PollerDaemon:
                         cp_c = contact_repo.get_by_id(cmt.counterparty_contact_id)
                         if cp_c is not None:
                             cp_handle = cp_c.primary_handle
+                    if not cp_handle:
+                        ov_sh = thr_cmt.overlay_meta.get("sender_handle")
+                        if isinstance(ov_sh, str) and ov_sh and ov_sh != "counterparty@example.com":
+                            cp_handle = ov_sh
+                    if not cp_handle:
+                        resolved_cp = thr_repo.resolve_thread_counterparty(thr_cmt.thread_id)
+                        if resolved_cp is not None:
+                            cp_handle = resolved_cp.primary_handle
                     if not cp_handle and self._sender_handle_resolver is not None:
                         cp_handle = self._sender_handle_resolver(
                             clean_tid, user_id, thr_cmt.thread_id
@@ -525,7 +718,7 @@ class PollerDaemon:
                         ),
                         now_utc=now_utc,
                     )
-                    ext_tid = (
+                    ext_tid = thr_cmt.external_thread_id or (
                         self._external_thread_id_resolver(
                             clean_tid, user_id, thr_cmt.thread_id
                         )
@@ -584,7 +777,7 @@ class PollerDaemon:
 
                 p_thr = thr_repo.get_thread_by_id(ch_row.thread_id)
                 if p_thr is not None:
-                    ext_tid = (
+                    ext_tid = p_thr.external_thread_id or (
                         self._external_thread_id_resolver(
                             clean_tid, user_id, p_thr.thread_id
                         )

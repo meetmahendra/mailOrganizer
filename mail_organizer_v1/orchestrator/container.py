@@ -261,10 +261,22 @@ class MailOrganizerContainer:
                 clock=self.clock,
             )
         )
-        self.whatsapp_adapter: WhatsAppAdapter = WhatsAppAdapter(
-            http_client=self._http_client,
-            outbox=self._outbox,
-            clock=self.clock,
+        sandbox_origin = self.settings.resolve_sandbox_origin()
+        self.whatsapp_adapter: WhatsAppAdapter = (
+            WhatsAppAdapter(
+                graph_base_url=f"{sandbox_origin}/v21.0",
+                access_token="sandbox-token",
+                phone_number_id="109876543210",
+                http_client=self._http_client,
+                outbox=self._outbox,
+                clock=self.clock,
+            )
+            if sandbox_origin is not None
+            else WhatsAppAdapter(
+                http_client=self._http_client,
+                outbox=self._outbox,
+                clock=self.clock,
+            )
         )
         self.whatsapp_port: WhatsAppChannelPort = (
             whatsapp_port if whatsapp_port is not None else self.whatsapp_adapter
@@ -278,13 +290,13 @@ class MailOrganizerContainer:
                 clock=self.clock,
             )
         )
+        self.audio_adapter: EphemeralRamAudioAdapter = EphemeralRamAudioAdapter(
+            webhook_secret=self.settings.transcript_webhook_secret,
+            http_client=self._http_client,
+            clock=self.clock,
+        )
         self.audio_port: EphemeralAudioPort = (
-            audio_port
-            if audio_port is not None
-            else EphemeralRamAudioAdapter(
-                webhook_secret=self.settings.transcript_webhook_secret,
-                clock=self.clock,
-            )
+            audio_port if audio_port is not None else self.audio_adapter
         )
         self.scanner_port: DocumentScannerPort = (
             scanner_port if scanner_port is not None else AttachmentMathOcrAdapter()
@@ -417,6 +429,17 @@ class MailOrganizerContainer:
             inbound_queue=self.inbound_queue,
             cipher=self.cipher,
             mail_port=self.mail_port,
+            whatsapp_adapter=(
+                self.whatsapp_port
+                if isinstance(self.whatsapp_port, WhatsAppAdapter)
+                else self.whatsapp_adapter
+            ),
+            audio_adapter=(
+                self.audio_port
+                if isinstance(self.audio_port, EphemeralRamAudioAdapter)
+                else self.audio_adapter
+            ),
+            sandbox_origin=sandbox_origin,
             tenant_service=self.tenant_service,
             external_thread_id_resolver=self.resolve_external_thread_id,
             sender_handle_resolver=self._resolve_poller_sender_handle,
@@ -488,6 +511,51 @@ class MailOrganizerContainer:
         if self._surface_overlay_listener is not None:
             self._surface_overlay_listener(tenant_id.strip(), int(user_id), thread_id, curr)
 
+    def _try_read_thread_from_vault_disk(
+        self,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> tuple[str | None, dict[str, Any], tuple[str, str, RelationshipTier] | None]:
+        """Read durable `(external_thread_id, overlay_meta, counterparty)` directly from `vault.db` on cold RAM miss."""
+        from mail_organizer_v1.storage.repositories import (
+            ThreadAndEventRepo,
+            VaultProfileAndConsentRepo,
+        )
+
+        vault_path = self.vault_pool.resolve_vault_path(tenant_id, user_id)
+        if not vault_path.is_file():
+            return None, {}, None
+        try:
+            keys = self.resolve_or_provision_keys(tenant_id, user_id)
+        except Exception:
+            return None, {}, None
+        eng = create_engine(f"sqlite:///{vault_path.as_posix()}", future=True)
+        try:
+            with Session(eng) as sess:
+                thr_repo = ThreadAndEventRepo(
+                    sess, self.cipher, keys, clock=self.clock
+                )
+                thr = thr_repo.get_thread_by_id(thread_id)
+                if thr is None:
+                    return None, {}, None
+                prof_repo = VaultProfileAndConsentRepo(
+                    sess, self.cipher, keys, clock=self.clock
+                )
+                prof = prof_repo.get_user_profile(user_id)
+                aliases = prof.self_aliases if prof is not None else ()
+                cp = thr_repo.resolve_thread_counterparty(thread_id, aliases)
+                cp_tuple = (
+                    (cp.primary_handle, cp.display_name, cp.relationship_tier)
+                    if cp is not None
+                    else None
+                )
+                return thr.external_thread_id, dict(thr.overlay_meta), cp_tuple
+        except Exception:
+            return None, {}, None
+        finally:
+            eng.dispose()
+
     def resolve_external_thread_id(
         self,
         tenant_id: str,
@@ -496,14 +564,28 @@ class MailOrganizerContainer:
     ) -> str:
         clean_tid = tenant_id.strip()
         uid = int(user_id)
-        lookup = getattr(self, "_external_tid_lookup", None)
-        if callable(lookup):
-            res = lookup(clean_tid, uid, thread_id)
-            if isinstance(res, str) and res:
-                return res
         stored = self._thread_meta.get((clean_tid, uid, thread_id), {}).get(
             "external_thread_id"
         )
+        if isinstance(stored, str) and stored and not stored.startswith("ext:"):
+            return stored
+        lookup = getattr(self, "_external_tid_lookup", None)
+        if callable(lookup):
+            res = lookup(clean_tid, uid, thread_id)
+            if isinstance(res, str) and res and not res.startswith("ext:"):
+                return res
+        db_ext, db_meta, _ = self._try_read_thread_from_vault_disk(
+            clean_tid, uid, thread_id
+        )
+        if db_ext:
+            self._thread_meta.setdefault((clean_tid, uid, thread_id), {}).update(
+                {"external_thread_id": db_ext, **db_meta}
+            )
+            return db_ext
+        if callable(lookup):
+            res_fallback = lookup(clean_tid, uid, thread_id)
+            if isinstance(res_fallback, str) and res_fallback:
+                return res_fallback
         return str(stored) if stored else f"ext:{thread_id}"
 
     def _resolve_decision_sender_info(
@@ -517,14 +599,49 @@ class MailOrganizerContainer:
         lookup = getattr(self, "_sender_info_lookup", None)
         if callable(lookup):
             res = lookup(clean_tid, uid, thread_id)
-            if isinstance(res, tuple) and len(res) == 3:
+            if (
+                isinstance(res, tuple)
+                and len(res) == 3
+                and res[0] not in ("", "counterparty@example.com")
+            ):
                 return res
         meta = self._thread_meta.get((clean_tid, uid, thread_id), {})
-        sh = str(meta.get("sender_handle") or "counterparty@example.com")
-        sn = str(meta.get("sender_display_name") or "Counterparty")
+        sh = str(meta.get("sender_handle") or "")
+        sn = str(meta.get("sender_display_name") or "")
         rt = meta.get("recipient_tier")
-        tier = rt if isinstance(rt, RelationshipTier) else RelationshipTier.CLIENT
-        return (sh, sn, tier)
+        if sh and sh != "counterparty@example.com":
+            tier = (
+                rt
+                if isinstance(rt, RelationshipTier)
+                else (
+                    RelationshipTier(str(rt))
+                    if isinstance(rt, str)
+                    and rt in {m.value for m in RelationshipTier}
+                    else RelationshipTier.CLIENT
+                )
+            )
+            return (sh, sn or sh, tier)
+        _, db_meta, cp_tuple = self._try_read_thread_from_vault_disk(
+            clean_tid, uid, thread_id
+        )
+        db_sh = str(db_meta.get("sender_handle") or "")
+        if db_sh and db_sh != "counterparty@example.com":
+            db_sn = str(db_meta.get("sender_display_name") or db_sh)
+            db_rt = db_meta.get("recipient_tier")
+            db_tier = (
+                RelationshipTier(str(db_rt))
+                if isinstance(db_rt, str)
+                and db_rt in {m.value for m in RelationshipTier}
+                else RelationshipTier.CLIENT
+            )
+            return (db_sh, db_sn, db_tier)
+        if cp_tuple is not None:
+            return cp_tuple
+        if callable(lookup):
+            res_fb = lookup(clean_tid, uid, thread_id)
+            if isinstance(res_fb, tuple) and len(res_fb) == 3:
+                return res_fb
+        return ("counterparty@example.com", "Counterparty", RelationshipTier.CLIENT)
 
     def _resolve_worker_sender_info(
         self,

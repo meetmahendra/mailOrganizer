@@ -207,6 +207,13 @@ class MailOrganizerSettings(BaseSettings):
         min_length=8,
         description="Gmail REST API base URL (override to http://127.0.0.1:8090/gmail/v1/users/me for SOS).",
     )
+    omnichannel_sandbox_base_url: str = Field(
+        default="",
+        description=(
+            "Optional local omnichannel simulator origin (e.g. http://127.0.0.1:8090); "
+            "auto-derived when gmail_base_url points to a non-Google sandbox."
+        ),
+    )
     orchestrator_public_base_url: str = Field(
         default="http://localhost:8002",
         min_length=8,
@@ -281,6 +288,19 @@ class MailOrganizerSettings(BaseSettings):
         return hashlib.sha256(
             mk + f"|mo2_user_salt|{tenant_id.strip()}|{int(user_id)}".encode("utf-8")
         ).digest()
+
+    def resolve_sandbox_origin(self) -> str | None:
+        """Return simulator origin (e.g. `http://127.0.0.1:8090`) when running against a local sandbox, else `None`."""
+        from urllib.parse import urlparse
+
+        explicit = self.omnichannel_sandbox_base_url.strip().rstrip("/")
+        if explicit:
+            return explicit
+        parsed = urlparse(self.gmail_base_url.strip())
+        host = (parsed.netloc or "").lower()
+        if parsed.scheme in {"http", "https"} and host and "googleapis.com" not in host:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return None
 
 
 _settings_singleton: MailOrganizerSettings | None = None

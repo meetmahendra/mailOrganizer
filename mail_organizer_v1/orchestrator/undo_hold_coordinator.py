@@ -176,11 +176,17 @@ class UndoHoldCoordinator:
                     continue
 
                 thread = thr_repo.get_thread_by_id(draft.thread_id)
-                ext_thread_id = f"ext:{draft.thread_id}"
-                if self._external_thread_id_resolver is not None:
-                    ext_thread_id = self._external_thread_id_resolver(
-                        clean_tid, user_id, draft.thread_id
+                ext_thread_id = (
+                    thread.external_thread_id
+                    if thread is not None and thread.external_thread_id
+                    else (
+                        self._external_thread_id_resolver(
+                            clean_tid, user_id, draft.thread_id
+                        )
+                        if self._external_thread_id_resolver is not None
+                        else f"ext:{draft.thread_id}"
                     )
+                )
 
                 # 1. Re-check native external SENT drift before enqueuing
                 since_dt = (
@@ -230,7 +236,12 @@ class UndoHoldCoordinator:
                         continue
 
                 # 2. Compute DQ1 & run LearningFlywheel (PROC-C08)
-                ai_baseline = self._baseline_ai_bodies.get(draft.draft_id, draft.body_text)
+                db_baseline = draft_repo.get_ai_baseline_body(draft.draft_id)
+                ai_baseline = (
+                    db_baseline
+                    if db_baseline is not None
+                    else self._baseline_ai_bodies.get(draft.draft_id, draft.body_text)
+                )
                 dq1_val: float | None = None
                 if self._flywheel is not None:
                     primary_to = draft.to_handles[0] if draft.to_handles else ""
@@ -425,6 +436,24 @@ class OutboxTransmitterDispatcher:
             payload.get("external_thread_id")
             or (f"o1:{chase_id}" if chase_id else f"ext:{thread_id}")
         )
+        if (
+            not chase_id
+            and thread_id
+            and (not ext_thread_id or ext_thread_id.startswith("ext:"))
+        ):
+            try:
+                async with self._vault_pool.acquire_user_session(
+                    tenant_id, user_id, write=False
+                ) as t_handle:
+                    t_keys: UnlockedVaultKeys = getattr(t_handle, "keys")
+                    t_repo = ThreadAndEventRepo(
+                        t_handle.session, self._cipher, t_keys, clock=self._clock
+                    )
+                    t_rec = t_repo.get_thread_by_id(thread_id)
+                    if t_rec is not None and t_rec.external_thread_id:
+                        ext_thread_id = t_rec.external_thread_id
+            except Exception:
+                pass
         to_handles = [str(h) for h in payload.get("to_handles", []) if str(h).strip()]
         cc_handles = [str(h) for h in payload.get("cc_handles", []) if str(h).strip()]
         raw_subject = str(payload.get("subject", "(no subject)"))

@@ -252,12 +252,15 @@ def _extract_body_and_headers(
 
     if msg_type in {"audio", "voice", "image", "document", "video", "sticker"}:
         media_obj = msg.get(msg_type)
+        if media_obj is None and msg_type == "voice":
+            media_obj = msg.get("audio")
         if isinstance(media_obj, Mapping):
             media_id = str(media_obj.get("id", "")).strip()
             mime_val = str(media_obj.get("mime_type", "")).strip()
             sha_val = str(media_obj.get("sha256", "")).strip()
             caption = str(media_obj.get("caption", "")).strip()
             fname = str(media_obj.get("filename", "")).strip()
+            inline_transcript = str(media_obj.get("transcript_text", "")).strip()
             if media_id:
                 headers["X-WA-Media-Id"] = media_id
             if mime_val:
@@ -266,6 +269,9 @@ def _extract_body_and_headers(
                 headers["X-WA-Media-Sha256"] = sha_val
             if fname:
                 headers["X-WA-Filename"] = fname
+            if inline_transcript:
+                headers["X-WA-Voice-Transcript"] = "true"
+                return inline_transcript, headers, action, target_wamid
             placeholder = caption or (f"[{msg_type.upper()}:{fname or media_id or 'attachment'}]")
             return placeholder, headers, action, target_wamid
 
@@ -317,7 +323,31 @@ def parse_wa_coex_events(
     events: list[WaCoexWebhookEvent] = []
     entries = payload.get("entry")
     if not isinstance(entries, list):
-        return events
+        flat_msgs = payload.get("messages")
+        if isinstance(flat_msgs, list):
+            entries = [
+                {
+                    "changes": [
+                        {
+                            "field": str(payload.get("field") or "messages"),
+                            "value": {
+                                "metadata": {
+                                    "phone_number_id": str(
+                                        payload.get("phone_number_id") or ""
+                                    ),
+                                    "display_phone_number": str(
+                                        payload.get("display_phone_number") or ""
+                                    ),
+                                },
+                                "contacts": payload.get("contacts") or [],
+                                "messages": flat_msgs,
+                            },
+                        }
+                    ]
+                }
+            ]
+        else:
+            return events
 
     ref_utc = reference_utc.astimezone(timezone.utc) if reference_utc is not None else None
 
@@ -373,18 +403,29 @@ def parse_wa_coex_events(
                     wamid = str(msg.get("id", "")).strip()
                     if not wamid:
                         continue
-                    from_raw = str(msg.get("from", "")).strip()
+                    from_raw = str(msg.get("from") or msg.get("from_phone") or "").strip()
+                    to_raw = str(msg.get("to") or msg.get("to_phone") or "").strip()
                     sender_e164 = _safe_normalize_handle(from_raw)
+                    recipient_e164 = (
+                        _safe_normalize_handle(to_raw) if to_raw else biz_handle
+                    )
+                    is_echo = bool(msg.get("is_smb_message_echo"))
                     display_name = (
-                        contact_names.get(sender_e164)
-                        or contact_names.get(from_raw)
-                        or sender_e164
+                        "Business App Owner"
+                        if is_echo
+                        else (
+                            contact_names.get(sender_e164)
+                            or contact_names.get(from_raw)
+                            or sender_e164
+                        )
                     )
                     ts_utc = _parse_unix_or_iso_utc(
                         msg.get("timestamp"), ref_utc or default_epoch_utc
                     )
                     body_text, hdrs, action, target_wamid = _extract_body_and_headers(msg)
-                    hdrs["X-WA-Field"] = "messages"
+                    if is_echo and action == "MESSAGE":
+                        action = "SMB_ECHO"
+                    hdrs["X-WA-Field"] = "smb_message_echoes" if is_echo else "messages"
                     hdrs["X-WA-Wamid"] = wamid
 
                     cancel_flag = False
@@ -398,22 +439,23 @@ def parse_wa_coex_events(
                         tenant_id, wamid, event_action=action, revision_token=rev_tok
                     )
 
+                    peer_thread_e164 = recipient_e164 if is_echo else sender_e164
                     env = RawIngressEnvelope(
                         tenant_id=tenant_id,
                         user_id=user_id,
                         channel=ChannelKind.WHATSAPP,
                         external_msg_id=wamid,
-                        external_thread_id=f"wa:{sender_e164}",
-                        direction=EventDirection.INBOUND,
+                        external_thread_id=f"wa:{peer_thread_e164}",
+                        direction=EventDirection.SMB_ECHO if is_echo else EventDirection.INBOUND,
                         sender_handle=sender_e164,
                         sender_display_name=display_name,
-                        to_handles=(biz_handle,),
+                        to_handles=(recipient_e164,),
                         cc_handles=(),
                         bcc_detected=False,
                         reply_to_handle=sender_e164,
                         in_reply_to_msg_id=in_reply_to,
                         headers_map=hdrs,
-                        spf_dkim_status="WA_META_SIGNED",
+                        spf_dkim_status="WA_COEX_ECHO" if is_echo else "WA_META_SIGNED",
                         subject="",
                         body_text=body_text,
                         occurred_at_utc=ts_utc,
@@ -443,8 +485,10 @@ def parse_wa_coex_events(
                     wamid = str(echo.get("id", "")).strip()
                     if not wamid:
                         continue
-                    from_raw = str(echo.get("from") or biz_handle).strip()
-                    to_raw = str(echo.get("to", "")).strip()
+                    from_raw = str(
+                        echo.get("from") or echo.get("from_phone") or biz_handle
+                    ).strip()
+                    to_raw = str(echo.get("to") or echo.get("to_phone") or "").strip()
                     sender_e164 = _safe_normalize_handle(from_raw)
                     recipient_e164 = _safe_normalize_handle(to_raw)
                     ts_utc = _parse_unix_or_iso_utc(

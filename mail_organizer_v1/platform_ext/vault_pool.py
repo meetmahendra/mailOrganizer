@@ -534,7 +534,21 @@ class SovereignVaultPool:
                 cnt_row = mem_conn.execute(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mo2_%'"
                 ).fetchone()
-                has_all_tables = cnt_row is not None and int(cnt_row[0]) >= 26
+                thr_cols = {
+                    str(r[1])
+                    for r in mem_conn.execute("PRAGMA table_info(mo2_threads);").fetchall()
+                }
+                drf_cols = {
+                    str(r[1])
+                    for r in mem_conn.execute("PRAGMA table_info(mo2_staged_drafts);").fetchall()
+                }
+                has_all_tables = (
+                    cnt_row is not None
+                    and int(cnt_row[0]) >= 26
+                    and "external_thread_id_enc" in thr_cols
+                    and "overlay_meta_enc" in thr_cols
+                    and "ai_baseline_body_enc" in drf_cols
+                )
                 if has_all_tables:
                     mem_conn.execute(_VAULT_HEADER_DDL)
                     mem_conn.execute(
@@ -582,7 +596,21 @@ class SovereignVaultPool:
                 cnt_row = probe.execute(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mo2_%'"
                 ).fetchone()
-                has_all_tables = cnt_row is not None and int(cnt_row[0]) >= 26
+                thr_cols = {
+                    str(r[1])
+                    for r in probe.execute("PRAGMA table_info(mo2_threads);").fetchall()
+                }
+                drf_cols = {
+                    str(r[1])
+                    for r in probe.execute("PRAGMA table_info(mo2_staged_drafts);").fetchall()
+                }
+                has_all_tables = (
+                    cnt_row is not None
+                    and int(cnt_row[0]) >= 26
+                    and "external_thread_id_enc" in thr_cols
+                    and "overlay_meta_enc" in thr_cols
+                    and "ai_baseline_body_enc" in drf_cols
+                )
                 if has_all_tables:
                     probe.execute(_VAULT_HEADER_DDL)
                     probe.execute(
@@ -1103,7 +1131,25 @@ class SovereignVaultPool:
                 cnt_row = probe_c.exec_driver_sql(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mo2_%'"
                 ).fetchone()
-                already_provisioned = cnt_row is not None and int(cnt_row[0]) >= 26
+                thr_cols = {
+                    str(r[1])
+                    for r in probe_c.exec_driver_sql(
+                        "PRAGMA table_info(mo2_threads);"
+                    ).fetchall()
+                }
+                drf_cols = {
+                    str(r[1])
+                    for r in probe_c.exec_driver_sql(
+                        "PRAGMA table_info(mo2_staged_drafts);"
+                    ).fetchall()
+                }
+                already_provisioned = (
+                    cnt_row is not None
+                    and int(cnt_row[0]) >= 26
+                    and "external_thread_id_enc" in thr_cols
+                    and "overlay_meta_enc" in thr_cols
+                    and "ai_baseline_body_enc" in drf_cols
+                )
             if already_provisioned:
                 self._known_26table_vaults.add(coord)
         if not already_provisioned:
@@ -1111,6 +1157,7 @@ class SovereignVaultPool:
                 self._schema_initializer(engine)
             with engine.begin() as conn:
                 conn.exec_driver_sql(_VAULT_HEADER_DDL)
+            self._known_26table_vaults.add(coord)
 
         unlocked_keys = self._resolve_keys_for_open_locked(
             tenant_id, user_id, vault_path, now_utc

@@ -696,6 +696,20 @@ async def run_bootstrap_job(
     persisted_boot_commitments: list[CommitmentDto] = []
     for summary in base_report.thread_summaries:
         proj_id = project_id_by_cluster.get(summary.project_cluster_key)
+        cp_canon = canonicalize_handle(summary.counterparty_handle)
+        cp_cid = contact_id_by_handle.get(cp_canon)
+        cp_rec = contact_repo.get_by_id(cp_cid) if cp_cid is not None else None
+        boot_overlay: dict[str, Any] = {
+            "external_thread_id": summary.external_thread_id,
+        }
+        if cp_rec is not None:
+            boot_overlay["sender_handle"] = cp_rec.primary_handle
+            boot_overlay["sender_display_name"] = cp_rec.display_name
+            boot_overlay["recipient_tier"] = cp_rec.relationship_tier.value
+        elif cp_canon:
+            boot_overlay["sender_handle"] = cp_canon
+            boot_overlay["sender_display_name"] = cp_canon
+            boot_overlay["recipient_tier"] = summary.counterparty_tier.value
         t_rec = thread_repo.upsert_thread(
             external_thread_id=summary.external_thread_id,
             channel=summary.channel,
@@ -716,6 +730,7 @@ async def run_bootstrap_job(
                 if summary.ui_zone == UiZone.ACTION_QUEUE
                 else BallInCourt.NONE
             ),
+            overlay_meta=boot_overlay,
             now_utc=t_start,
         )
         last_event_id: str | None = None
@@ -791,6 +806,7 @@ async def run_bootstrap_job(
             if thread_repo.exists_event_by_external_id(d_env.external_msg_id):
                 continue
             d_clean = strip_quotes_and_boilerplate(d_env.body_text).authored_body_clean or d_env.body_text
+            d_sender_canon = canonicalize_handle(d_env.sender_handle) or d_env.sender_handle
             d_thr = thread_repo.upsert_thread(
                 external_thread_id=d_env.external_thread_id,
                 channel=d_env.channel,
@@ -800,6 +816,11 @@ async def run_bootstrap_job(
                 recipient_action=RecipientAction.DECIDE_APPROVE,
                 urgency_tier=UrgencyTier.NORMAL,
                 subject=d_env.subject or "(no subject)",
+                overlay_meta={
+                    "external_thread_id": d_env.external_thread_id,
+                    "sender_handle": d_sender_canon,
+                    "sender_display_name": d_env.sender_display_name or d_sender_canon,
+                },
                 now_utc=clk.now_utc(),
             )
             thread_repo.append_event(
@@ -819,7 +840,7 @@ async def run_bootstrap_job(
     for thr in thread_repo.list_threads_by_zone():
         if thr.workflow_state == ThreadWorkflowState.PENDING_BOOTSTRAP_GATE:
             thread_repo.upsert_thread(
-                external_thread_id=thr.thread_id,
+                external_thread_id=thr.external_thread_id or f"ext:{thr.thread_id}",
                 thread_id=thr.thread_id,
                 channel=thr.channel,
                 dek_scope=thr.dek_scope,

@@ -44,6 +44,8 @@ from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope
 from mail_organizer_v1.contracts.ports import WhatsAppChannelPort, WhatsAppProviderPort
 from mail_organizer_v1.platform_ext.wa_coex_ingress import (
     WA_COEX_HISTORY_WINDOW_DAYS,
+    WaCoexWebhookEvent,
+    parse_wa_coex_events,
     parse_wa_coex_webhook_payload,
 )
 
@@ -151,6 +153,51 @@ class WhatsAppAdapter:
         )
         return f"OUTBOX:{queued_id}"
 
+    def _is_custom_sandbox_graph(self) -> bool:
+        return self._graph_base_url.lower() != DEFAULT_META_GRAPH_V21_URL.lower()
+
+    async def _send_sandbox_text_message(
+        self,
+        to_phone_e164: str,
+        body_text: str,
+    ) -> str | None:
+        phone_id = (self._phone_number_id or "109876543210").strip()
+        token = (self._access_token or "sandbox-token").strip()
+        own_client = self._external_client is None
+        client = (
+            self._external_client
+            if self._external_client is not None
+            else httpx.AsyncClient(timeout=10.0)
+        )
+        try:
+            resp = await client.post(
+                f"{self._graph_base_url}/{phone_id}/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "messaging_product": "whatsapp",
+                    "to": to_phone_e164,
+                    "type": "text",
+                    "text": {"body": body_text[:4096]},
+                },
+            )
+            if resp.is_success:
+                data = resp.json()
+                if isinstance(data, dict):
+                    msgs = data.get("messages")
+                    if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+                        mid = msgs[0].get("id")
+                        if mid:
+                            return str(mid)
+                    if data.get("id"):
+                        return str(data["id"])
+                return f"wamid.sbx.{hashlib.sha256(body_text.encode('utf-8')).hexdigest()[:16]}"
+        except Exception:
+            return None
+        finally:
+            if own_client:
+                await client.aclose()
+        return None
+
     async def send_session_or_template_msg(
         self,
         tenant_id: str,
@@ -166,6 +213,11 @@ class WhatsAppAdapter:
         clean_body = body_text.strip()
         if not clean_body:
             raise ValueError("WhatsApp outbound body_text must not be empty.")
+
+        if self._is_custom_sandbox_graph():
+            sbx_id = await self._send_sandbox_text_message(norm_phone, clean_body)
+            if sbx_id is not None:
+                return sbx_id
 
         if is_within_24h_service_window(last_inbound_utc, now_utc):
             msg_id = await send_whatsapp_message(
@@ -237,6 +289,14 @@ class WhatsAppAdapter:
             footer_text=footer_text,
         )
         buttons: list[dict[str, str]] = formatted["buttons"]
+
+        if self._is_custom_sandbox_graph():
+            btn_lines = " | ".join(f"[{b['title']}]" for b in buttons)
+            sbx_btn_id = await self._send_sandbox_text_message(
+                norm_phone, f"{formatted['body_text']}\n{btn_lines}"
+            )
+            if sbx_btn_id is not None:
+                return sbx_btn_id
 
         # When caller passes explicit window timestamps and 24h has elapsed, use Utility Template
         if now_utc is not None and not is_within_24h_service_window(last_inbound_utc, now_utc):
@@ -337,6 +397,16 @@ class WhatsAppAdapter:
                 )
                 params = None  # Paging URLs already carry query params
                 if not resp.is_success:
+                    if resp.status_code == 404 and self._is_custom_sandbox_graph():
+                        sbx_events = await self.fetch_sandbox_deliveries(tenant_id, user_id)
+                        for ev_item in sbx_events:
+                            env = ev_item.envelope
+                            if (
+                                env.occurred_at_utc >= effective_cutoff
+                                and env.external_msg_id not in seen_ids
+                            ):
+                                seen_ids.add(env.external_msg_id)
+                                envelopes.append(env)
                     break
                 body = resp.json()
                 if not isinstance(body, dict):
@@ -408,6 +478,47 @@ class WhatsAppAdapter:
                 await client.aclose()
 
         return envelopes
+
+    async def fetch_sandbox_deliveries(
+        self,
+        tenant_id: str,
+        user_id: int,
+    ) -> list[WaCoexWebhookEvent]:
+        """Pull delivered WhatsApp Coexistence webhook envelopes from a local sandbox (`/webhooks/deliveries`)."""
+        if not self._is_custom_sandbox_graph():
+            return []
+        now_utc = self._clock.now_utc()
+        own_client = self._external_client is None
+        client = (
+            self._external_client
+            if self._external_client is not None
+            else httpx.AsyncClient(timeout=10.0)
+        )
+        events: list[WaCoexWebhookEvent] = []
+        seen_wamids: set[str] = set()
+        try:
+            resp = await client.get(f"{self._graph_base_url}/webhooks/deliveries")
+            if not resp.is_success:
+                return []
+            payloads = resp.json()
+            if not isinstance(payloads, list):
+                return []
+            for item in payloads:
+                if not isinstance(item, Mapping):
+                    continue
+                for parsed_ev in parse_wa_coex_events(
+                    tenant_id, user_id, item, reference_utc=now_utc
+                ):
+                    wamid = parsed_ev.envelope.external_msg_id
+                    if wamid not in seen_wamids:
+                        seen_wamids.add(wamid)
+                        events.append(parsed_ev)
+        except Exception:
+            return []
+        finally:
+            if own_client:
+                await client.aclose()
+        return events
 
     def parse_coex_webhook_payload(
         self,

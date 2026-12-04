@@ -332,6 +332,7 @@ class ThreadModel(UserVaultBase):
 
     thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
     external_thread_hmac: Mapped[str] = mapped_column(Text, nullable=False)
+    external_thread_id_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     project_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("mo2_projects.project_id"), nullable=True
@@ -365,6 +366,7 @@ class ThreadModel(UserVaultBase):
     precomputed_diff_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     cnt_rev_table_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     loss_aversion_banner_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    overlay_meta_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
 
 
@@ -715,6 +717,7 @@ class StagedDraftModel(UserVaultBase):
     recipients_enc: Mapped[str] = mapped_column(Text, nullable=False)
     subject_enc: Mapped[str] = mapped_column(Text, nullable=False)
     body_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    ai_baseline_body_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     voice_gist_pills_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     track_changes_spans_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     attached_vault_ids_enc: Mapped[str] = mapped_column(

@@ -1,0 +1,597 @@
+# Copyright 2026 Mahendra GURAV
+# Licensed under the Apache License, Version 2.0
+
+"""Regression tests for durable `vault.db` restart survival & omnichannel sandbox pull-sync."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+import httpx
+import pytest
+
+from core_platform.app.outbox.queue import PlatformOutboxQueue
+
+from mail_organizer_v1.adapters.transcript_ram_webhooks import (
+    EphemeralRamAudioAdapter,
+    parse_meeting_export_event,
+    parse_recorded_call_event,
+)
+from mail_organizer_v1.adapters.whatsapp_adapter import WhatsAppAdapter
+from mail_organizer_v1.cognition.llm_schema_adapter import (
+    DeterministicOfflineInferenceAdapter,
+)
+from mail_organizer_v1.config import MailOrganizerSettings
+from mail_organizer_v1.contracts.clock import ManualSteppingClock
+from mail_organizer_v1.contracts.enums import (
+    ChannelKind,
+    DekScope,
+    DraftDispatchMode,
+    DraftStatus,
+    EventDirection,
+    PrivacyMode,
+    RelationshipTier,
+)
+from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope
+from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+from mail_organizer_v1.platform_ext.wa_coex_ingress import parse_wa_coex_events
+from mail_organizer_v1.plugin import MailOrganizerApplication
+from mail_organizer_v1.storage.migrations import ensure_vault_schema
+from mail_organizer_v1.storage.repositories import (
+    ContactAndIdentityRepo,
+    DraftAndChaseRepo,
+    ProjectAndSituationRepo,
+    SemanticAtomAndFactRepo,
+    ThreadAndEventRepo,
+    VaultProfileAndConsentRepo,
+)
+
+
+class _RecordingMailPort:
+    def __init__(self) -> None:
+        self.sent_calls: list[dict[str, Any]] = []
+
+    async def fetch_send_as_aliases(
+        self, _tenant_id: str, _user_id: int
+    ) -> tuple[str, ...]:
+        return ("priya.kulkarni@meridianadvisory.in",)
+
+    async def fetch_stratified_90d(
+        self, _tenant_id: str, _user_id: int, _since_utc: datetime
+    ) -> tuple[list[RawIngressEnvelope], str | None]:
+        return [], "100"
+
+    async def fetch_history_delta(
+        self, _tenant_id: str, _user_id: int, start_history_id: str
+    ) -> tuple[list[RawIngressEnvelope], str]:
+        return [], start_history_id
+
+    async def search_archive_messages(
+        self, _tenant_id: str, _user_id: int, _query: str, max_results: int = 20
+    ) -> list[RawIngressEnvelope]:
+        _ = max_results
+        return []
+
+    async def has_external_sent_reply_since(
+        self,
+        _tenant_id: str,
+        _user_id: int,
+        external_thread_id: str,
+        _since_utc: datetime,
+    ) -> bool:
+        assert not external_thread_id.startswith("ext:"), (
+            f"Leaked synthetic external_thread_id to provider: {external_thread_id}"
+        )
+        return False
+
+    async def create_native_draft(
+        self,
+        _tenant_id: str,
+        _user_id: int,
+        external_thread_id: str,
+        to_handles: Any,
+        cc_handles: Any,
+        subject: str,
+        body_text: str,
+    ) -> str:
+        _ = (to_handles, cc_handles, subject, body_text)
+        assert external_thread_id == "18f9a001bc99cafe"
+        return "draft_native_1"
+
+    async def send_mime_message(
+        self,
+        _tenant_id: str,
+        _user_id: int,
+        external_thread_id: str,
+        to_handles: Any,
+        cc_handles: Any,
+        subject: str,
+        body_text: str,
+        in_reply_to_msg_id: str | None = None,
+        attachments: Any = (),
+    ) -> str:
+        _ = (in_reply_to_msg_id, attachments)
+        self.sent_calls.append(
+            {
+                "external_thread_id": external_thread_id,
+                "to_handles": tuple(to_handles),
+                "cc_handles": tuple(cc_handles),
+                "subject": subject,
+                "body_text": body_text,
+            }
+        )
+        return "gmail_sent_001"
+
+
+@pytest.mark.asyncio
+async def test_cold_restart_preserves_gmail_hex_thread_id_sender_and_dq1_baseline(
+    tmp_path: Path,
+) -> None:
+    """Verify full process cold-restart (`0` warm RAM dicts) preserves hex `threadId`, sender & `DQ1`."""
+    clock = ManualSteppingClock(datetime(2026, 8, 10, 9, 0, tzinfo=timezone.utc))
+    tenant_id = "meridian_global_advisory"
+    user_id = 4
+    outbox = PlatformOutboxQueue(db_path=tmp_path / "restart_outbox.db")
+    settings = MailOrganizerSettings(
+        default_tenant_id=tenant_id,
+        vaults_root_dir=tmp_path / "vaults",
+        platform_master_key_hex="ab" * 32,
+        enable_background_daemons=False,
+    )
+
+    # ── Phase 1: Ingest inbound email in Process Instance #1 ──────────────────
+    mail_1 = _RecordingMailPort()
+    c1 = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=mail_1,
+        inference_port=DeterministicOfflineInferenceAdapter(),
+        outbox=outbox,
+        jwt_secret="restart_test_secret_32_bytes_long!!",
+    )
+    app1 = MailOrganizerApplication(container=c1)
+    c1.ensure_user_vault(
+        tenant_id,
+        user_id,
+        privacy_mode=PrivacyMode.MODE_A_STRICT_ZERO_KNOWLEDGE,
+    )
+    async with c1.vault_pool.acquire_user_session(tenant_id, user_id, write=True) as h:
+        prof_repo = VaultProfileAndConsentRepo(
+            h.session, c1.cipher, h.keys, clock=clock
+        )
+        prof_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in", "Priya Kulkarni"),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=clock.now_utc(),
+            user_id=user_id,
+        )
+
+    inbound_env = RawIngressEnvelope(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        channel=ChannelKind.EMAIL,
+        external_msg_id="msg_hex_001",
+        external_thread_id="18f9a001bc99cafe",
+        direction=EventDirection.INBOUND,
+        sender_handle="markus.keller@nordiccloud.io",
+        sender_display_name="Markus Keller",
+        to_handles=("priya.kulkarni@meridianadvisory.in",),
+        cc_handles=(),
+        bcc_detected=False,
+        headers_map={},
+        spf_dkim_status="PASS",
+        subject="Supply Chain Blueprint SOW v2.1 Commercial Sign-off",
+        body_text="Hi Priya, could you confirm whether Friday works for SOW v2.1 sign-off?",
+        occurred_at_utc=clock.now_utc(),
+    )
+    ingest_res = await c1.enrichment_worker.process_omnichannel_envelope(inbound_env)
+    thread_id = str(ingest_res["thread_id"])
+    card_token = app1.card_service.issue_card_token(
+        tenant_id=tenant_id, user_id=user_id, thread_id=thread_id
+    )
+
+    # Shut down Process #1 completely — wiping all RAM handles, keys, `_overlays` & `_thread_meta`
+    await c1.vault_pool.close_all_and_zero_ram()
+
+    # ── Phase 2: Boot brand-new Process Instance #2 on same `vaults_root_dir` ─
+    mail_2 = _RecordingMailPort()
+    c2 = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=mail_2,
+        inference_port=DeterministicOfflineInferenceAdapter(),
+        outbox=outbox,
+        jwt_secret="restart_test_secret_32_bytes_long!!",
+    )
+    app2 = MailOrganizerApplication(container=c2)
+    assert app2.card_service._overlays == {}
+    assert c2._thread_meta == {}
+
+    claims = app2.card_service.verify_token(card_token)
+    card_state = await app2.card_service.render_card_state(claims)
+    assert card_state["card"].thread_id == thread_id
+
+    # Stage draft after cold restart -> must resolve real sender (`markus.keller@nordiccloud.io`)
+    staged_dto, _ = await app2.card_service.stage_draft_update(
+        claims,
+        raw_voice_gist="Confirm Friday works for SOW v2.1 commercial sign-off.",
+    )
+    assert staged_dto.to_handles == ("markus.keller@nordiccloud.io",)
+    assert "counterparty@example.com" not in staged_dto.to_handles
+
+    # Approve with an owner edit (`edited_owner_body`) -> preserves AI baseline in `vault.db` for DQ1
+    approve_payload, _ = await app2.card_service.approve_draft(
+        claims,
+        draft_id=staged_dto.draft_id,
+        expected_draft_version=staged_dto.draft_version,
+        dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+        edited_owner_body=(
+            "Hello Markus,\n\nFriday works well for SOW v2.1 sign-off — talk then.\n\n"
+            "Best regards,\nPriya Kulkarni"
+        ),
+    )
+    assert approve_payload["status"] == DraftStatus.UNDO_HOLD.value
+
+    # Simulate ANOTHER restart mid-undo-hold so `_baseline_ai_bodies` in RAM is also cold!
+    await c2.vault_pool.close_all_and_zero_ram()
+    c3 = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=mail_2,
+        inference_port=DeterministicOfflineInferenceAdapter(),
+        outbox=outbox,
+        jwt_secret="restart_test_secret_32_bytes_long!!",
+    )
+    _ = MailOrganizerApplication(container=c3)
+    c3.resolve_or_provision_keys(tenant_id, user_id)
+
+    clock.advance(seconds=35)
+    sweep_res = await c3.undo_coordinator.sweep_user_undo_holds(tenant_id, user_id)
+    assert sweep_res["queued_draft_ids"] == [staged_dto.draft_id]
+
+    pending_items = outbox.get_pending(limit=10)
+    assert len(pending_items) == 1
+    ok, _ = await c3.outbox_dispatcher.transmit(
+        pending_items[0]["target"], json.loads(pending_items[0]["payload_json"])
+    )
+    assert ok is True
+    assert len(mail_2.sent_calls) == 1
+    sent = mail_2.sent_calls[0]
+    assert sent["external_thread_id"] == "18f9a001bc99cafe"
+    assert sent["to_handles"] == ("markus.keller@nordiccloud.io",)
+
+    async with c3.vault_pool.acquire_user_session(tenant_id, user_id, write=False) as h3:
+        d_repo = DraftAndChaseRepo(h3.session, c3.cipher, h3.keys, clock=clock)
+        baseline = d_repo.get_ai_baseline_body(staged_dto.draft_id)
+        assert baseline is not None
+        assert baseline == staged_dto.body_text
+
+    await c3.vault_pool.close_all_and_zero_ram()
+
+
+def test_additive_vault_column_migration_upgrades_legacy_sqlite_file(
+    tmp_path: Path,
+) -> None:
+    """Verify `ensure_vault_schema` backfills the 3 new nullable encrypted columns onto legacy DBs."""
+    legacy_db = tmp_path / "legacy_vault.db"
+    ensure_vault_schema(legacy_db)
+
+    # Simulate an older vault missing the 3 additive columns by recreating stripped test tables
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.execute("DROP TABLE mo2_staged_drafts;")
+        conn.execute("DROP TABLE mo2_threads;")
+        conn.execute(
+            """
+            CREATE TABLE mo2_threads (
+                thread_id TEXT NOT NULL PRIMARY KEY,
+                external_thread_hmac TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                project_id TEXT,
+                situation_id TEXT,
+                dek_scope TEXT NOT NULL,
+                ui_zone TEXT NOT NULL,
+                workflow_state TEXT NOT NULL,
+                recipient_action TEXT NOT NULL,
+                urgency_tier TEXT NOT NULL,
+                managerial_mode TEXT NOT NULL DEFAULT 'NONE',
+                ball_in_court TEXT NOT NULL DEFAULT 'USER',
+                pre_t0_bucket TEXT,
+                is_bcc_recipient INTEGER NOT NULL DEFAULT 0,
+                allow_one_tap_approve INTEGER NOT NULL DEFAULT 1,
+                sla_due_utc TEXT,
+                resurface_at_utc TEXT,
+                desktop_staged_slot_utc TEXT,
+                subject_enc TEXT NOT NULL,
+                card_summary_enc TEXT,
+                precomputed_diff_enc TEXT,
+                cnt_rev_table_enc TEXT,
+                loss_aversion_banner_enc TEXT,
+                updated_at_utc TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE mo2_staged_drafts (
+                draft_id TEXT NOT NULL PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                draft_version INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL,
+                dispatch_mode TEXT NOT NULL DEFAULT 'SEND_30S_UNDO',
+                draft_mode TEXT NOT NULL,
+                mixed_domain_warning INTEGER NOT NULL DEFAULT 0,
+                recipients_enc TEXT NOT NULL,
+                subject_enc TEXT NOT NULL,
+                body_enc TEXT NOT NULL,
+                voice_gist_pills_enc TEXT,
+                track_changes_spans_enc TEXT,
+                attached_vault_ids_enc TEXT NOT NULL DEFAULT '',
+                native_draft_id_enc TEXT,
+                send_after_utc TEXT,
+                dq1_edit_distance REAL,
+                updated_at_utc TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    ensure_vault_schema(legacy_db)
+
+    verify_conn = sqlite3.connect(str(legacy_db))
+    try:
+        thr_cols = {
+            str(r[1])
+            for r in verify_conn.execute("PRAGMA table_info(mo2_threads);").fetchall()
+        }
+        drf_cols = {
+            str(r[1])
+            for r in verify_conn.execute(
+                "PRAGMA table_info(mo2_staged_drafts);"
+            ).fetchall()
+        }
+        assert "external_thread_id_enc" in thr_cols
+        assert "overlay_meta_enc" in thr_cols
+        assert "ai_baseline_body_enc" in drf_cols
+    finally:
+        verify_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_omnichannel_sandbox_pull_sync_ingests_wa_voice_calls_and_meetings(
+    tmp_path: Path,
+) -> None:
+    """Verify sandbox pull-sync ingests WA text/voice/echo, RecordedCallEvent, and MeetingExportEvent."""
+    clock = ManualSteppingClock(datetime(2026, 8, 12, 10, 0, tzinfo=timezone.utc))
+    tenant_id = "meridian_global_advisory"
+    user_id = 4
+
+    wa_payloads = [
+        {
+            "object": "whatsapp_business_account",
+            "field": "messages",
+            "phone_number_id": "109876543210",
+            "messages": [
+                {
+                    "from_phone": "+91-98220-66002",
+                    "to_phone": "+91-98220-66001",
+                    "id": "wamid.voice_hinglish_01",
+                    "timestamp": "1783477740",
+                    "type": "audio",
+                    "text": None,
+                    "audio": {
+                        "id": "media.voice_01",
+                        "mime_type": "audio/ogg; codecs=opus",
+                        "voice": True,
+                        "transcript_text": (
+                            "Priya, core banking milestone slip ho raha hai by 26 days "
+                            "due to western corridor field transit."
+                        ),
+                    },
+                    "is_smb_message_echo": False,
+                }
+            ],
+        },
+        {
+            "object": "whatsapp_business_account",
+            "field": "smb_message_echoes",
+            "phone_number_id": "109876543210",
+            "messages": [
+                {
+                    "from_phone": "+91-98220-66001",
+                    "to_phone": "+91-98220-66002",
+                    "id": "wamid.echo_ok_01",
+                    "timestamp": "1783477800",
+                    "type": "text",
+                    "text": {"body": "Ok, noted."},
+                    "audio": None,
+                    "is_smb_message_echo": True,
+                }
+            ],
+        },
+    ]
+    call_payloads = [
+        {
+            "call_id": "call_hannah_001",
+            "timestamp_iso": "2026-08-12T09:30:00+05:30",
+            "caller_actor_id": "ACT-10",
+            "callee_actor_id": "ACT-01",
+            "duration_sec": 55,
+            "turns": [
+                {
+                    "speaker_actor_id": "ACT-01",
+                    "speaker_name": "Priya Kulkarni",
+                    "timestamp_offset_sec": 0,
+                    "utterance": "Hello Priya speaking.",
+                },
+                {
+                    "speaker_actor_id": "ACT-10",
+                    "speaker_name": "Hannah Lindqvist",
+                    "timestamp_offset_sec": 4,
+                    "utterance": (
+                        "Hi Priya, calling to confirm Supply Chain Blueprint SOW is on v2.1 "
+                        "and target sign-off date is August 19."
+                    ),
+                },
+            ],
+        }
+    ]
+    meeting_payloads = [
+        {
+            "meeting_id": "mtg_core_banking_001",
+            "timestamp_iso": "2026-08-12T11:00:00+05:30",
+            "title": "Review: Core Banking GenAI Triage Transformation",
+            "attendee_actor_ids": ["ACT-06", "ACT-01"],
+            "transcript_lines": [
+                "Priya Kulkarni: Do we have the latest schedule update?",
+                "Aarav Rao: Regarding the core banking milestone, we see a delay of 15 days.",
+                "ACTION: Circulate the revised schedule for the core banking milestone.",
+            ],
+            "action_items": [
+                "Circulate the revised schedule for the core banking milestone."
+            ],
+        }
+    ]
+
+    # Unit check on direct parsers first
+    parsed_wa = parse_wa_coex_events(tenant_id, user_id, wa_payloads[0], reference_utc=clock.now_utc())
+    assert len(parsed_wa) == 1
+    assert "26 days" in parsed_wa[0].envelope.body_text
+    assert parsed_wa[0].envelope.headers_map.get("X-WA-Voice-Transcript") == "true"
+
+    _, parsed_call = parse_recorded_call_event(
+        tenant_id, user_id, call_payloads[0], owner_names=("Priya Kulkarni",)
+    )
+    assert parsed_call["speaker_name"] == "Hannah Lindqvist"
+    assert "v2.1" in parsed_call["transcript_text"]
+
+    _, parsed_mtg = parse_meeting_export_event(
+        tenant_id, user_id, meeting_payloads[0], owner_names=("Priya Kulkarni",)
+    )
+    assert parsed_mtg["speaker_name"] == "Aarav Rao"
+    assert parsed_mtg["action_items"] == [
+        "Circulate the revised schedule for the core banking milestone."
+    ]
+
+    def _mock_transport(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/v21.0/webhooks/deliveries":
+            return httpx.Response(200, json=wa_payloads)
+        if path == "/webhooks/calls":
+            return httpx.Response(200, json=call_payloads)
+        if path == "/webhooks/meetings":
+            return httpx.Response(200, json=meeting_payloads)
+        return httpx.Response(404, json={})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport))
+    try:
+        settings = MailOrganizerSettings(
+            default_tenant_id=tenant_id,
+            vaults_root_dir=tmp_path / "omnichannel_vaults",
+            gmail_base_url="http://127.0.0.1:8090/gmail/v1/users/me",
+            platform_master_key_hex="cd" * 32,
+            enable_background_daemons=False,
+        )
+        assert settings.resolve_sandbox_origin() == "http://127.0.0.1:8090"
+
+        prod_settings = MailOrganizerSettings()
+        assert prod_settings.resolve_sandbox_origin() is None
+
+        wa_adapter = WhatsAppAdapter(
+            graph_base_url="http://127.0.0.1:8090/v21.0",
+            access_token="sbx",
+            phone_number_id="109876543210",
+            http_client=mock_client,
+            clock=clock,
+        )
+        audio_adapter = EphemeralRamAudioAdapter(http_client=mock_client, clock=clock)
+        container = MailOrganizerContainer(
+            settings=settings,
+            clock=clock,
+            http_client=mock_client,
+            mail_port=_RecordingMailPort(),
+            whatsapp_port=wa_adapter,
+            audio_port=audio_adapter,
+            inference_port=DeterministicOfflineInferenceAdapter(),
+        )
+        container.ensure_user_vault(tenant_id, user_id)
+
+        # Seed existing email contact ("Hannah Lindqvist") & Situation so cross-channel linking binds!
+        async with container.vault_pool.acquire_user_session(
+            tenant_id, user_id, write=True
+        ) as h_seed:
+            prof_repo = VaultProfileAndConsentRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            prof_repo.upsert_user_profile(
+                current_title="Managing Partner",
+                self_aliases=("priya.kulkarni@meridianadvisory.in", "Priya Kulkarni"),
+                owned_domains=("meridianadvisory.in",),
+                bootstrap_completed_utc=clock.now_utc(),
+                user_id=user_id,
+            )
+            c_repo = ContactAndIdentityRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            hannah = c_repo.upsert_contact(
+                handle="hannah.lindqvist@nordiccloud.io",
+                display_name="Hannah Lindqvist",
+                relationship_tier=RelationshipTier.CLIENT,
+                now_utc=clock.now_utc(),
+            )
+            assert hannah is not None
+            proj_repo = ProjectAndSituationRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            proj_repo.create_or_update_situation(
+                canonical_title="Supply Chain Blueprint SOW v2.1",
+                dek_scope=DekScope.WORK,
+                anchor_entities=("hannah.lindqvist@nordiccloud.io",),
+                sources_badge=(ChannelKind.EMAIL.value,),
+                last_activity_utc=clock.now_utc(),
+            )
+
+        # 1st poller pass pulls 2 WA + 1 Call + 1 Meeting = 4 enqueued jobs
+        poll_1 = await container.poller_daemon.poll_user_once(tenant_id, user_id)
+        assert poll_1["enqueued_deltas"] == 4
+
+        drained = await container.enrichment_worker.drain_user_queue(tenant_id, user_id)
+        assert len(drained) == 4
+
+        # 2nd poller pass skips all 4 already-persisted events (`enqueued_deltas == 0`)
+        poll_2 = await container.poller_daemon.poll_user_once(tenant_id, user_id)
+        assert poll_2["enqueued_deltas"] == 0
+
+        # Verify events persisted across WHATSAPP, VOICE_CALL, and MEETING_AUDIO with contact link
+        async with container.vault_pool.acquire_user_session(
+            tenant_id, user_id, write=False
+        ) as h_ver:
+            t_repo = ThreadAndEventRepo(
+                h_ver.session, container.cipher, h_ver.keys, clock=clock
+            )
+            call_thr = t_repo.get_thread_by_external_id("call:call_hannah_001")
+            assert call_thr is not None
+            call_events = t_repo.list_thread_events(call_thr.thread_id)
+            assert len(call_events) == 1
+            assert call_events[0].channel == ChannelKind.VOICE_CALL
+            assert call_events[0].sender_contact_id == hannah.contact_id
+            assert call_events[0].recap_highlights is not None
+
+            mtg_thr = t_repo.get_thread_by_external_id("meeting:mtg_core_banking_001")
+            assert mtg_thr is not None
+            wa_thr = t_repo.get_thread_by_external_id("wa:+919822066002")
+            assert wa_thr is not None
+            _ = SemanticAtomAndFactRepo(
+                h_ver.session, container.cipher, h_ver.keys, clock=clock
+            )
+
+        await container.vault_pool.close_all_and_zero_ram()
+    finally:
+        await mock_client.aclose()

@@ -291,6 +291,32 @@ class UserDecisionOrchestrator:
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {thread_id}")
 
+            profile = prof_repo.get_user_profile(user_id)
+            owned_domains = profile.owned_domains if profile is not None else ()
+            self_aliases = profile.self_aliases if profile is not None else ()
+
+            ov_meta = thread.overlay_meta
+            ov_sh = ov_meta.get("sender_handle")
+            ov_sn = ov_meta.get("sender_display_name")
+            ov_tier_raw = ov_meta.get("recipient_tier")
+            if isinstance(ov_sh, str) and ov_sh and ov_sh != "counterparty@example.com":
+                sender_handle = ov_sh
+                if isinstance(ov_sn, str) and ov_sn:
+                    sender_name = ov_sn
+                if isinstance(ov_tier_raw, str):
+                    try:
+                        rcpt_tier = RelationshipTier(ov_tier_raw)
+                    except ValueError:
+                        pass
+            if sender_handle in ("", "counterparty@example.com"):
+                resolved_cp = thr_repo.resolve_thread_counterparty(
+                    thread.thread_id, self_aliases
+                )
+                if resolved_cp is not None:
+                    sender_handle = resolved_cp.primary_handle
+                    sender_name = resolved_cp.display_name
+                    rcpt_tier = resolved_cp.relationship_tier
+
             existing = self._latest_draft(r_session, draft_repo, thread.thread_id)
             curr_ver = existing.draft_version if existing is not None else 0
             if expected_draft_version is not None and expected_draft_version != curr_ver:
@@ -315,6 +341,10 @@ class UserDecisionOrchestrator:
             rcpt_contact = (
                 contact_repo.get_by_handle(primary_target) if primary_target else None
             )
+            if rcpt_contact is not None:
+                if sender_name in ("", "Counterparty"):
+                    sender_name = rcpt_contact.display_name
+                rcpt_tier = rcpt_contact.relationship_tier
             if rcpt_contact is not None and (
                 reply_all or len(resolved_cc) > 0 or len(resolved_to) > 1
             ):
@@ -323,10 +353,6 @@ class UserDecisionOrchestrator:
                     raise InvalidHandoverPayloadError(
                         "Private 1:1 check-in lock: Cc and multi-recipient staging are blocked for sensitive life events."
                     )
-
-            profile = prof_repo.get_user_profile(user_id)
-            owned_domains = profile.owned_domains if profile is not None else ()
-            self_aliases = profile.self_aliases if profile is not None else ()
             resolved_att = (
                 tuple(attached_vault_ids)
                 if attached_vault_ids is not None
@@ -370,6 +396,15 @@ class UserDecisionOrchestrator:
             if a.valid_until_utc is None
         )
 
+        style_prof = (
+            self._flywheel.get_style_profiler_for_user(clean_tid, user_id)
+            if self._flywheel is not None
+            else None
+        )
+        ov_sender_asks = tuple(
+            str(x) for x in thread.overlay_meta.get("sender_asks", []) if str(x).strip()
+        )
+        ov_tone_flag = str(thread.overlay_meta.get("tone_flag") or "NEUTRAL")
         # Compose & run 7-Gate Safety Verifier OUTSIDE write_lock so CloudDriveResolver never self-deadlocks
         composed = await compose_voice_gist_draft(
             thread_id=thread.thread_id,
@@ -381,9 +416,12 @@ class UserDecisionOrchestrator:
             owner_display_name=owner_display_name,
             raw_voice_gist=raw_voice_gist,
             pills=pills,
+            sender_asks=ov_sender_asks,
+            tone_flag=ov_tone_flag,
             is_bcc_recipient=thread.is_bcc_recipient,
             reply_all_requested=reply_all,
             channel=thread.channel,
+            style_profiler=style_prof,
             attached_vault_ids=resolved_att,
             inference_port=self._inference_port,
             trusted_context_xml=atoms_ctx_xml,
@@ -470,6 +508,8 @@ class UserDecisionOrchestrator:
             thread = thr_repo.get_thread_by_id(thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {thread_id}")
+            if thread.external_thread_id:
+                ext_tid = thread.external_thread_id
 
             draft = draft_repo.get_draft(draft_id)
             if draft is None or draft.thread_id != thread.thread_id:
@@ -491,6 +531,7 @@ class UserDecisionOrchestrator:
                             "draft_mode": DraftMode.FULL_PROSE_DRAFT,
                         }
                     ),
+                    is_user_edit=True,
                     now_utc=now_utc,
                 )
                 active_expected = draft.draft_version
@@ -947,6 +988,8 @@ class UserDecisionOrchestrator:
             thread = thr_repo.get_thread_by_id(thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {thread_id}")
+            if thread.external_thread_id:
+                ext_tid = thread.external_thread_id
 
             sit_id = thread.situation_id
             if sit_id is None:

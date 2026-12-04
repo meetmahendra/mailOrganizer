@@ -15,7 +15,7 @@ Implements `EphemeralAudioPort`:
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -23,6 +23,7 @@ import json
 import re
 from typing import Any, Final
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
@@ -178,6 +179,184 @@ def normalize_diarized_transcript(
     return normalized_text, tuple(segments), highlights, topics
 
 
+def _parse_iso_to_utc(raw_iso: Any, fallback_utc: datetime) -> datetime:
+    if isinstance(raw_iso, str) and raw_iso.strip():
+        try:
+            dt_val = datetime.fromisoformat(raw_iso.strip().replace("Z", "+00:00"))
+            return (
+                dt_val.replace(tzinfo=timezone.utc)
+                if dt_val.tzinfo is None
+                else dt_val.astimezone(timezone.utc)
+            )
+        except ValueError:
+            pass
+    return fallback_utc
+
+
+def parse_recorded_call_event(
+    tenant_id: str,
+    user_id: int,
+    event: Mapping[str, Any],
+    *,
+    owner_names: Collection[str] = (),
+    fallback_utc: datetime | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Normalize a `RecordedCallEvent` (`call_id`, `turns[]`) into `(idempotency_key, queue_payload)`."""
+    ref_utc = (
+        fallback_utc.astimezone(timezone.utc)
+        if fallback_utc is not None
+        else datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    )
+    call_id = str(event.get("call_id") or event.get("external_ref_id") or "").strip()
+    occurred_utc = _parse_iso_to_utc(event.get("timestamp_iso"), ref_utc)
+    owner_lows = {n.strip().lower() for n in owner_names if n.strip()}
+
+    raw_turns = event.get("turns")
+    lines: list[str] = []
+    segs: list[dict[str, str]] = []
+    counterparty_name = ""
+    counterparty_actor = str(event.get("caller_actor_id") or "").strip()
+
+    if isinstance(raw_turns, list):
+        for idx, turn in enumerate(raw_turns):
+            if not isinstance(turn, Mapping):
+                continue
+            spk = str(turn.get("speaker_name") or turn.get("speaker_actor_id") or "Speaker").strip()
+            utt = str(turn.get("utterance") or turn.get("text") or "").strip()
+            if not utt:
+                continue
+            offset = turn.get("timestamp_offset_sec")
+            ts_str = f"{int(offset)}s" if isinstance(offset, (int, float)) else f"turn_{idx + 1}"
+            lines.append(f"{spk}: {utt}")
+            segs.append({"speaker": spk, "timestamp": ts_str, "text": utt})
+            if not counterparty_name and spk.lower() not in owner_lows:
+                act_id = str(turn.get("speaker_actor_id") or "").strip()
+                if act_id != "ACT-01":
+                    counterparty_name = spk
+                    if act_id:
+                        counterparty_actor = act_id
+
+    raw_text = "\n".join(lines) or str(event.get("transcript_text") or "").strip()
+    norm_txt, norm_segs, highlights, topics = normalize_diarized_transcript(
+        raw_text, existing_segments=tuple(segs)
+    )
+    eff_speaker = counterparty_name or counterparty_actor or "Call Counterparty"
+    handle_seed = (
+        f"actor:{counterparty_actor.lower()}"
+        if counterparty_actor
+        else f"voice:{re.sub(r'[^a-z0-9]+', '.', eff_speaker.lower()).strip('.') or 'caller'}"
+    )
+    subject = f"Recorded Call with {eff_speaker}"
+    idem_key = f"call_transcript:{tenant_id.strip().lower()}:{call_id}"
+    payload = {
+        "external_ref_id": call_id,
+        "external_thread_id": f"call:{call_id}",
+        "counterparty_handle": handle_seed,
+        "speaker_name": eff_speaker,
+        "subject": subject,
+        "transcript_text": norm_txt,
+        "occurred_at_utc": occurred_utc.isoformat(),
+        "duration_seconds": float(event.get("duration_sec") or 0.0),
+        "recap_highlights": list(highlights),
+        "recap_topic_minutes": [dict(t) for t in topics],
+        "speaker_segments": [dict(s) for s in norm_segs],
+    }
+    return idem_key, payload
+
+
+def parse_meeting_export_event(
+    tenant_id: str,
+    user_id: int,
+    event: Mapping[str, Any],
+    *,
+    owner_names: Collection[str] = (),
+    fallback_utc: datetime | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Normalize a `MeetingExportEvent` (`meeting_id`, `transcript_lines`, `action_items`) into `(idem_key, payload)`."""
+    _ = user_id
+    ref_utc = (
+        fallback_utc.astimezone(timezone.utc)
+        if fallback_utc is not None
+        else datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    )
+    meeting_id = str(event.get("meeting_id") or event.get("external_ref_id") or "").strip()
+    occurred_utc = _parse_iso_to_utc(event.get("timestamp_iso"), ref_utc)
+    title = str(event.get("title") or "Recorded Meeting").strip()
+    owner_lows = {n.strip().lower() for n in owner_names if n.strip()}
+
+    raw_lines = event.get("transcript_lines")
+    lines = (
+        [str(ln).strip() for ln in raw_lines if str(ln).strip()]
+        if isinstance(raw_lines, list)
+        else []
+    )
+    raw_actions = event.get("action_items")
+    action_items = (
+        [str(a).strip() for a in raw_actions if str(a).strip()]
+        if isinstance(raw_actions, list)
+        else []
+    )
+
+    primary_speaker = ""
+    participant_names: list[str] = []
+    for ln in lines:
+        if ln.upper().startswith("ACTION:"):
+            continue
+        m = _SPEAKER_LINE_RE.match(ln)
+        if m is not None:
+            spk = (m.group("br_spk") or m.group("plain_spk") or "").strip()
+            if spk and spk not in participant_names:
+                participant_names.append(spk)
+            if spk and not primary_speaker and spk.lower() not in owner_lows:
+                primary_speaker = spk
+
+    joined_lines = "\n".join(lines)
+    if action_items and "ACTION:" not in joined_lines:
+        joined_lines = (
+            joined_lines
+            + "\n"
+            + "\n".join(f"ACTION: {item}" for item in action_items)
+        ).strip()
+
+    norm_txt, norm_segs, highlights, topics = normalize_diarized_transcript(joined_lines)
+    merged_highlights = list(highlights)
+    for act in action_items:
+        tag = f"ACTION: {act}"
+        if tag not in merged_highlights:
+            merged_highlights.append(tag)
+
+    eff_speaker = primary_speaker or (participant_names[0] if participant_names else "Meeting Organizer")
+    attendees_raw = event.get("attendee_actor_ids")
+    non_owner_actor = ""
+    if isinstance(attendees_raw, list):
+        for aid in attendees_raw:
+            s_aid = str(aid).strip()
+            if s_aid and s_aid != "ACT-01":
+                non_owner_actor = s_aid
+                break
+    handle_seed = (
+        f"actor:{non_owner_actor.lower()}"
+        if non_owner_actor
+        else f"meeting:{re.sub(r'[^a-z0-9]+', '.', eff_speaker.lower()).strip('.') or 'organizer'}"
+    )
+    idem_key = f"meeting_transcript:{tenant_id.strip().lower()}:{meeting_id}"
+    payload = {
+        "external_ref_id": meeting_id,
+        "external_thread_id": f"meeting:{meeting_id}",
+        "counterparty_handle": handle_seed,
+        "speaker_name": eff_speaker,
+        "participant_names": participant_names,
+        "subject": title,
+        "transcript_text": norm_txt,
+        "action_items": action_items,
+        "occurred_at_utc": occurred_utc.isoformat(),
+        "recap_highlights": merged_highlights[:8],
+        "recap_topic_minutes": [dict(t) for t in topics],
+        "speaker_segments": [dict(s) for s in norm_segs],
+    }
+    return idem_key, payload
+
+
 class EphemeralRamAudioAdapter:
     """Zero-disk RAM-only audio transcription & transcript webhook processor (`STEP_03A` § 4)."""
 
@@ -188,12 +367,14 @@ class EphemeralRamAudioAdapter:
         tenant_id: str = "default_tenant",
         sovereignty_mode: SovereigntyMode = SovereigntyMode.PLATFORM_MANAGED,
         webhook_secret: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
         clock: ClockPort | None = None,
     ) -> None:
         self._bridge = bridge if bridge is not None else MediaAndEmbeddingBridge(sovereignty_mode=sovereignty_mode)
         self._default_tenant_id = tenant_id
         self._sovereignty_mode = sovereignty_mode
         self._webhook_secret = webhook_secret
+        self._external_client = http_client
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
         self._last_recaps: dict[str, EphemeralTranscriptRecapDto] = {}
 
@@ -409,6 +590,67 @@ class EphemeralRamAudioAdapter:
             if decoded_inline_buf is not None:
                 zero_ram_audio_buffer(decoded_inline_buf)
 
+    async def fetch_sandbox_calls_and_meetings(
+        self,
+        sandbox_origin: str,
+        tenant_id: str,
+        user_id: int,
+        *,
+        owner_names: Collection[str] = (),
+        http_client: httpx.AsyncClient | None = None,
+    ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]]]:
+        """Pull delivered `RecordedCallEvent` and `MeetingExportEvent` items from a local sandbox."""
+        base = sandbox_origin.strip().rstrip("/")
+        if not base:
+            return [], []
+        now_utc = self._clock.now_utc()
+        eff_client = http_client if http_client is not None else self._external_client
+        own_client = eff_client is None
+        client = eff_client if eff_client is not None else httpx.AsyncClient(timeout=10.0)
+        calls_out: list[tuple[str, dict[str, Any]]] = []
+        mtgs_out: list[tuple[str, dict[str, Any]]] = []
+        try:
+            try:
+                c_resp = await client.get(f"{base}/webhooks/calls")
+                if c_resp.is_success:
+                    c_items = c_resp.json()
+                    if isinstance(c_items, list):
+                        for item in c_items:
+                            if isinstance(item, Mapping) and item.get("call_id"):
+                                calls_out.append(
+                                    parse_recorded_call_event(
+                                        tenant_id,
+                                        user_id,
+                                        item,
+                                        owner_names=owner_names,
+                                        fallback_utc=now_utc,
+                                    )
+                                )
+            except Exception:
+                pass
+            try:
+                m_resp = await client.get(f"{base}/webhooks/meetings")
+                if m_resp.is_success:
+                    m_items = m_resp.json()
+                    if isinstance(m_items, list):
+                        for item in m_items:
+                            if isinstance(item, Mapping) and item.get("meeting_id"):
+                                mtgs_out.append(
+                                    parse_meeting_export_event(
+                                        tenant_id,
+                                        user_id,
+                                        item,
+                                        owner_names=owner_names,
+                                        fallback_utc=now_utc,
+                                    )
+                                )
+            except Exception:
+                pass
+        finally:
+            if own_client:
+                await client.aclose()
+        return calls_out, mtgs_out
+
 
 TranscriptRamWebhookProcessor = EphemeralRamAudioAdapter
 # Preserve DpdpConsentMode export convenience
@@ -420,4 +662,6 @@ __all__ = [
     "TranscriptRamWebhookProcessor",
     "verify_transcript_webhook_signature",
     "normalize_diarized_transcript",
+    "parse_recorded_call_event",
+    "parse_meeting_export_event",
 ]
