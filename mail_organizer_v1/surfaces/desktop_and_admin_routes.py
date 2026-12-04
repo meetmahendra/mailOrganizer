@@ -929,6 +929,7 @@ class DesktopAndAdminSurfaceService:
                             a
                             for a in atom_repo.list_situation_hot_atoms(card_vm.situation_id)
                             if a.valid_until_utc is None
+                            and not a.entity_slot_key.startswith("cmt_slot:")
                         ]
                         hot_atoms.sort(
                             key=lambda a: (
