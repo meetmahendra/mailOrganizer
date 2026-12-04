@@ -21,7 +21,7 @@ Coordinates periodic per-user maintenance & delta checks under `PriorityLane.LOW
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 import json
 import logging
@@ -109,6 +109,7 @@ class PollerDaemon:
         tenant_service: TenantOrgAndKnowledgePort | None = None,
         external_thread_id_resolver: Callable[[str, int, str], str] | None = None,
         sender_handle_resolver: Callable[[str, int, str], str] | None = None,
+        pending_synthesis_sweeper: Callable[[str, int], Awaitable[int]] | None = None,
         priority_limiter: TwoLanePriorityLimiter | None = None,
         known_users_provider: Callable[[], list[tuple[str, int]]] | None = None,
         default_region_code: str = "IN",
@@ -129,6 +130,7 @@ class PollerDaemon:
         self._tenant_service = tenant_service
         self._external_thread_id_resolver = external_thread_id_resolver
         self._sender_handle_resolver = sender_handle_resolver
+        self._pending_synthesis_sweeper = pending_synthesis_sweeper
         self._limiter = (
             priority_limiter
             if priority_limiter is not None
@@ -810,6 +812,19 @@ class PollerDaemon:
                         thread_id=p_thr.thread_id,
                         now_utc=now_utc,
                     )
+
+        if self._pending_synthesis_sweeper is not None:
+            try:
+                enqueued_deltas += await self._pending_synthesis_sweeper(
+                    clean_tid, user_id
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[PollerDaemon] Capped synthesis sweep skipped for (%s, %s): %s",
+                    clean_tid,
+                    user_id,
+                    exc,
+                )
 
         return {
             "enqueued_deltas": enqueued_deltas,

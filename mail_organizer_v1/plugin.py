@@ -241,6 +241,9 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             whatsapp_port=c.whatsapp_port,
             calendar_port=c.calendar_port,
             inference_port=c.inference_port,
+            on_demand_synthesizer=(
+                c.enrichment_worker.synthesize_thread_with_omnichannel_context
+            ),
             outbox=c._outbox,
             audit_engine=c._audit_engine,
             clock=c.clock,

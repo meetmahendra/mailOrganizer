@@ -26,7 +26,7 @@ Safety & Concurrency Invariants:
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -413,6 +413,7 @@ class MobileCardSurfaceService:
         whatsapp_port: WhatsAppChannelPort | None = None,
         calendar_port: CalendarProviderPort | None = None,
         inference_port: TriEngineInferencePort | None = None,
+        on_demand_synthesizer: Callable[[str, int, str], Awaitable[bool]] | None = None,
         outbox: PlatformOutboxQueue | None = None,
         audit_engine: AuditEngine | None = None,
         clock: ClockPort | None = None,
@@ -427,6 +428,7 @@ class MobileCardSurfaceService:
         self._whatsapp_port = whatsapp_port
         self._calendar_port = calendar_port
         self._inference_port = inference_port
+        self._on_demand_synthesizer = on_demand_synthesizer
         self._outbox = outbox
         self._audit_engine = audit_engine
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
@@ -1004,6 +1006,13 @@ class MobileCardSurfaceService:
         claims: VerifiedCardTokenClaims,
     ) -> dict[str, Any]:
         """Execute `GET /mail/triage/{card_token}` live re-verification and assemble `DecisionCardViewModel`."""
+        if self._on_demand_synthesizer is not None:
+            try:
+                await self._on_demand_synthesizer(
+                    claims.tenant_id, claims.user_id, claims.thread_id
+                )
+            except Exception:
+                pass
         now_utc = self._clock.now_utc()
         keys = self.resolve_keys(claims.tenant_id, claims.user_id)
         overlay = self.get_thread_overlay(claims.tenant_id, claims.user_id, claims.thread_id)

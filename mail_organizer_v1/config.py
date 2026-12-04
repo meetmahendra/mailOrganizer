@@ -138,6 +138,15 @@ class MailOrganizerSettings(BaseSettings):
         le=3_600.0,
         description="Background poll interval in seconds for PollerDaemon.",
     )
+    max_auto_synthesis_threads: int = Field(
+        default=5,
+        ge=0,
+        le=500,
+        description=(
+            "Maximum recent TRIAGED_PENDING_DEEP_SYNTHESIS threads auto-synthesized "
+            "per user on recovery (`0` disables background backfill)."
+        ),
+    )
     undo_hold_seconds: int = Field(
         default=UndoHoldSeconds,
         ge=1,

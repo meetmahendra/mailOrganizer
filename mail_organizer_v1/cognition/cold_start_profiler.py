@@ -678,6 +678,7 @@ async def run_bootstrap_job(
 
     # Persist clustered mo2_projects
     project_id_by_cluster: dict[str, str] = {}
+    situation_id_by_cluster: dict[str, str] = {}
     for cluster_key in base_report.project_clusters:
         p_rec = proj_repo.upsert_project(
             project_name=cluster_key.title(),
@@ -687,6 +688,15 @@ async def run_bootstrap_job(
             now_utc=t_start,
         )
         project_id_by_cluster[cluster_key] = p_rec.project_id
+        if cluster_key.strip().lower() not in {"", "general", "misc"}:
+            s_rec = proj_repo.create_or_update_situation(
+                canonical_title=cluster_key.title(),
+                dek_scope=DekScope.WORK,
+                project_id=p_rec.project_id,
+                sources_badge=(ChannelKind.EMAIL.value,),
+                last_activity_utc=t_start,
+            )
+            situation_id_by_cluster[cluster_key] = s_rec.situation_id
 
     # Persist threads, events, and PENDING_BOOT_CONFIRM commitments
     events_by_ext_tid: dict[str, list[RawIngressEnvelope]] = defaultdict(list)
@@ -696,6 +706,7 @@ async def run_bootstrap_job(
     persisted_boot_commitments: list[CommitmentDto] = []
     for summary in base_report.thread_summaries:
         proj_id = project_id_by_cluster.get(summary.project_cluster_key)
+        sit_id = situation_id_by_cluster.get(summary.project_cluster_key)
         cp_canon = canonicalize_handle(summary.counterparty_handle)
         cp_cid = contact_id_by_handle.get(cp_canon)
         cp_rec = contact_repo.get_by_id(cp_cid) if cp_cid is not None else None
@@ -724,6 +735,7 @@ async def run_bootstrap_job(
             urgency_tier=UrgencyTier.NORMAL,
             subject=summary.subject or "(no subject)",
             project_id=proj_id,
+            situation_id=sit_id,
             pre_t0_bucket=summary.pre_t0_bucket,
             ball_in_court=(
                 BallInCourt.USER
@@ -749,6 +761,7 @@ async def run_bootstrap_job(
                 raw_body=evt.body_text,
                 normalized_text=clean_txt,
                 project_id=proj_id,
+                situation_id=sit_id,
                 sender_contact_id=contact_id_by_handle.get(canonicalize_handle(evt.sender_handle)),
                 spf_dkim_status=evt.spf_dkim_status,
             )
@@ -761,7 +774,7 @@ async def run_bootstrap_job(
                 SemanticAtomDto(
                     atom_id=atom_id,
                     project_id=proj_id,
-                    situation_id=None,
+                    situation_id=sit_id,
                     source_event_id=last_event_id,
                     speaker_contact_id=contact_id_by_handle.get(summary.counterparty_handle),
                     dek_scope=DekScope.WORK,
@@ -786,6 +799,7 @@ async def run_bootstrap_job(
                     "commitment_id": f"comm_{uuid.uuid4().hex[:12]}",
                     "atom_id": atom_id,
                     "project_id": proj_id,
+                    "situation_id": sit_id,
                     "thread_id": t_rec.thread_id,
                     "counterparty_contact_id": contact_id_by_handle.get(summary.counterparty_handle),
                     "status": CommitmentStatus.PENDING_BOOT_CONFIRM,

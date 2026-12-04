@@ -595,3 +595,192 @@ async def test_omnichannel_sandbox_pull_sync_ingests_wa_voice_calls_and_meetings
         await container.vault_pool.close_all_and_zero_ram()
     finally:
         await mock_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_zero_llm_situation_reconciliation_capped_sweep_and_on_demand_open(
+    tmp_path: Path,
+) -> None:
+    """Verify `0`-LLM Situation linking, `max_auto_synthesis_threads` cap, and on-demand open synthesis."""
+    clock = ManualSteppingClock(datetime(2026, 8, 15, 10, 0, tzinfo=timezone.utc))
+    tenant_id = "meridian_global_advisory"
+    user_id = 4
+
+    settings = MailOrganizerSettings(
+        default_tenant_id=tenant_id,
+        vaults_root_dir=tmp_path / "capped_vaults",
+        platform_master_key_hex="ef" * 32,
+        max_auto_synthesis_threads=2,
+        enable_background_daemons=False,
+    )
+    container = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=_RecordingMailPort(),
+        inference_port=DeterministicOfflineInferenceAdapter(),
+        jwt_secret="capped_test_secret_32_bytes_long!!",
+    )
+    app = MailOrganizerApplication(container=container)
+    container.ensure_user_vault(tenant_id, user_id)
+
+    from mail_organizer_v1.contracts.enums import (
+        RecipientAction,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+
+    email_tids: list[str] = []
+    async with container.vault_pool.acquire_user_session(
+        tenant_id, user_id, write=True
+    ) as h:
+        prof_repo = VaultProfileAndConsentRepo(
+            h.session, container.cipher, h.keys, clock=clock
+        )
+        prof_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in", "Priya Kulkarni"),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=clock.now_utc(),
+            user_id=user_id,
+        )
+        c_repo = ContactAndIdentityRepo(
+            h.session, container.cipher, h.keys, clock=clock
+        )
+        client_c = c_repo.upsert_contact(
+            handle="markus.keller@nordiccloud.io",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=clock.now_utc(),
+        )
+        assert client_c is not None
+        p_repo = ProjectAndSituationRepo(
+            h.session, container.cipher, h.keys, clock=clock
+        )
+        t_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+
+        # Seed a Meeting Situation + degraded meeting thread (`TRIAGED_PENDING_DEEP_SYNTHESIS`)
+        mtg_sit = p_repo.create_or_update_situation(
+            canonical_title="Review: Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            sources_badge=(ChannelKind.MEETING_AUDIO.value,),
+            last_activity_utc=clock.now_utc(),
+        )
+        mtg_thr = t_repo.upsert_thread(
+            external_thread_id="meeting:mtg_sc_01",
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Review: Supply Chain Control Tower Blueprint",
+            situation_id=mtg_sit.situation_id,
+            now_utc=clock.now_utc(),
+        )
+        t_repo.append_event(
+            thread_id=mtg_thr.thread_id,
+            external_msg_id="mtg_sc_01",
+            root_claim_hash="hash_mtg_sc_01",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=clock.now_utc(),
+            raw_body="Aarav Rao: Supply chain control tower blueprint effort is 330 hours.",
+            normalized_text="Aarav Rao: Supply chain control tower blueprint effort is 330 hours.",
+            situation_id=mtg_sit.situation_id,
+        )
+
+        # Seed 4 historical EMAIL threads in TRIAGED_PENDING_DEEP_SYNTHESIS with sit_id=None
+        subjects = [
+            "Supply Chain Control Tower Blueprint SOW v2.1",
+            "Supply Chain Control Tower Blueprint commercial timeline",
+            "Enterprise Data Lakehouse Modernization schedule",
+            "Customer Onboarding Copilot Architecture kickoff",
+        ]
+        for idx, subj in enumerate(subjects):
+            clock.advance(seconds=10)
+            et = t_repo.upsert_thread(
+                external_thread_id=f"18fa00{idx}",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.ACTION_QUEUE,
+                workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                recipient_action=RecipientAction.DECIDE_APPROVE,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject=subj,
+                overlay_meta={
+                    "external_thread_id": f"18fa00{idx}",
+                    "sender_handle": "markus.keller@nordiccloud.io",
+                    "sender_display_name": "Markus Keller",
+                    "recipient_tier": RelationshipTier.CLIENT.value,
+                },
+                now_utc=clock.now_utc(),
+            )
+            t_repo.append_event(
+                thread_id=et.thread_id,
+                external_msg_id=f"msg_sc_{idx}",
+                root_claim_hash=f"hash_sc_{idx}",
+                direction=EventDirection.INBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=clock.now_utc(),
+                raw_body=f"Could you confirm next steps on {subj}?",
+                normalized_text=f"Could you confirm next steps on {subj}?",
+                sender_contact_id=client_c.contact_id,
+            )
+            email_tids.append(et.thread_id)
+
+    # 1. Capped sweep (`max_auto_synthesis_threads=2`) links Supply Chain threads & synthesizes ONLY 2!
+    swept = await container.enrichment_worker.sweep_capped_pending_synthesis_for_user(
+        tenant_id, user_id
+    )
+    assert swept == 2
+    # Second sweep respects cap (`0` additional auto-synthesized threads!)
+    swept_again = await container.enrichment_worker.sweep_capped_pending_synthesis_for_user(
+        tenant_id, user_id
+    )
+    assert swept_again == 0
+
+    async with container.vault_pool.acquire_user_session(
+        tenant_id, user_id, write=False
+    ) as h_chk:
+        t_repo = ThreadAndEventRepo(
+            h_chk.session, container.cipher, h_chk.keys, clock=clock
+        )
+        p_repo = ProjectAndSituationRepo(
+            h_chk.session, container.cipher, h_chk.keys, clock=clock
+        )
+        sc_thr_0 = t_repo.get_thread_by_id(email_tids[0])
+        assert sc_thr_0 is not None
+        assert sc_thr_0.situation_id == mtg_sit.situation_id
+        assert (
+            sc_thr_0.workflow_state
+            != ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+        )
+        upd_sit = p_repo.get_situation(mtg_sit.situation_id)
+        assert upd_sit is not None
+        assert ChannelKind.EMAIL.value in upd_sit.sources_badge
+        assert ChannelKind.MEETING_AUDIO.value in upd_sit.sources_badge
+
+        # Unpicked 4th thread is STILL in TRIAGED_PENDING_DEEP_SYNTHESIS (credit-protected!)
+        unpicked = t_repo.get_thread_by_id(email_tids[3])
+        assert unpicked is not None
+        assert (
+            unpicked.workflow_state
+            == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+        )
+
+    # 2. Opening the 4th thread on-demand synthesizes ONLY that 1 thread live!
+    tok_4 = app.card_service.issue_card_token(
+        tenant_id=tenant_id, user_id=user_id, thread_id=email_tids[3]
+    )
+    claims_4 = app.card_service.verify_token(tok_4)
+    rendered_4 = await app.card_service.render_card_state(claims_4)
+    assert (
+        rendered_4["card"].workflow_state
+        != ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+    )
+
+    await container.vault_pool.close_all_and_zero_ram()
+

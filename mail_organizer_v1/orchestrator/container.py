@@ -423,6 +423,7 @@ class MailOrganizerContainer:
             clock=self.clock,
             batch_limit=self.settings.worker_batch_limit,
             poll_interval_seconds=self.settings.worker_poll_interval_seconds,
+            max_auto_synthesis_threads=self.settings.max_auto_synthesis_threads,
         )
         self.poller_daemon: PollerDaemon = PollerDaemon(
             vault_pool=self.vault_pool,
@@ -443,6 +444,9 @@ class MailOrganizerContainer:
             tenant_service=self.tenant_service,
             external_thread_id_resolver=self.resolve_external_thread_id,
             sender_handle_resolver=self._resolve_poller_sender_handle,
+            pending_synthesis_sweeper=(
+                self.enrichment_worker.sweep_capped_pending_synthesis_for_user
+            ),
             priority_limiter=self.priority_limiter,
             known_users_provider=self.list_known_users,
             default_region_code=self.settings.default_region_code,
