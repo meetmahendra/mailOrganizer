@@ -127,15 +127,196 @@
       text-decoration: line-through;
       padding: 0.1rem 0.25rem;
     }
+    .card-list {
+      list-style: none;
+      padding: 0;
+      margin: 0.5rem 0 1rem 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+    .stream-card, .stance-card, .fact-card {
+      border: 1px solid var(--border);
+      border-radius: 0.55rem;
+      padding: 0.65rem 0.75rem;
+      background: var(--bg);
+    }
+    .stream-card[data-channel="WHATSAPP"] {
+      border-inline-start: 4px solid var(--ok-border);
+    }
+    .stream-card[data-channel="EMAIL"] {
+      border-inline-start: 4px solid var(--primary);
+    }
+    .stream-card[data-channel="VOICE_CALL"], .stream-card[data-channel="MEETING_AUDIO"] {
+      border-inline-start: 4px solid var(--warn-border);
+    }
+    .card-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      margin-bottom: 0.35rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+    }
+    .badge--channel {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .stream-card[data-channel="WHATSAPP"] .badge--channel {
+      background: var(--ok-border);
+      border-color: var(--ok-border);
+    }
+    .stream-card[data-channel="VOICE_CALL"] .badge--channel,
+    .stream-card[data-channel="MEETING_AUDIO"] .badge--channel {
+      background: var(--warn-border);
+      border-color: var(--warn-border);
+    }
+    .stream-body {
+      margin: 0;
+      font-size: 0.88rem;
+      white-space: pre-line;
+    }
+    .ask-callout {
+      border: 1px solid var(--primary);
+      border-inline-start: 4px solid var(--primary);
+      border-radius: 0.55rem;
+      padding: 0.7rem 0.85rem;
+      background: var(--bg);
+      margin-bottom: 0.85rem;
+    }
+    .ask-callout h3 {
+      margin: 0 0 0.4rem 0;
+      font-size: 0.95rem;
+    }
+    .ask-callout ul {
+      margin: 0;
+      padding-inline-start: 1.15rem;
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+    .fact-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+    .fact-label {
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .fact-value {
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .fact-submeta {
+      margin: 0.2rem 0 0 0;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .muted-note {
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin: 0.35rem 0 0.75rem 0;
+    }
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(22rem, 60vh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      margin-bottom: 0.85rem;
+    }
     table {
       width: 100%;
-      border-collapse: collapse;
+      border-collapse: separate;
+      border-spacing: 0;
       font-size: 0.82rem;
+    }
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface);
     }
     th, td {
       text-align: left;
-      padding: 0.4rem;
+      padding: 0.45rem 0.55rem;
       border-bottom: 1px solid var(--border);
+    }
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      font-weight: 600;
+    }
+    @container (width < 420px) {
+      .table-wrapper table,
+      .table-wrapper thead,
+      .table-wrapper tbody,
+      .table-wrapper tr,
+      .table-wrapper th,
+      .table-wrapper td {
+        display: block;
+      }
+      .table-wrapper thead {
+        display: none;
+      }
+      .table-wrapper tr {
+        margin-block-end: 0.75rem;
+        border-bottom: 2px solid var(--border);
+      }
+      .table-wrapper tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: var(--bg);
+      }
+      .table-wrapper td:nth-child(2)::before {
+        content: var(--label-2) ": ";
+        font-weight: 600;
+        color: var(--muted);
+      }
+      .table-wrapper td:nth-child(3)::before {
+        content: var(--label-3) ": ";
+        font-weight: 600;
+        color: var(--muted);
+      }
+      .table-wrapper td:nth-child(4)::before {
+        content: var(--label-4) ": ";
+        font-weight: 600;
+        color: var(--muted);
+      }
+    }
+    details.disclosure-drawer {
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      padding: 0.55rem 0.75rem;
+      margin-top: 0.65rem;
+      background: var(--bg);
+    }
+    details.disclosure-drawer > summary {
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    details.disclosure-drawer[open] > summary {
+      margin-bottom: 0.55rem;
     }
     input, textarea, select, button {
       font-family: inherit;
@@ -292,34 +473,56 @@
       <h2>{{ t('apps.mail_organizer.desktop.pane2_heading') }}</h2>
       {% if active_state %}
       <h3>{{ active_state.subject }}</h3>
-      {% if active_state.card_summary %}
-      <p>{{ active_state.card_summary }}</p>
-      {% endif %}
-
-      <h4>{{ t('apps.mail_organizer.desktop.stances_subheading') }}</h4>
-      {% if stances %}
-      <ul>
-        {% for st in stances %}
-        <li>{{ t('apps.mail_organizer.desktop.stance_item', mode=st.epistemic_mode, provenance=st.provenance, summary=st.stance_summary) }}</li>
+      {% if synthesis_brief and synthesis_brief.channels_present %}
+      <div class="pills">
+        <span class="muted-note">{{ t('apps.mail_organizer.desktop.brief_channels_label') }}</span>
+        {% for ch_name in synthesis_brief.channels_present %}
+        <span class="badge">{{ ch_name }}</span>
         {% endfor %}
-      </ul>
-      {% else %}
-      <p>{{ t('apps.mail_organizer.desktop.no_stances') }}</p>
+      </div>
       {% endif %}
 
       <h4>{{ t('apps.mail_organizer.desktop.timeline_subheading') }}</h4>
       {% if events %}
-      <ul>
+      <ul class="card-list">
         {% for ev in events %}
-        <li>{{ t('apps.mail_organizer.desktop.event_item', channel=ev.channel, direction=ev.direction, text=ev.normalized_text) }}</li>
+        <li class="stream-card" data-channel="{{ ev.channel }}">
+          <div class="card-meta-row">
+            <span class="badge badge--channel">{{ t('apps.mail_organizer.desktop.channel_dir_badge', channel=ev.channel, direction=ev.direction) }}</span>
+            {% if ev.speaker_tier %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=ev.speaker_tier) }}</span>
+            {% endif %}
+            <span>{{ t('apps.mail_organizer.desktop.event_meta', speaker=ev.speaker_name or ev.channel, time=ev.occurred_short or '') }}</span>
+          </div>
+          <p class="stream-body">{{ ev.display_text or ev.normalized_text }}</p>
+        </li>
         {% endfor %}
       </ul>
       {% else %}
-      <p>{{ t('apps.mail_organizer.desktop.no_events') }}</p>
+      <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_events') }}</p>
       {% endif %}
 
-      <h4>{{ t('apps.mail_organizer.desktop.revocation_subheading') }}</h4>
+      <h4>{{ t('apps.mail_organizer.desktop.stances_subheading') }}</h4>
+      {% if stances %}
+      <ul class="card-list">
+        {% for st in stances %}
+        <li class="stance-card">
+          <div class="card-meta-row">
+            {% if st.actor_tier %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=st.actor_tier) }}</span>
+            {% endif %}
+            <span>{{ t('apps.mail_organizer.desktop.stance_meta', actor=st.actor_name or st.provenance, mode=st.epistemic_mode, time=st.occurred_short or '') }}</span>
+          </div>
+          <p class="stream-body">{{ st.concise_summary or st.stance_summary }}</p>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_stances') }}</p>
+      {% endif %}
+
       {% if active_state.card.revocation_checklist %}
+      <h4>{{ t('apps.mail_organizer.desktop.revocation_subheading') }}</h4>
       <ul>
         {% for item in active_state.card.revocation_checklist %}
         <li>
@@ -339,80 +542,134 @@
     <section class="pane" id="pane-3-context-360" aria-label="{{ t('apps.mail_organizer.a11y.pane_context_360') }}" data-ui-guard="pane-3-context-360">
       <h2>{{ t('apps.mail_organizer.desktop.pane3_heading') }}</h2>
       {% if active_state %}
+        {% if synthesis_brief and synthesis_brief.counterparty_name %}
+        <div class="pills">
+          <span class="badge">{{ t('apps.mail_organizer.desktop.brief_counterparty_strip', name=synthesis_brief.counterparty_name, tier=synthesis_brief.counterparty_tier, ball=synthesis_brief.ball_in_court) }}</span>
+        </div>
+        {% endif %}
+
+        {% if synthesis_brief and synthesis_brief.loss_aversion_banner %}
+        <p class="banner banner--warn"><span>{{ synthesis_brief.loss_aversion_banner }}</span></p>
+        {% endif %}
+
         {% if active_state.card.crm_context_strip %}
         <p class="banner banner--ok"><strong>{{ t('apps.mail_organizer.mobile_card.crm_context_label') }}</strong> <span>{{ active_state.card.crm_context_strip }}</span></p>
         {% endif %}
 
-        {% if active_state.card.cnt_rev_rows %}
-        <h3>{{ t('apps.mail_organizer.mobile_card.cnt_rev_heading') }}</h3>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_slot') }}</th>
-              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_cnt') }}</th>
-              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_rev') }}</th>
-              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_delta') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for row in active_state.card.cnt_rev_rows %}
-            <tr>
-              <td>{{ row.slot_label }}</td>
-              <td>{{ row.cnt_baseline }}</td>
-              <td><strong>{{ row.rev_current }}</strong></td>
-              <td>{{ row.delta_summary }}</td>
-            </tr>
+        <div class="ask-callout">
+          <h3>{{ t('apps.mail_organizer.desktop.brief_asks_subheading') }}</h3>
+          {% if synthesis_brief and synthesis_brief.sender_asks %}
+          <ul>
+            {% for ask_line in synthesis_brief.sender_asks %}
+            <li>{{ ask_line }}</li>
             {% endfor %}
-          </tbody>
-        </table>
-        {% endif %}
+          </ul>
+          {% elif active_state.card_summary %}
+          <p class="stream-body">{{ active_state.card_summary }}</p>
+          {% else %}
+          <p class="muted-note">{{ t('apps.mail_organizer.desktop.brief_no_explicit_asks') }}</p>
+          {% endif %}
+        </div>
 
         <h3>{{ t('apps.mail_organizer.desktop.atoms_subheading') }}</h3>
         {% if atoms %}
-        <ul>
+        <ul class="card-list">
           {% for at in atoms %}
-          <li>{{ t('apps.mail_organizer.desktop.atom_item', slot=at.entity_slot_key, rev=at.rev_current_value, citation=at.citation_prose_atom) }}</li>
-          {% endfor %}
-        </ul>
-        {% else %}
-        <p>{{ t('apps.mail_organizer.desktop.no_atoms') }}</p>
-        {% endif %}
-
-        <h3>{{ t('apps.mail_organizer.desktop.k1_subheading') }}</h3>
-        {% if k1_chunks %}
-        <ul>
-          {% for k1 in k1_chunks %}
-          <li><strong>{{ k1.doc_title }}</strong> <p>{{ k1.chunk_text }}</p></li>
-          {% endfor %}
-        </ul>
-        {% else %}
-        <p>{{ t('apps.mail_organizer.desktop.no_k1') }}</p>
-        {% endif %}
-
-        <h3>{{ t('apps.mail_organizer.desktop.commitments_subheading') }}</h3>
-        {% if commitments %}
-        <ul>
-          {% for cmt in commitments %}
-          <li>{{ t('apps.mail_organizer.desktop.commitment_item', direction=cmt.direction, status=cmt.status, title=cmt.title_short) }}</li>
-          {% endfor %}
-        </ul>
-        {% else %}
-        <p>{{ t('apps.mail_organizer.desktop.no_commitments') }}</p>
-        {% endif %}
-
-        <h3>{{ t('apps.mail_organizer.desktop.attachments_subheading') }}</h3>
-        {% if attachments %}
-        <ul>
-          {% for att in attachments %}
-          <li>
-            <strong>{{ att.filename }}</strong>
-            <p>{{ att.extracted_summary }}</p>
-            <a href="{{ att.preview_url }}" target="_blank" rel="noopener noreferrer">{{ t('apps.mail_organizer.desktop.preview_link_label') }}</a>
+          <li class="fact-card">
+            <div class="fact-header">
+              <span class="fact-label">{{ at.human_label or at.entity_slot_key }}</span>
+              <span class="fact-value">{{ at.rev_current_value }}</span>
+            </div>
+            {% if at.cnt_baseline_value and at.cnt_baseline_value != at.rev_current_value %}
+            <p class="fact-submeta">{{ t('apps.mail_organizer.desktop.atom_prior_baseline', cnt=at.cnt_baseline_value) }}</p>
+            {% endif %}
+            <p class="fact-submeta">{{ t('apps.mail_organizer.desktop.atom_source_meta', channel=at.source_channel or 'VAULT', speaker=at.source_speaker or '', date=at.source_date or '', status=at.epistemic_status) }}</p>
           </li>
           {% endfor %}
         </ul>
         {% else %}
-        <p>{{ t('apps.mail_organizer.desktop.no_attachments') }}</p>
+        <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_atoms') }}</p>
+        {% endif %}
+
+        {% set diff_rows = cnt_rev_rows_view if cnt_rev_rows_view is defined and cnt_rev_rows_view else active_state.card.cnt_rev_rows %}
+        {% if diff_rows %}
+        <h3 id="cnt-rev-table-heading">{{ t('apps.mail_organizer.mobile_card.cnt_rev_heading') }}</h3>
+        <div tabindex="0" role="region" aria-labelledby="cnt-rev-table-heading" class="table-wrapper">
+          <table style="--label-2: '{{ t('apps.mail_organizer.mobile_card.col_cnt') }}'; --label-3: '{{ t('apps.mail_organizer.mobile_card.col_rev') }}'; --label-4: '{{ t('apps.mail_organizer.mobile_card.col_delta') }}';">
+            <thead>
+              <tr>
+                <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_slot') }}</th>
+                <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_cnt') }}</th>
+                <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_rev') }}</th>
+                <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_delta') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in diff_rows %}
+              <tr>
+                <th scope="row">{{ row.human_label if row.human_label is defined else row.slot_label }}</th>
+                <td>{{ row.cnt_baseline }}</td>
+                <td><strong>{{ row.rev_current }}</strong></td>
+                <td>{{ row.delta_summary }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+
+        {% if active_state.card.one_tap_staff_asks %}
+        <h3>{{ t('apps.mail_organizer.mobile_card.staff_ask_heading') }}</h3>
+        <ul class="card-list">
+          {% for s_ask in active_state.card.one_tap_staff_asks %}
+          <li class="fact-card">{{ t('apps.mail_organizer.mobile_card.staff_ask_item', channel=s_ask.delivery_channel.value, delegate=s_ask.delegate_contact_id, question=s_ask.redacted_question_1line, sla=s_ask.sla_due_utc) }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+
+        <h3>{{ t('apps.mail_organizer.desktop.commitments_subheading') }}</h3>
+        {% if commitments %}
+        <ul class="card-list">
+          {% for cmt in commitments %}
+          <li class="fact-card">{{ t('apps.mail_organizer.desktop.commitment_item', direction=cmt.direction, status=cmt.status, title=cmt.title_short) }}</li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_commitments') }}</p>
+        {% endif %}
+
+        {% if attachments %}
+        <h3>{{ t('apps.mail_organizer.desktop.attachments_subheading') }}</h3>
+        <ul class="card-list">
+          {% for att in attachments %}
+          <li class="fact-card">
+            <strong>{{ att.filename }}</strong>
+            <p class="stream-body">{{ att.extracted_summary }}</p>
+            <a href="{{ att.preview_url }}" target="_blank" rel="noopener noreferrer">{{ t('apps.mail_organizer.desktop.preview_link_label') }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if k1_chunks or atoms %}
+        <details class="disclosure-drawer">
+          <summary>{{ t('apps.mail_organizer.desktop.raw_provenance_summary') }}</summary>
+          {% if k1_chunks %}
+          <h4>{{ t('apps.mail_organizer.desktop.k1_subheading') }}</h4>
+          <ul>
+            {% for k1 in k1_chunks %}
+            <li><strong>{{ k1.doc_title }}</strong> <p class="stream-body">{{ k1.chunk_text }}</p></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {% if atoms %}
+          <ul>
+            {% for at in atoms %}
+            <li><code>{{ t('apps.mail_organizer.desktop.atom_item', slot=at.entity_slot_key, rev=at.rev_current_value, citation=at.citation_prose_atom) }}</code></li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </details>
         {% endif %}
       {% else %}
       <p>{{ t('apps.mail_organizer.desktop.no_active_thread') }}</p>
@@ -554,12 +811,14 @@
             <button
               type="button"
               data-action="desktop-reply-all"
-              {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}
+              {% if not card.allow_reply_all %}disabled aria-disabled="true"{% endif %}
             >
               {{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}
             </button>
           </div>
         </form>
+        {% else %}
+        <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_draft_staged_hint') }}</p>
         {% endif %}
 
         <hr>
@@ -567,45 +826,47 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label for="desktop-voice-gist">{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</label>
           <textarea id="desktop-voice-gist" name="raw_voice_gist" rows="3"></textarea>
-          <button type="submit">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
+          <button type="submit" class="btn-primary">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
         </form>
 
-        <hr>
-        <h3>{{ t('apps.mail_organizer.desktop.clue_injection_heading') }}</h3>
-        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/relook-or-inject" data-form="desktop-clue-inject">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="clue-mode-select">{{ t('apps.mail_organizer.desktop.clue_mode_label') }}</label>
-          <select id="clue-mode-select" name="mode">
-            <option value="AUTHORITATIVE_MANUAL_NOTE">{{ t('apps.mail_organizer.desktop.clue_mode_manual_note') }}</option>
-            <option value="ARCHIVE_RELOOK">{{ t('apps.mail_organizer.desktop.clue_mode_relook') }}</option>
-          </select>
-          <label for="clue-slot-input">{{ t('apps.mail_organizer.desktop.clue_slot_label') }}</label>
-          <input id="clue-slot-input" type="text" name="entity_slot_key" value="manual_context_note">
-          <label for="clue-text-input">{{ t('apps.mail_organizer.desktop.clue_input_label') }}</label>
-          <textarea id="clue-text-input" name="query_or_note" rows="2"></textarea>
-          <button type="submit">{{ t('apps.mail_organizer.desktop.clue_submit_btn') }}</button>
-        </form>
+        <details class="disclosure-drawer">
+          <summary>{{ t('apps.mail_organizer.desktop.clue_injection_heading') }}</summary>
+          <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/relook-or-inject" data-form="desktop-clue-inject">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="clue-mode-select">{{ t('apps.mail_organizer.desktop.clue_mode_label') }}</label>
+            <select id="clue-mode-select" name="mode">
+              <option value="AUTHORITATIVE_MANUAL_NOTE">{{ t('apps.mail_organizer.desktop.clue_mode_manual_note') }}</option>
+              <option value="ARCHIVE_RELOOK">{{ t('apps.mail_organizer.desktop.clue_mode_relook') }}</option>
+            </select>
+            <label for="clue-slot-input">{{ t('apps.mail_organizer.desktop.clue_slot_label') }}</label>
+            <input id="clue-slot-input" type="text" name="entity_slot_key" value="manual_context_note">
+            <label for="clue-text-input">{{ t('apps.mail_organizer.desktop.clue_input_label') }}</label>
+            <textarea id="clue-text-input" name="query_or_note" rows="2"></textarea>
+            <button type="submit">{{ t('apps.mail_organizer.desktop.clue_submit_btn') }}</button>
+          </form>
+        </details>
 
-        <hr>
-        <h3>{{ t('apps.mail_organizer.desktop.export_heading') }}</h3>
-        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/export" data-form="desktop-export">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="export-provider-select">{{ t('apps.mail_organizer.desktop.export_provider_label') }}</label>
-          <select id="export-provider-select" name="provider">
-            <option value="jira">{{ t('apps.mail_organizer.connectors.provider_jira') }}</option>
-            <option value="linear">{{ t('apps.mail_organizer.connectors.provider_linear') }}</option>
-            <option value="asana">{{ t('apps.mail_organizer.connectors.provider_asana') }}</option>
-            <option value="clickup">{{ t('apps.mail_organizer.connectors.provider_clickup') }}</option>
-            <option value="salesforce">{{ t('apps.mail_organizer.connectors.provider_salesforce') }}</option>
-            <option value="hubspot">{{ t('apps.mail_organizer.connectors.provider_hubspot') }}</option>
-            <option value="google_calendar">{{ t('apps.mail_organizer.connectors.provider_google_calendar') }}</option>
-          </select>
-          <label for="export-target-key">{{ t('apps.mail_organizer.desktop.export_target_key_label') }}</label>
-          <input id="export-target-key" type="text" name="target_key" value="OPS">
-          <label for="export-note-input">{{ t('apps.mail_organizer.desktop.export_note_label') }}</label>
-          <textarea id="export-note-input" name="note_text" rows="2"></textarea>
-          <button type="submit">{{ t('apps.mail_organizer.desktop.export_btn') }}</button>
-        </form>
+        <details class="disclosure-drawer">
+          <summary>{{ t('apps.mail_organizer.desktop.export_heading') }}</summary>
+          <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/export" data-form="desktop-export">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="export-provider-select">{{ t('apps.mail_organizer.desktop.export_provider_label') }}</label>
+            <select id="export-provider-select" name="provider">
+              <option value="jira">{{ t('apps.mail_organizer.connectors.provider_jira') }}</option>
+              <option value="linear">{{ t('apps.mail_organizer.connectors.provider_linear') }}</option>
+              <option value="asana">{{ t('apps.mail_organizer.connectors.provider_asana') }}</option>
+              <option value="clickup">{{ t('apps.mail_organizer.connectors.provider_clickup') }}</option>
+              <option value="salesforce">{{ t('apps.mail_organizer.connectors.provider_salesforce') }}</option>
+              <option value="hubspot">{{ t('apps.mail_organizer.connectors.provider_hubspot') }}</option>
+              <option value="google_calendar">{{ t('apps.mail_organizer.connectors.provider_google_calendar') }}</option>
+            </select>
+            <label for="export-target-key">{{ t('apps.mail_organizer.desktop.export_target_key_label') }}</label>
+            <input id="export-target-key" type="text" name="target_key" value="OPS">
+            <label for="export-note-input">{{ t('apps.mail_organizer.desktop.export_note_label') }}</label>
+            <textarea id="export-note-input" name="note_text" rows="2"></textarea>
+            <button type="submit">{{ t('apps.mail_organizer.desktop.export_btn') }}</button>
+          </form>
+        </details>
       {% else %}
       <p>{{ t('apps.mail_organizer.desktop.no_active_thread') }}</p>
       {% endif %}

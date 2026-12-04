@@ -784,3 +784,341 @@ async def test_zero_llm_situation_reconciliation_capped_sweep_and_on_demand_open
 
     await container.vault_pool.close_all_and_zero_ram()
 
+
+@pytest.mark.asyncio
+async def test_mime_dedup_omnichannel_stream_and_stance_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Verify root+part MIME dedup, omnichannel situation event stream, stance dedup, and 3rd-column brief."""
+    import base64 as _b64
+    from datetime import timedelta
+
+    from mail_organizer_v1.adapters.gmail_adapter import _parse_gmail_message_to_envelope
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        DraftDispatchMode,
+        DraftMode,
+        DraftStatus,
+        EpistemicMode,
+        EpistemicStatus,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        RecipientAction,
+        StanceProvenance,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        SemanticAtomDto,
+        StagedDraftDto,
+        dedup_repeated_text_block,
+        format_trusted_atoms_xml,
+    )
+    from mail_organizer_v1.drafting.safety_verifier import verify_outbound_draft_safety
+    from mail_organizer_v1.orchestrator.async_enrichment_worker import (
+        _is_interrogative_question_not_fact,
+    )
+    from mail_organizer_v1.plugin import MailOrganizerApplication
+
+    now = datetime(2026, 8, 14, 6, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+
+    # 1. Root + child MIME payload containing identical text/plain must NOT double body_text
+    sample_body = (
+        "Hello Priya,\n\n"
+        "Given the recent transit friction, is the expected delivery delay on the Supply Chain "
+        "Control Tower Blueprint going to stretch to 29 days, or can your team compress the work?\n\n"
+        "Regards,\nMarkus Keller"
+    )
+    b64_txt = _b64.urlsafe_b64encode(sample_body.encode("utf-8")).decode("ascii").rstrip("=")
+    env_parsed = _parse_gmail_message_to_envelope(
+        "meridian_global_advisory",
+        4,
+        {
+            "id": "msg_markus_1",
+            "threadId": "thr_markus_1",
+            "labelIds": ["INBOX"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Markus Keller <markus@nordiccloud.se>"},
+                    {"name": "To", "value": "priya.kulkarni@meridianadvisory.in"},
+                    {"name": "Subject", "value": "Supply Chain Control Tower Blueprint timeline"},
+                ],
+                "body": {"data": b64_txt},
+                "parts": [{"mimeType": "text/plain", "body": {"data": b64_txt}}],
+            },
+        },
+        frozenset({"priya.kulkarni@meridianadvisory.in"}),
+        now,
+    )
+    assert env_parsed.body_text == sample_body
+    assert env_parsed.body_text.count("Hello Priya,") == 1
+
+    # Existing doubled & truncated (:240) strings also collapse cleanly on read
+    doubled_trunc = f"{sample_body}\n{sample_body}"[:240]
+    assert dedup_repeated_text_block(doubled_trunc) == sample_body
+
+    # 2. Question-vs-fact filter rejects Markus's 29-day question while keeping Lukas's 33-day statement
+    assert (
+        _is_interrogative_question_not_fact(
+            evidence_quote=(
+                "is the expected delivery delay on the Supply Chain Control Tower Blueprint "
+                "going to stretch to 29 days, or can your team compress the work?"
+            ),
+            rev_value="29 days",
+            authored_text=sample_body,
+            sender_asks=(
+                "Is the expected delivery delay on the Supply Chain Control Tower Blueprint "
+                "going to stretch to 29 days, or can your team compress the work?",
+            ),
+            epistemic_mode=EpistemicMode.QUESTION,
+        )
+        is True
+    )
+    assert (
+        _is_interrogative_question_not_fact(
+            evidence_quote="Supply chain delivery is delayed by 33 days.",
+            rev_value="33 days",
+            authored_text="Supply chain delivery is delayed by 33 days.",
+            sender_asks=(),
+            epistemic_mode=EpistemicMode.OPINION_PROPOSAL,
+        )
+        is False
+    )
+
+    # 3. External `<atom>` XML redacts internal staff speaker/WhatsApp channel & GATE-3 catches leaks
+    lukas_atom = SemanticAtomDto(
+        atom_id="atom_89b410b3_1",
+        situation_id="sit_sc_1",
+        source_event_id="ev_wa_1",
+        dek_scope=DekScope.WORK,
+        atom_kind=AtomKind.FACT,
+        polarity=Polarity.AFFIRMED,
+        epistemic_status=EpistemicStatus.AUTHORITATIVE,
+        volatility_class=FactVolatility.DURABLE_CONTRACT,
+        memory_tier=MemoryTier.HOT_ACTIVE,
+        activation_score=1.0,
+        entity_slot_key="supply_chain.delivery_delay_days",
+        cnt_baseline_value="30 days",
+        rev_current_value="33 days",
+        citation_prose_atom=(
+            "[ATOM atom_89b410b3_1 | AFFIRMED | WHATSAPP 2026-08-14 | Lukas Holm]: "
+            "supply_chain.delivery_delay_days = 33 days"
+        ),
+        evidence_quote_span="Supply chain delivery is delayed by 33 days.",
+        valid_from_utc=now - timedelta(hours=2),
+    )
+    ext_xml = format_trusted_atoms_xml((lukas_atom,), external_recipient=True)
+    assert "33 days" in ext_xml
+    assert "Lukas Holm" not in ext_xml
+    assert "WHATSAPP" not in ext_xml
+    assert "<outbound_redaction_policy>" in ext_xml
+
+    leaked_draft = StagedDraftDto(
+        draft_id="d_leak_1",
+        thread_id="thr_markus_1",
+        draft_version=1,
+        status=DraftStatus.STAGED,
+        draft_mode=DraftMode.FULL_PROSE_DRAFT,
+        dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+        to_handles=("markus@nordiccloud.se",),
+        cc_handles=(),
+        subject="Re: Supply Chain Control Tower Blueprint timeline",
+        body_text=(
+            "Hello Markus,\n\n"
+            "Per Lukas Holm's WhatsApp update on August 14, 2026, the current expected "
+            "delivery delay for the Supply Chain project is 33 days.\n\n"
+            "Best regards,\nPriya Kulkarni"
+        ),
+        voice_gist_pills=(),
+        track_changes_html_tokens=(),
+        readback_chips=(),
+        attached_vault_ids=(),
+        mixed_domain_warning=False,
+        unshared_cloud_link_warning=False,
+        unshared_drive_urls=(),
+        send_after_utc=None,
+    )
+    rep_leak = await verify_outbound_draft_safety(
+        leaked_draft,
+        recipient_tier=RelationshipTier.CLIENT,
+        active_atoms=(lukas_atom,),
+        enforce_hallucination_clamp=False,
+        now_utc=now,
+    )
+    assert rep_leak.gate3_dq4_passed is False
+    assert len(rep_leak.dq4_confidential_leaks) == 1
+
+    # 4. Desktop Workspace surfaces EMAIL + WHATSAPP + VOICE_CALL in `events`, deduplicated `stances`, and `synthesis_brief`
+    settings = MailOrganizerSettings(
+        default_tenant_id="meridian_global_advisory",
+        vaults_root_dir=tmp_path / "ws_omnichannel_vaults",
+        platform_master_key_hex="cd" * 32,
+        enable_background_daemons=False,
+    )
+    container = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=_RecordingMailPort(),
+        inference_port=DeterministicOfflineInferenceAdapter(),
+    )
+    app = MailOrganizerApplication(container=container)
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_ws:
+        prof_repo = VaultProfileAndConsentRepo(
+            h_ws.session, container.cipher, h_ws.keys, clock=clock
+        )
+        prof_repo.upsert_user_profile(
+            current_title="Managing Partner & Founder",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        c_repo = ContactAndIdentityRepo(h_ws.session, container.cipher, h_ws.keys, clock=clock)
+        lukas = c_repo.upsert_contact(
+            handle="lukas.holm@meridianadvisory.in",
+            display_name="Lukas Holm",
+            relationship_tier=RelationshipTier.STAFF,
+            now_utc=now,
+        )
+        markus = c_repo.upsert_contact(
+            handle="markus@nordiccloud.se",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        assert lukas is not None and markus is not None
+
+        p_repo = ProjectAndSituationRepo(h_ws.session, container.cipher, h_ws.keys, clock=clock)
+        sit = p_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            sources_badge=("WHATSAPP", "VOICE_CALL", "EMAIL"),
+            situation_id="sit_sc_1",
+            last_activity_utc=now,
+        )
+        # Call append_actor_stance 3 times with identical actor + summary -> must store/return 1 stance!
+        for _ in range(3):
+            p_repo.append_actor_stance(
+                situation_id=sit.situation_id,
+                epistemic_mode=EpistemicMode.OPINION_PROPOSAL,
+                provenance=StanceProvenance.DIRECT,
+                stance_summary="Supply chain delivery is delayed by 33 days.",
+                actor_contact_id=lukas.contact_id,
+                authority_verified=True,
+                asserted_at_utc=now - timedelta(hours=2),
+            )
+        assert len(p_repo.list_chronological_stances(sit.situation_id)) == 1
+
+        t_repo = ThreadAndEventRepo(h_ws.session, container.cipher, h_ws.keys, clock=clock)
+        wa_thr = t_repo.upsert_thread(
+            external_thread_id="wa:lukas_sc",
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="WhatsApp: Lukas Holm",
+            situation_id=sit.situation_id,
+            now_utc=now - timedelta(hours=2),
+        )
+        t_repo.append_event(
+            thread_id=wa_thr.thread_id,
+            external_msg_id="wamid_lukas_1",
+            root_claim_hash="rch_wa_lukas_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=2),
+            raw_body="Supply chain delivery is delayed by 33 days.",
+            normalized_text="Supply chain delivery is delayed by 33 days.",
+            situation_id=sit.situation_id,
+            sender_contact_id=lukas.contact_id,
+            event_id="ev_wa_1",
+        )
+        call_thr = t_repo.upsert_thread(
+            external_thread_id="call:markus_sc",
+            channel=ChannelKind.VOICE_CALL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Call: Markus Keller",
+            situation_id=sit.situation_id,
+            now_utc=now - timedelta(hours=1),
+        )
+        t_repo.append_event(
+            thread_id=call_thr.thread_id,
+            external_msg_id="call_markus_1",
+            root_claim_hash="rch_call_markus_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.VOICE_CALL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=1),
+            raw_body="Discussed transit friction on Supply Chain blueprint.",
+            normalized_text="Discussed transit friction on Supply Chain blueprint.",
+            situation_id=sit.situation_id,
+            sender_contact_id=markus.contact_id,
+        )
+        em_thr = t_repo.upsert_thread(
+            external_thread_id="85508573462aa8d1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Supply Chain Control Tower Blueprint timeline",
+            situation_id=sit.situation_id,
+            overlay_meta={
+                "sender_handle": "markus@nordiccloud.se",
+                "sender_display_name": "Markus Keller",
+                "recipient_tier": "CLIENT",
+                "sender_asks": [
+                    "Is the expected delivery delay on the Supply Chain Control Tower Blueprint going to stretch to 29 days, or can your team compress the work?"
+                ],
+            },
+            now_utc=now,
+        )
+        t_repo.append_event(
+            thread_id=em_thr.thread_id,
+            external_msg_id="msg_markus_em_1",
+            root_claim_hash="rch_em_markus_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now,
+            raw_body=sample_body,
+            normalized_text=sample_body,
+            situation_id=sit.situation_id,
+            sender_contact_id=markus.contact_id,
+        )
+        a_repo = SemanticAtomAndFactRepo(h_ws.session, container.cipher, h_ws.keys, clock=clock)
+        a_repo.insert_atom(lukas_atom, recorded_at_utc=now)
+        em_tid = em_thr.thread_id
+
+    ws_data = await app.desktop_service.render_desktop_workspace(
+        tenant_id=tid,
+        user_id=uid,
+        selected_thread_id=em_tid,
+    )
+    event_channels = [ev["channel"] for ev in ws_data["events"]]
+    assert event_channels == ["WHATSAPP", "VOICE_CALL", "EMAIL"]
+    assert len(ws_data["stances"]) == 1
+    assert ws_data["stances"][0]["actor_name"] == "Lukas Holm"
+    assert ws_data["atoms"][0]["human_label"] == "Supply Chain · Delivery Delay Days"
+    assert ws_data["atoms"][0]["rev_current_value"] == "33 days"
+    assert len(ws_data["synthesis_brief"]["sender_asks"]) == 1
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+

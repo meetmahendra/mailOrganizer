@@ -317,9 +317,22 @@ class SchemaPromptAdapter:
             if trusted_ctx.strip().startswith("<owner_trusted_context>")
             else f"<owner_trusted_context>\n{sanitize_xml_boundary_tags(trusted_ctx)}\n</owner_trusted_context>"
         )
+        schema_rules = ""
+        if schema_cls.__name__ == "Sys2SituationStanceSchema":
+            schema_rules = (
+                " STRICT RULE: Populate `extracted_facts` ONLY from declarative factual statements or concrete offers "
+                "asserted by the speaker. NEVER extract interrogative questions (`?`, 'is X going to stretch to...', "
+                "'are we still at...', 'can you confirm if...') as `extracted_facts`—questions belong in `sender_asks`, NOT facts."
+            )
+        elif schema_cls.__name__ in {"Sys2VoiceComposerSchema", "VoiceComposerLlmSchema"}:
+            schema_rules = (
+                " STRICT RULE: Answer all `SenderAsks` accurately using `AUTHORITATIVE` `<atom>` values in `<owner_trusted_context>` "
+                "plus `EnabledOwnerClauses`. Never echo the sender's question back. If `<outbound_redaction_policy>` is present, "
+                "state facts as our unified team position and NEVER cite internal colleagues, WhatsApp updates, or internal calls."
+            )
         directive = (
             f"Return ONLY a valid JSON object strictly conforming to schema {schema_cls.__name__}: "
-            f"{schema_json}"
+            f"{schema_json}.{schema_rules}"
         )
         full_prompt = f"{safe_trusted}\n\n{directive}\n\n{safe_untrusted}"
         return truncate_to_token_budget(full_prompt, max_in_tokens)

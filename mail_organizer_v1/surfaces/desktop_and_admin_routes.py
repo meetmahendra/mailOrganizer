@@ -94,6 +94,9 @@ from mail_organizer_v1.contracts.envelopes import (
     KnowledgeChunkDto,
     TenantConnectorConfigDto,
     VoiceGistPill,
+    dedup_repeated_text_block,
+    humanize_slot_label,
+    parse_atom_citation_meta,
 )
 from mail_organizer_v1.contracts.errors import (
     CrmExportPrivacyBlockedError,
@@ -182,6 +185,62 @@ _CRM_PROVIDERS: Final[frozenset[ExternalProviderKey]] = frozenset(
         ExternalProviderKey.PIPEDRIVE,
     }
 )
+
+_SALUTATION_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:hello|hi|dear|namaste|good\s+(?:morning|afternoon|evening))\b[^\n]{0,48}[,!]?\s*$",
+    re.IGNORECASE,
+)
+_SIGNOFF_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\n|\s+—\s+)(?:best\s+regards|warm\s+regards|kind\s+regards|regards|sincerely|thanks|thank\s+you|cheers)\b[\s\S]*$",
+    re.IGNORECASE,
+)
+_K1_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "this",
+        "that",
+        "with",
+        "from",
+        "your",
+        "have",
+        "will",
+        "what",
+        "when",
+        "where",
+        "please",
+        "hello",
+        "regards",
+        "team",
+        "update",
+        "quick",
+        "status",
+        "need",
+        "going",
+        "work",
+        "days",
+    }
+)
+
+
+def _concise_stance_excerpt(raw_summary: str) -> str:
+    cleaned = dedup_repeated_text_block(raw_summary or "")
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if lines and _SALUTATION_LINE_RE.match(lines[0]):
+        lines = lines[1:]
+    joined = "\n".join(lines).strip()
+    joined = _SIGNOFF_BLOCK_RE.sub("", joined).strip()
+    joined = re.sub(r"\s+—\s+[A-Z][A-Za-z .]{1,30}$", "", joined).strip()
+    flat = " ".join(joined.split())
+    if len(flat) > 180:
+        return f"{flat[:177].rstrip()}..."
+    return flat or cleaned[:180]
+
+
+def _extract_relevance_keywords(text: str) -> set[str]:
+    return {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9]{4,}", text or "")
+        if tok.lower() not in _K1_STOPWORDS
+    }
 
 TenantSessionFactory = Callable[[str], AbstractContextManager[Session]]
 
@@ -716,9 +775,19 @@ class DesktopAndAdminSurfaceService:
         stances_list: list[dict[str, Any]] = []
         events_list: list[dict[str, Any]] = []
         atoms_list: list[dict[str, Any]] = []
+        cnt_rev_rows_view: list[dict[str, Any]] = []
         commitments_list: list[dict[str, Any]] = []
         attachments_list: list[dict[str, Any]] = []
         k1_list: list[dict[str, Any]] = []
+        synthesis_brief: dict[str, Any] = {
+            "counterparty_name": "",
+            "counterparty_tier": "",
+            "channels_present": [],
+            "sender_asks": [],
+            "ball_in_court": "",
+            "workflow_state": "",
+            "loss_aversion_banner": "",
+        }
         etag = '"empty:v0"'
 
         if active_tid is not None:
@@ -732,10 +801,17 @@ class DesktopAndAdminSurfaceService:
             if active_state is not None:
                 card_vm = active_state["card"]
                 overlay = self._card_service.get_thread_overlay(tenant_id, user_id, active_tid)
+                personal_k1_candidates: list[dict[str, str]] = []
                 self.vault_session_open_count += 1
                 async with self._card_service.open_vault_session(
                     tenant_id, user_id, write=False
                 ) as session:
+                    prof_repo = VaultProfileAndConsentRepo(
+                        session, self._cipher, keys, clock=self._clock
+                    )
+                    contact_repo = ContactAndIdentityRepo(
+                        session, self._cipher, keys, clock=self._clock
+                    )
                     proj_repo = ProjectAndSituationRepo(
                         session, self._cipher, keys, clock=self._clock
                     )
@@ -751,23 +827,140 @@ class DesktopAndAdminSurfaceService:
                     att_repo = AttachmentAndExtLinkRepo(
                         session, self._cipher, keys, clock=self._clock
                     )
+
+                    self_aliases = prof_repo.get_self_aliases()
+                    actor_cache: dict[str, tuple[str, str]] = {}
+
+                    def _resolve_actor_info(cid: str | None) -> tuple[str, str]:
+                        if not cid:
+                            return ("Participant", "")
+                        cached = actor_cache.get(cid)
+                        if cached is not None:
+                            return cached
+                        c_rec = contact_repo.get_by_id(cid)
+                        if c_rec is None:
+                            res = ("Participant", "")
+                        elif canonicalize_handle(c_rec.primary_handle) in self_aliases:
+                            res = ("You", "OWNER")
+                        else:
+                            res = (
+                                c_rec.display_name or c_rec.primary_handle or "Participant",
+                                c_rec.relationship_tier.value,
+                            )
+                        actor_cache[cid] = res
+                        return res
+
+                    thr_rec_curr = thr_repo.get_thread_by_id(active_tid)
+                    if thr_rec_curr is not None:
+                        overlay = self._card_service._hydrate_overlay_from_thread_record(
+                            session,
+                            keys,
+                            user_id,
+                            thr_rec_curr,
+                            overlay,
+                        )
+
+                    raw_events = thr_repo.list_situation_events(
+                        card_vm.situation_id,
+                        fallback_thread_id=active_tid,
+                    )
+                    channel_by_actor_cid: dict[str, str] = {}
+                    for ev in raw_events:
+                        if ev.sender_contact_id:
+                            channel_by_actor_cid[ev.sender_contact_id] = ev.channel.value
+                        if ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}:
+                            spk_name, spk_tier = ("You", "OWNER")
+                        elif ev.sender_contact_id:
+                            spk_name, spk_tier = _resolve_actor_info(ev.sender_contact_id)
+                        else:
+                            spk_name = overlay.sender_display_name or "Counterparty"
+                            spk_tier = overlay.recipient_tier.value
+                        disp_txt = dedup_repeated_text_block(
+                            (ev.recap_highlights or ev.normalized_text or ev.raw_body or "").strip()
+                        )
+                        ev_dict = ev.model_dump(mode="json")
+                        ev_dict["speaker_name"] = spk_name
+                        ev_dict["speaker_tier"] = spk_tier
+                        ev_dict["occurred_short"] = ev.occurred_at_utc.strftime("%b %d, %H:%M UTC")
+                        ev_dict["display_text"] = disp_txt
+                        ev_dict["is_current_thread"] = ev.thread_id == active_tid
+                        events_list.append(ev_dict)
+
                     if card_vm.situation_id is not None:
-                        stances_list = [
-                            s.model_dump(mode="json")
-                            for s in proj_repo.list_chronological_stances(card_vm.situation_id)
+                        raw_stances = proj_repo.list_chronological_stances(card_vm.situation_id)
+                        direct_norms = [
+                            " ".join(st.stance_summary.split()).casefold()
+                            for st in raw_stances
+                            if st.provenance.value == "DIRECT"
                         ]
-                        atoms_list = [
-                            a.model_dump(mode="json")
+                        for st in raw_stances:
+                            st_norm = " ".join(st.stance_summary.split()).casefold()
+                            if (
+                                st.provenance.value != "DIRECT"
+                                and st_norm
+                                and any(st_norm in dn or dn in st_norm for dn in direct_norms)
+                            ):
+                                continue
+                            act_name, act_tier = (
+                                _resolve_actor_info(st.actor_contact_id)
+                                if st.actor_contact_id
+                                else ("Quoted Context", "")
+                            )
+                            st_dict = st.model_dump(mode="json")
+                            st_dict["actor_name"] = act_name
+                            st_dict["actor_tier"] = act_tier
+                            st_dict["channel_badge"] = (
+                                channel_by_actor_cid.get(st.actor_contact_id or "", "")
+                                or "OMNICHANNEL"
+                            )
+                            st_dict["occurred_short"] = st.asserted_at_utc.strftime(
+                                "%b %d, %H:%M UTC"
+                            )
+                            st_dict["concise_summary"] = _concise_stance_excerpt(st.stance_summary)
+                            stances_list.append(st_dict)
+
+                        status_priority = {
+                            EpistemicStatus.AUTHORITATIVE: 0,
+                            EpistemicStatus.PROPOSED: 1,
+                            EpistemicStatus.DISPUTED: 2,
+                            EpistemicStatus.UNAUTHORIZED_PENDING_RATIFICATION: 3,
+                        }
+                        hot_atoms = [
+                            a
                             for a in atom_repo.list_situation_hot_atoms(card_vm.situation_id)
+                            if a.valid_until_utc is None
                         ]
-                    events_list = [
-                        e.model_dump(mode="json")
-                        for e in thr_repo.list_thread_events(active_tid)
-                    ]
-                    commitments_list = [
-                        c.model_dump(mode="json")
-                        for c in cmt_repo.list_commitments_by_filter(thread_id=active_tid)
-                    ]
+                        hot_atoms.sort(
+                            key=lambda a: (
+                                status_priority.get(a.epistemic_status, 9),
+                                -a.valid_from_utc.timestamp(),
+                            )
+                        )
+                        for at in hot_atoms:
+                            at_dict = at.model_dump(mode="json")
+                            c_meta = parse_atom_citation_meta(at.citation_prose_atom)
+                            at_dict["human_label"] = humanize_slot_label(at.entity_slot_key)
+                            at_dict["source_channel"] = c_meta["channel"] or "VAULT"
+                            at_dict["source_date"] = (
+                                c_meta["date"] or at.valid_from_utc.date().isoformat()
+                            )
+                            at_dict["source_speaker"] = c_meta["speaker"] or "Verified"
+                            atoms_list.append(at_dict)
+
+                    for cr_row in card_vm.cnt_rev_rows:
+                        cr_dict = cr_row.model_dump(mode="json")
+                        cr_dict["human_label"] = humanize_slot_label(cr_row.slot_label)
+                        cnt_rev_rows_view.append(cr_dict)
+
+                    raw_cmts = (
+                        cmt_repo.list_commitments_by_filter(situation_id=card_vm.situation_id)
+                        if card_vm.situation_id is not None
+                        else []
+                    )
+                    if not raw_cmts:
+                        raw_cmts = cmt_repo.list_commitments_by_filter(thread_id=active_tid)
+                    commitments_list = [c.model_dump(mode="json") for c in raw_cmts]
+
                     loaded_atts = self._card_service._load_thread_attachments(
                         session,
                         att_repo,
@@ -786,8 +979,8 @@ class DesktopAndAdminSurfaceService:
                         }
                         for a in loaded_atts
                     ]
-                    for pk1 in att_repo.list_personal_k1_chunks()[:4]:
-                        k1_list.append(
+                    for pk1 in att_repo.list_personal_k1_chunks()[:6]:
+                        personal_k1_candidates.append(
                             {
                                 "chunk_id": pk1.chunk_id,
                                 "doc_title": pk1.doc_title,
@@ -801,17 +994,70 @@ class DesktopAndAdminSurfaceService:
                     user_dept="General",
                     user_role="Staff",
                     query_vec=None,
-                    top_k=4,
+                    top_k=6,
                 )
-                for sk1 in shared_k1:
-                    k1_list.append(
+                all_k1_candidates = [
+                    *personal_k1_candidates,
+                    *(
                         {
                             "chunk_id": sk1.chunk_id,
                             "doc_title": sk1.doc_title,
                             "doc_url": sk1.doc_url,
                             "chunk_text": sk1.chunk_text,
                         }
+                        for sk1 in shared_k1
+                    ),
+                ]
+
+                inferred_asks = list(overlay.sender_asks)
+                if not inferred_asks:
+                    for ev_d in reversed(events_list):
+                        if ev_d.get("direction") == "INBOUND":
+                            q_sents = [
+                                s.strip()
+                                for s in re.split(
+                                    r"(?<=[.!?])\s+|\n+", str(ev_d.get("display_text", ""))
+                                )
+                                if s.strip().endswith("?") and len(s.strip()) >= 12
+                            ]
+                            if q_sents:
+                                inferred_asks = q_sents[:3]
+                                break
+
+                context_blob_for_k1 = " ".join(
+                    [
+                        str(active_state.get("subject", "")),
+                        str(active_state.get("card_summary", "")),
+                        *inferred_asks,
+                        *(str(a.get("entity_slot_key", "")) for a in atoms_list),
+                    ]
+                )
+                k1_keywords = _extract_relevance_keywords(context_blob_for_k1)
+                seen_k1_ids: set[str] = set()
+                for cand_k1 in all_k1_candidates:
+                    cid_k1 = cand_k1["chunk_id"]
+                    if cid_k1 in seen_k1_ids:
+                        continue
+                    cand_words = _extract_relevance_keywords(
+                        f"{cand_k1['doc_title']} {cand_k1['chunk_text']}"
                     )
+                    if k1_keywords and (k1_keywords & cand_words):
+                        seen_k1_ids.add(cid_k1)
+                        k1_list.append(cand_k1)
+                        if len(k1_list) >= 3:
+                            break
+
+                synthesis_brief = {
+                    "counterparty_name": overlay.sender_display_name or "Counterparty",
+                    "counterparty_tier": overlay.recipient_tier.value,
+                    "channels_present": list(
+                        dict.fromkeys(str(ev_d.get("channel", "")) for ev_d in events_list if ev_d.get("channel"))
+                    ),
+                    "sender_asks": inferred_asks,
+                    "ball_in_court": card_vm.ball_in_court.value,
+                    "workflow_state": card_vm.workflow_state.value,
+                    "loss_aversion_banner": card_vm.loss_aversion_banner or "",
+                }
 
         return {
             "zones": zones_map,
@@ -819,9 +1065,11 @@ class DesktopAndAdminSurfaceService:
             "selected_zone": (selected_zone or UiZone.ACTION_QUEUE).value,
             "selected_thread_id": active_tid,
             "active_state": active_state,
+            "synthesis_brief": synthesis_brief,
             "stances": stances_list,
             "events": events_list,
             "atoms": atoms_list,
+            "cnt_rev_rows_view": cnt_rev_rows_view,
             "commitments": commitments_list,
             "attachments": attachments_list,
             "k1_chunks": k1_list,

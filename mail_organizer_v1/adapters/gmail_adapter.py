@@ -43,7 +43,11 @@ from mail_organizer_v1.contracts.enums import (
     OAuthHealthStatus,
     StaffChaseChannel,
 )
-from mail_organizer_v1.contracts.envelopes import AttachmentMetaDto, RawIngressEnvelope
+from mail_organizer_v1.contracts.envelopes import (
+    AttachmentMetaDto,
+    RawIngressEnvelope,
+    dedup_repeated_text_block,
+)
 from mail_organizer_v1.contracts.ports import ExternalOAuthAndWebhookPort, MailProviderPort
 from mail_organizer_v1.platform_ext.vault_cipher import compute_blind_hmac
 
@@ -182,6 +186,9 @@ def _extract_mime_parts(
         att_id = str(body_obj.get("attachmentId", "")).strip()
         size_val = int(body_obj.get("size", 0) or 0)
 
+        subparts = part.get("parts")
+        has_subparts = isinstance(subparts, list) and len(subparts) > 0
+
         if filename and (att_id or data_b64):
             raw_bytes = _b64url_decode(data_b64) if data_b64 else b""
             sha_hex = (
@@ -207,19 +214,37 @@ def _extract_mime_parts(
                     extracted_summary="",
                 )
             )
-        elif mime_type == "text/plain" and data_b64:
+        elif not has_subparts and mime_type == "text/plain" and data_b64:
             plain_chunks.append(_b64url_decode(data_b64).decode("utf-8", errors="replace"))
-        elif mime_type == "text/html" and data_b64:
+        elif not has_subparts and mime_type == "text/html" and data_b64:
             html_chunks.append(_b64url_decode(data_b64).decode("utf-8", errors="replace"))
 
-        subparts = part.get("parts")
-        if isinstance(subparts, list):
+        if has_subparts and isinstance(subparts, list):
             for i, sub in enumerate(subparts):
                 if isinstance(sub, Mapping):
                     _walk(sub, f"{idx_prefix}.{i}")
 
     _walk(payload, "0")
-    return "\n".join(plain_chunks).strip(), "\n".join(html_chunks).strip(), attachments
+    if not plain_chunks and not html_chunks:
+        root_mime = str(payload.get("mimeType", "")).strip().lower()
+        root_body = payload.get("body")
+        root_b64 = (
+            str(root_body.get("data", "")).strip() if isinstance(root_body, Mapping) else ""
+        )
+        if root_b64:
+            decoded_root = _b64url_decode(root_b64).decode("utf-8", errors="replace")
+            if root_mime == "text/html":
+                html_chunks.append(decoded_root)
+            else:
+                plain_chunks.append(decoded_root)
+
+    dedup_plain = list(dict.fromkeys(c.strip() for c in plain_chunks if c.strip()))
+    dedup_html = list(dict.fromkeys(c.strip() for c in html_chunks if c.strip()))
+    return (
+        dedup_repeated_text_block("\n".join(dedup_plain).strip()),
+        "\n".join(dedup_html).strip(),
+        attachments,
+    )
 
 
 def _parse_gmail_message_to_envelope(

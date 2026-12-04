@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from datetime import date, datetime
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
@@ -505,6 +507,136 @@ class TranscriptResultDto(BaseModel):
     ram_buffer_zeroed: bool = True
 
 
+_CITATION_ATOM_HEADER_RE = re.compile(
+    r"^\[ATOM\s+(?P<atom_id>[^|]+)\|\s*(?P<polarity>[^|]+)\|\s*"
+    r"(?P<channel>[A-Z0-9_]+)\s+(?P<date>\d{4}-\d{2}-\d{2})\s*\|\s*(?P<speaker>[^\]]+)\]",
+)
+
+
+def dedup_repeated_text_block(raw_text: str) -> str:
+    """Collapse exact or prefix-truncated doubled message bodies (e.g. root+part MIME duplication)."""
+    if not raw_text:
+        return ""
+    cleaned = raw_text.strip()
+    if len(cleaned) < 32:
+        return cleaned
+
+    lines = cleaned.splitlines()
+    if len(lines) >= 2:
+        half_n = len(lines) // 2
+        if len(lines) % 2 == 0:
+            left_norm = [ln.strip() for ln in lines[:half_n]]
+            right_norm = [ln.strip() for ln in lines[half_n:]]
+            if left_norm == right_norm:
+                return "\n".join(lines[:half_n]).strip()
+
+        for k in range(1, len(lines)):
+            head = "\n".join(lines[:k]).strip()
+            tail = "\n".join(lines[k:]).strip()
+            if len(head) >= 20 and len(tail) >= 15:
+                head_flat = " ".join(head.split())
+                tail_flat = " ".join(tail.split())
+                if len(tail_flat) >= 15 and (
+                    tail_flat == head_flat or head_flat.startswith(tail_flat)
+                ):
+                    return head
+
+    flat = " ".join(cleaned.split())
+    if len(flat) >= 32 and len(flat) % 2 == 1:
+        mid = len(flat) // 2
+        if flat[mid] == " " and flat[:mid] == flat[mid + 1 :]:
+            return flat[:mid].strip()
+    return cleaned
+
+
+def humanize_slot_label(slot_key: str) -> str:
+    """Convert `snake_case.slot_key` into an executive-friendly human label."""
+    raw = (slot_key or "").strip()
+    if not raw:
+        return "Parameter"
+    segments = [seg.strip(" _-") for seg in raw.split(".") if seg.strip(" _-")]
+    if not segments:
+        return raw
+    formatted_parts: list[str] = []
+    for seg in segments:
+        words = [w for w in re.split(r"[_\-]+", seg) if w]
+        titled = " ".join(
+            w.upper() if w.lower() in {"sla", "po", "id", "usd", "inr", "eur", "eta", "tat", "sop"} else w.capitalize()
+            for w in words
+        )
+        if titled and titled not in formatted_parts:
+            formatted_parts.append(titled)
+    return " · ".join(formatted_parts[-2:]) if len(formatted_parts) >= 2 else formatted_parts[0]
+
+
+def parse_atom_citation_meta(citation_prose: str) -> dict[str, str]:
+    """Extract `{channel, date, speaker, polarity}` from a canonical `[ATOM ...]` citation string."""
+    m = _CITATION_ATOM_HEADER_RE.match((citation_prose or "").strip())
+    if m is None:
+        return {"channel": "", "date": "", "speaker": "", "polarity": ""}
+    return {
+        "channel": m.group("channel").strip(),
+        "date": m.group("date").strip(),
+        "speaker": m.group("speaker").strip(),
+        "polarity": m.group("polarity").strip(),
+    }
+
+
+def format_trusted_atoms_xml(
+    atoms: Sequence[SemanticAtomDto],
+    *,
+    external_recipient: bool = False,
+) -> str:
+    """Render `<atom>` XML context with full epistemic provenance while redacting internal staff/channels for external drafts."""
+    status_rank = {
+        EpistemicStatus.AUTHORITATIVE: 0,
+        EpistemicStatus.PROPOSED: 1,
+        EpistemicStatus.DISPUTED: 2,
+        EpistemicStatus.UNAUTHORIZED_PENDING_RATIFICATION: 3,
+    }
+    ordered = sorted(
+        (a for a in atoms if a.valid_until_utc is None),
+        key=lambda a: (
+            status_rank.get(a.epistemic_status, 9),
+            -a.valid_from_utc.timestamp(),
+            a.atom_id,
+        ),
+    )
+    lines: list[str] = []
+    if external_recipient:
+        lines.append(
+            "<outbound_redaction_policy>"
+            "EXTERNAL RECIPIENT RULE: State verified company facts directly as unified team positions "
+            "(e.g., 'Our current expected delivery timeline is ...'). "
+            "NEVER cite internal staff/colleague names, internal WhatsApp chats, or internal voice calls "
+            "(NEVER write 'Per <Colleague>'s WhatsApp update...' or 'According to internal call...')."
+            "</outbound_redaction_policy>"
+        )
+    for atom in ordered:
+        meta = parse_atom_citation_meta(atom.citation_prose_atom)
+        ch = meta["channel"] or "OMNICHANNEL"
+        dt = meta["date"] or atom.valid_from_utc.date().isoformat()
+        spk = meta["speaker"] or "Verified Source"
+        cnt_attr = (
+            f" prior_baseline='{atom.cnt_baseline_value}'"
+            if atom.cnt_baseline_value and atom.cnt_baseline_value != atom.rev_current_value
+            else ""
+        )
+        if external_recipient:
+            lines.append(
+                f"<atom slot='{atom.entity_slot_key}' status='{atom.epistemic_status.value}' "
+                f"polarity='{atom.polarity.value}' verified_date='{dt}'{cnt_attr}>"
+                f"{atom.rev_current_value}</atom>"
+            )
+        else:
+            lines.append(
+                f"<atom slot='{atom.entity_slot_key}' status='{atom.epistemic_status.value}' "
+                f"polarity='{atom.polarity.value}' channel='{ch}' speaker='{spk}' "
+                f"date='{dt}'{cnt_attr}>{atom.rev_current_value}</atom>"
+            )
+    return "\n".join(lines)
+
+
 __all__ = [
     "AttachmentMetaDto",
     "RawIngressEnvelope",
@@ -529,4 +661,8 @@ __all__ = [
     "KnowledgeChunkDto",
     "TelemetryCountersDto",
     "TranscriptResultDto",
+    "dedup_repeated_text_block",
+    "humanize_slot_label",
+    "parse_atom_citation_meta",
+    "format_trusted_atoms_xml",
 ]

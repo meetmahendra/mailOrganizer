@@ -30,7 +30,7 @@ import uuid
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from core_platform.app.common.phone_validator import (
@@ -97,6 +97,7 @@ from mail_organizer_v1.contracts.envelopes import (
     SemanticAtomDto,
     StagedDraftDto,
     VoiceGistPill,
+    dedup_repeated_text_block,
 )
 from mail_organizer_v1.contracts.errors import (
     PrivacyScopeSealedError,
@@ -1940,10 +1941,46 @@ class ProjectAndSituationRepo(_BaseEncryptedRepo):
         if sit is None:
             raise KeyError(f"Unknown situation_id: {situation_id}")
         scope = DekScope(sit.dek_scope)
-        stid = stance_id or str(uuid.uuid4())
+        clean_summary = dedup_repeated_text_block(stance_summary)
+        norm_key = " ".join(clean_summary.split()).casefold()
         ts = asserted_at_utc if asserted_at_utc is not None else self._now_utc()
+
+        if stance_id is None and norm_key:
+            existing_rows = self._session.scalars(
+                select(ActorStanceModel)
+                .where(ActorStanceModel.situation_id == situation_id)
+                .order_by(ActorStanceModel.asserted_at_utc.asc(), ActorStanceModel.stance_id.asc())
+            ).all()
+            for ex_row in existing_rows:
+                if ex_row.actor_contact_id != actor_contact_id or ex_row.provenance != provenance.value:
+                    continue
+                ex_summary = dedup_repeated_text_block(
+                    self._dec(
+                        ex_row.stance_summary_enc,
+                        "mo2_actor_stances",
+                        ex_row.stance_id,
+                        "stance_summary_enc",
+                        scope,
+                    )
+                )
+                if " ".join(ex_summary.split()).casefold() == norm_key:
+                    ex_row.epistemic_mode = epistemic_mode.value
+                    ex_row.authority_verified = 1 if (authority_verified or bool(ex_row.authority_verified)) else 0
+                    if contradicts_stance_id is not None:
+                        ex_row.contradicts_stance_id = contradicts_stance_id
+                    ex_row.stance_summary_enc = self._enc(
+                        clean_summary,
+                        "mo2_actor_stances",
+                        ex_row.stance_id,
+                        "stance_summary_enc",
+                        scope,
+                    )
+                    self._session.flush()
+                    return self._decode_stance(ex_row, scope)
+
+        stid = stance_id or str(uuid.uuid4())
         summary_enc = self._enc(
-            stance_summary, "mo2_actor_stances", stid, "stance_summary_enc", scope
+            clean_summary, "mo2_actor_stances", stid, "stance_summary_enc", scope
         )
         row = ActorStanceModel(
             stance_id=stid,
@@ -1972,7 +2009,26 @@ class ProjectAndSituationRepo(_BaseEncryptedRepo):
             .where(ActorStanceModel.situation_id == situation_id)
             .order_by(ActorStanceModel.asserted_at_utc.asc(), ActorStanceModel.stance_id.asc())
         ).all()
-        return [self._decode_stance(r, scope) for r in rows]
+        decoded = [self._decode_stance(r, scope) for r in rows]
+        deduped: list[ActorStanceRecord] = []
+        seen_idx_by_key: dict[tuple[str, str, str], int] = {}
+        for item in decoded:
+            norm_summary = " ".join(item.stance_summary.split()).casefold()
+            dedup_key = (item.actor_contact_id or "", item.provenance.value, norm_summary)
+            prev_idx = seen_idx_by_key.get(dedup_key)
+            if prev_idx is None:
+                seen_idx_by_key[dedup_key] = len(deduped)
+                deduped.append(item)
+            else:
+                prev_item = deduped[prev_idx]
+                if item.authority_verified and not prev_item.authority_verified:
+                    deduped[prev_idx] = item
+                elif (
+                    prev_item.epistemic_mode == EpistemicMode.MERE_INFORMATION
+                    and item.epistemic_mode != EpistemicMode.MERE_INFORMATION
+                ):
+                    deduped[prev_idx] = item
+        return deduped
 
     def _decode_stance(self, row: ActorStanceModel, scope: DekScope) -> ActorStanceRecord:
         return ActorStanceRecord(
@@ -1983,12 +2039,14 @@ class ProjectAndSituationRepo(_BaseEncryptedRepo):
             provenance=StanceProvenance(row.provenance),
             authority_verified=bool(row.authority_verified),
             contradicts_stance_id=row.contradicts_stance_id,
-            stance_summary=self._dec(
-                row.stance_summary_enc,
-                "mo2_actor_stances",
-                row.stance_id,
-                "stance_summary_enc",
-                scope,
+            stance_summary=dedup_repeated_text_block(
+                self._dec(
+                    row.stance_summary_enc,
+                    "mo2_actor_stances",
+                    row.stance_id,
+                    "stance_summary_enc",
+                    scope,
+                )
             ),
             asserted_at_utc=parse_utc_iso(row.asserted_at_utc),
         )
@@ -2384,6 +2442,8 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                 dek_scope,
             )
 
+        clean_raw_body = dedup_repeated_text_block(raw_body)
+        clean_norm_text = dedup_repeated_text_block(normalized_text)
         row = InteractionEventModel(
             event_id=eid,
             thread_id=thread_id,
@@ -2403,10 +2463,10 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             spf_dkim_status=spf_dkim_status,
             occurred_at_utc=format_utc_iso(occurred_at_utc),
             raw_body_enc=self._enc(
-                raw_body, "mo2_interaction_events", eid, "raw_body_enc", dek_scope
+                clean_raw_body, "mo2_interaction_events", eid, "raw_body_enc", dek_scope
             ),
             normalized_text_enc=self._enc(
-                normalized_text,
+                clean_norm_text,
                 "mo2_interaction_events",
                 eid,
                 "normalized_text_enc",
@@ -2476,6 +2536,45 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         )
         return [self._decode_event(r) for r in self._session.scalars(stmt).all()]
 
+    def list_situation_events(
+        self,
+        situation_id: str | None,
+        *,
+        fallback_thread_id: str | None = None,
+    ) -> list[InteractionEventRecord]:
+        """Return chronological omnichannel events across `situation_id` (EMAIL, WHATSAPP, VOICE_CALL, MEETING_AUDIO)."""
+        predicates = []
+        if situation_id is not None and situation_id.strip():
+            sid = situation_id.strip()
+            predicates.append(InteractionEventModel.situation_id == sid)
+            sit_thread_ids = list(
+                self._session.scalars(
+                    select(ThreadModel.thread_id).where(ThreadModel.situation_id == sid)
+                ).all()
+            )
+            if sit_thread_ids:
+                predicates.append(InteractionEventModel.thread_id.in_(sit_thread_ids))
+        if fallback_thread_id is not None and fallback_thread_id.strip():
+            predicates.append(InteractionEventModel.thread_id == fallback_thread_id.strip())
+        if not predicates:
+            return []
+
+        stmt = select(InteractionEventModel).where(or_(*predicates))
+        if not self._personal_unlocked:
+            stmt = stmt.where(InteractionEventModel.dek_scope == DekScope.WORK.value)
+        stmt = stmt.order_by(
+            InteractionEventModel.occurred_at_utc.asc(),
+            InteractionEventModel.event_id.asc(),
+        )
+        seen_eids: set[str] = set()
+        out: list[InteractionEventRecord] = []
+        for row in self._session.scalars(stmt).all():
+            if row.event_id in seen_eids:
+                continue
+            seen_eids.add(row.event_id)
+            out.append(self._decode_event(row))
+        return out
+
     def _decode_thread(self, row: ThreadModel) -> ThreadRecord:
         scope = DekScope(row.dek_scope)
         tid = row.thread_id
@@ -2526,8 +2625,15 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             resurface_at_utc=_opt_parse_iso(row.resurface_at_utc),
             desktop_staged_slot_utc=_opt_parse_iso(row.desktop_staged_slot_utc),
             subject=self._dec(row.subject_enc, "mo2_threads", tid, "subject_enc", scope),
-            card_summary=self._dec_opt(
-                row.card_summary_enc, "mo2_threads", tid, "card_summary_enc", scope
+            card_summary=(
+                dedup_repeated_text_block(raw_card_summary)
+                if (
+                    raw_card_summary := self._dec_opt(
+                        row.card_summary_enc, "mo2_threads", tid, "card_summary_enc", scope
+                    )
+                )
+                is not None
+                else None
             ),
             precomputed_diff=self._dec_opt(
                 row.precomputed_diff_enc,
@@ -2589,15 +2695,19 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             is_forwarded_copy=bool(row.is_forwarded_copy),
             spf_dkim_status=row.spf_dkim_status,
             occurred_at_utc=parse_utc_iso(row.occurred_at_utc),
-            raw_body=self._dec(
-                row.raw_body_enc, "mo2_interaction_events", eid, "raw_body_enc", scope
+            raw_body=dedup_repeated_text_block(
+                self._dec(
+                    row.raw_body_enc, "mo2_interaction_events", eid, "raw_body_enc", scope
+                )
             ),
-            normalized_text=self._dec(
-                row.normalized_text_enc,
-                "mo2_interaction_events",
-                eid,
-                "normalized_text_enc",
-                scope,
+            normalized_text=dedup_repeated_text_block(
+                self._dec(
+                    row.normalized_text_enc,
+                    "mo2_interaction_events",
+                    eid,
+                    "normalized_text_enc",
+                    scope,
+                )
             ),
             sparse_terms=tuple(str(t) for t in sparse_raw),
             recap_highlights=self._dec_opt(

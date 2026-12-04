@@ -333,6 +333,23 @@ async def compose_voice_gist_draft(
         else (clean_rcpt_name.split()[0] if clean_rcpt_name else "")
     )
 
+    is_external_cohort = style.target_cohort in {
+        RelationshipTier.CLIENT,
+        RelationshipTier.VIP,
+        RelationshipTier.VENDOR,
+        RelationshipTier.OFFICIAL,
+        RelationshipTier.UNSCREENED,
+    }
+    redaction_rule = (
+        "\nExternalRecipientPolicy: State verified facts directly as our team's position; "
+        "NEVER cite internal staff names, internal WhatsApp messages, or internal voice calls."
+        if is_external_cohort
+        else ""
+    )
+    eff_trusted_ctx = (
+        f"Cohort={style.target_cohort.value}{redaction_rule}\n{trusted_context_xml}".strip()
+    )
+
     body_text = ""
     sys2_failed = False
     if not stepback_needed:
@@ -349,7 +366,7 @@ async def compose_voice_gist_draft(
                     schema_cls=VoiceComposerLlmSchema,
                     temp=0.2,
                     max_in_tokens=4_000,
-                    trusted_ctx=trusted_context_xml or f"Cohort={style.target_cohort.value}",
+                    trusted_ctx=eff_trusted_ctx,
                     untrusted_data=untrusted_payload,
                 )
                 sys2_split_tasks = sys2_voice.split_internal_tasks

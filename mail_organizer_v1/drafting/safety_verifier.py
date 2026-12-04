@@ -112,6 +112,12 @@ _PROMPT_DIRECTIVE_LEAK_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
+_INTERNAL_CHANNEL_ATTRIBUTION_LEAK_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:per|according\s+to|based\s+on)\s+[^.!?\n]{0,60}\b"
+    r"(?:whatsapp\s+(?:update|message|chat|note)|internal\s+(?:chat|call|slack|staff\s+update))\b",
+    re.IGNORECASE,
+)
+
 # Captures currency/percentage/decimal/multi-digit quantities while ignoring 1-digit list ordinals
 _SIGNIFICANT_NUMBER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:(?:₹|INR|Rs\.?|USD|\$|EUR|€|GBP|£)\s*\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*%|\b\d{2,}[\d,]*(?:\.\d+)?\b)",
@@ -373,6 +379,20 @@ def _evaluate_seven_gates_pure(
             pt_clean = p_term.strip()
             if pt_clean and pt_clean.casefold() in subj_body_low:
                 conf_leaks.append(pt_clean)
+    if (
+        recipient_tier
+        in {
+            RelationshipTier.CLIENT,
+            RelationshipTier.VIP,
+            RelationshipTier.VENDOR,
+            RelationshipTier.OFFICIAL,
+            RelationshipTier.UNSCREENED,
+        }
+        and draft.draft_mode == DraftMode.FULL_PROSE_DRAFT
+    ):
+        internal_attr_m = _INTERNAL_CHANNEL_ATTRIBUTION_LEAK_RE.search(body)
+        if internal_attr_m is not None:
+            conf_leaks.append(internal_attr_m.group(0).strip())
 
     gate3_ok = (
         len(uncovered_asks) == 0

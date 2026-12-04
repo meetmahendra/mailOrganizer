@@ -68,6 +68,7 @@ from mail_organizer_v1.contracts.envelopes import (
     RevocationChecklistItem,
     StagedDraftDto,
     VoiceGistPill,
+    format_trusted_atoms_xml,
 )
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
@@ -390,10 +391,16 @@ class UserDecisionOrchestrator:
             self_aliases=self_aliases,
             current_title=profile.current_title if profile is not None else "",
         )
-        atoms_ctx_xml = "\n".join(
-            f"<atom slot='{a.entity_slot_key}'>{a.rev_current_value}</atom>"
-            for a in active_atoms
-            if a.valid_until_utc is None
+        is_ext_rcpt = rcpt_tier in {
+            RelationshipTier.CLIENT,
+            RelationshipTier.VIP,
+            RelationshipTier.VENDOR,
+            RelationshipTier.OFFICIAL,
+            RelationshipTier.UNSCREENED,
+        }
+        atoms_ctx_xml = format_trusted_atoms_xml(
+            active_atoms,
+            external_recipient=is_ext_rcpt,
         )
 
         style_prof = (

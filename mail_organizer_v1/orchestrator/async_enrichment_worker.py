@@ -265,6 +265,56 @@ _WAIVER_LEGAL_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _QUESTION_LINE_RE: Final[re.Pattern[str]] = re.compile(r"[^.!?\n]*\?")
+_INTERROGATIVE_VERIFY_QUESTION_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:is|are|was|were|will|does|do|did|has|have)\s+(?:the|our|your|this|that|it|we)\b"
+    r"|\bgoing\s+to\s+stretch\b|\bstill\s+(?:working|at|on)\b|\bor\s+can\s+(?:you|your|we)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_PROPOSAL_CUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:we\s+(?:propose|offer|confirm|approved|agreed)|let['’]?s\s+(?:make\s+it|set\s+it)|"
+    r"counter[- ]?offer|revised\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_interrogative_question_not_fact(
+    *,
+    evidence_quote: str,
+    rev_value: str,
+    authored_text: str,
+    sender_asks: Sequence[str],
+    epistemic_mode: EpistemicMode,
+) -> bool:
+    """Reject interrogative sender verification questions mistakenly extracted as `SemanticAtom` facts."""
+    _ = sender_asks
+    if epistemic_mode in {EpistemicMode.BINDING_DECISION, EpistemicMode.TENTATIVE_CONSENSUS}:
+        if _INTERROGATIVE_VERIFY_QUESTION_RE.search(evidence_quote or "") is None:
+            return False
+
+    q_clean = (evidence_quote or "").strip()
+    val_clean = (rev_value or "").strip()
+    if (
+        q_clean.endswith("?")
+        and _EXPLICIT_PROPOSAL_CUE_RE.search(q_clean) is None
+        and _INTERROGATIVE_VERIFY_QUESTION_RE.search(q_clean) is not None
+    ):
+        return True
+
+    if len(val_clean) >= 2 and authored_text.strip():
+        val_low = val_clean.casefold()
+        clauses = [
+            s.strip()
+            for s in re.split(r"(?<=[.!?])\s+|;\s*|\n+", authored_text)
+            if s.strip() and val_low in s.casefold()
+        ]
+        if (
+            clauses
+            and all(s.endswith("?") for s in clauses)
+            and all(_EXPLICIT_PROPOSAL_CUE_RE.search(s) is None for s in clauses)
+            and any(_INTERROGATIVE_VERIFY_QUESTION_RE.search(s) is not None for s in clauses)
+        ):
+            return True
+    return False
 _PM_PROVIDERS: Final[frozenset[ExternalProviderKey]] = frozenset(
     {
         ExternalProviderKey.JIRA,
@@ -2224,10 +2274,21 @@ class AsyncEnrichmentWorker:
                     )
                 )
 
-        sys2_facts = (
+        raw_sys2_facts = (
             route_res.sys2_situation.extracted_facts
             if route_res.sys2_situation is not None
             else ()
+        )
+        sys2_facts = tuple(
+            f_cand
+            for f_cand in raw_sys2_facts
+            if not _is_interrogative_question_not_fact(
+                evidence_quote=f_cand.evidence_quote_span,
+                rev_value=f_cand.rev_current_value,
+                authored_text=authored_clean,
+                sender_asks=sender_asks,
+                epistemic_mode=cur_epistemic_mode,
+            )
         )
         current_fact_eval_indices: list[int] = []
         if sys2_facts:
@@ -2792,11 +2853,7 @@ class AsyncEnrichmentWorker:
             extracted_facts = (
                 ()
                 if is_passive_mere_info
-                else (
-                    route_res.sys2_situation.extracted_facts
-                    if route_res.sys2_situation is not None
-                    else ()
-                )
+                else sys2_facts
             )
             atoms_by_id_map: dict[str, SemanticAtomDto] = {
                 a.atom_id: a for a in existing_atoms
