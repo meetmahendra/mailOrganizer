@@ -29,7 +29,7 @@ import re
 from typing import Any, Final
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from core_platform.app.llm.gateway import get_llm_cost_tracker
@@ -3976,10 +3976,18 @@ class AsyncEnrichmentWorker:
             for a_row in active_atom_rows:
                 if a_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
                     continue
-                if a_row.situation_id is None:
-                    src_ev = session.get(InteractionEventModel, a_row.source_event_id)
-                    if src_ev is not None and src_ev.situation_id is not None:
-                        a_row.situation_id = src_ev.situation_id
+                src_ev = session.get(InteractionEventModel, a_row.source_event_id)
+                if (
+                    src_ev is not None
+                    and src_ev.situation_id is not None
+                    and src_ev.situation_id != a_row.situation_id
+                ):
+                    a_row.situation_id = src_ev.situation_id
+                    session.execute(
+                        update(CommitmentModel)
+                        .where(CommitmentModel.atom_id == a_row.atom_id)
+                        .values(situation_id=src_ev.situation_id)
+                    )
                 a_dto = atom_repo._decode_atom(a_row)
                 if a_dto.entity_slot_key.startswith("boot:"):
                     # Bootstrap commitment shadow slots are tracked in mo2_commitments, not fact slots
