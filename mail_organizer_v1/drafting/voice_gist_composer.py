@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+import difflib
 import re
 from typing import Final
 import uuid
@@ -235,6 +236,32 @@ def _render_polished_prose(
     return separator.join(parts)
 
 
+def compute_word_diff_tokens(
+    previous_body: str,
+    current_body: str,
+) -> tuple[dict[str, str], ...]:
+    """Compute word-level `keep` / `ins` / `del` diff tokens between `previous_body` (`v(N-1)`) and `current_body` (`vN`)."""
+    prev_words = (previous_body or "").strip().split()
+    curr_words = (current_body or "").strip().split()
+    if not prev_words or not curr_words or prev_words == curr_words:
+        return ()
+    matcher = difflib.SequenceMatcher(a=prev_words, b=curr_words, autojunk=False)
+    tokens: list[dict[str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal" and i2 > i1:
+            tokens.append({"op": "keep", "text": " ".join(prev_words[i1:i2])})
+        elif tag == "delete" and i2 > i1:
+            tokens.append({"op": "del", "text": " ".join(prev_words[i1:i2])})
+        elif tag == "insert" and j2 > j1:
+            tokens.append({"op": "ins", "text": " ".join(curr_words[j1:j2])})
+        elif tag == "replace":
+            if i2 > i1:
+                tokens.append({"op": "del", "text": " ".join(prev_words[i1:i2])})
+            if j2 > j1:
+                tokens.append({"op": "ins", "text": " ".join(curr_words[j1:j2])})
+    return tuple(tokens)
+
+
 async def compose_voice_gist_draft(
     *,
     thread_id: str,
@@ -260,6 +287,7 @@ async def compose_voice_gist_draft(
     inference_port: TriEngineInferencePort | None = None,
     trusted_context_xml: str = "",
     inbound_body_context: str = "",
+    previous_body_text: str = "",
     require_sys2: bool = False,
     now_utc: datetime,
     speaker_tz: str = "Asia/Kolkata",
@@ -441,12 +469,24 @@ async def compose_voice_gist_draft(
             )
         allow_1tap = True
 
-    track_tokens: list[dict[str, str]] = [
-        {"op": "keep", "pill_id": p.pill_id, "text": p.clause_directive}
-        if p.enabled
-        else {"op": "omit", "pill_id": p.pill_id, "text": p.clause_directive}
-        for p in built_pills
-    ]
+    if pills is not None:
+        track_tokens = [
+            {"op": "keep", "pill_id": p.pill_id, "text": p.clause_directive}
+            if p.enabled
+            else {"op": "omit", "pill_id": p.pill_id, "text": p.clause_directive}
+            for p in built_pills
+        ]
+    elif previous_body_text.strip() and body_text.strip() and previous_body_text.strip() != body_text.strip():
+        track_tokens = list(compute_word_diff_tokens(previous_body_text, body_text))
+    elif built_pills:
+        track_tokens = [
+            {"op": "keep", "pill_id": p.pill_id, "text": p.clause_directive}
+            if p.enabled
+            else {"op": "omit", "pill_id": p.pill_id, "text": p.clause_directive}
+            for p in built_pills
+        ]
+    else:
+        track_tokens = []
     _ = disabled_clauses
 
     staged = StagedDraftDto(
@@ -485,6 +525,7 @@ async def compose_voice_gist_draft(
 __all__ = [
     "FULL_POLISHED_DRAFT",
     "VoiceGistComposeOutcome",
+    "compute_word_diff_tokens",
     "requires_owner_words_talking_points",
     "build_pills_from_spoken_gist",
     "compose_voice_gist_draft",

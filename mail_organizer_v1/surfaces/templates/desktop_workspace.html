@@ -489,9 +489,10 @@
       {% endif %}
 
       <h4>{{ t('apps.mail_organizer.desktop.timeline_subheading') }}</h4>
-      {% if events %}
+      {% set primary_stream = thread_events if thread_events is defined and thread_events else events %}
+      {% if primary_stream %}
       <ul class="card-list">
-        {% for ev in events %}
+        {% for ev in primary_stream %}
         <li class="stream-card" data-channel="{{ ev.channel }}">
           <div class="card-meta-row">
             <span class="badge badge--channel">{{ t('apps.mail_organizer.desktop.channel_dir_badge', channel=ev.channel, direction=ev.direction) }}</span>
@@ -506,6 +507,24 @@
       </ul>
       {% else %}
       <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_events') }}</p>
+      {% endif %}
+
+      {% if corroborating_events is defined and corroborating_events %}
+      <h4>{{ t('apps.mail_organizer.desktop.corroborating_subheading') }}</h4>
+      <ul class="card-list">
+        {% for ev in corroborating_events %}
+        <li class="stream-card" data-channel="{{ ev.channel }}">
+          <div class="card-meta-row">
+            <span class="badge badge--channel">{{ t('apps.mail_organizer.desktop.channel_dir_badge', channel=ev.channel, direction=ev.direction) }}</span>
+            {% if ev.speaker_tier %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=ev.speaker_tier) }}</span>
+            {% endif %}
+            <span>{{ t('apps.mail_organizer.desktop.event_meta', speaker=ev.speaker_name or ev.channel, time=ev.occurred_short or '') }}</span>
+          </div>
+          <p class="stream-body">{{ ev.display_text or ev.normalized_text }}</p>
+        </li>
+        {% endfor %}
+      </ul>
       {% endif %}
 
       <h4>{{ t('apps.mail_organizer.desktop.stances_subheading') }}</h4>
@@ -597,6 +616,26 @@
         </ul>
         {% else %}
         <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_atoms') }}</p>
+        {% endif %}
+
+        {% if related_project_atoms is defined and related_project_atoms %}
+        <details class="disclosure-drawer">
+          <summary>{{ t('apps.mail_organizer.desktop.related_project_atoms_summary', count=related_project_atoms|length) }}</summary>
+          <ul class="card-list">
+            {% for at in related_project_atoms %}
+            <li class="fact-card">
+              <div class="fact-header">
+                <span class="fact-label">{{ at.human_label or at.entity_slot_key }}</span>
+                <span class="fact-value">{{ at.rev_current_value }}</span>
+              </div>
+              {% if at.cnt_baseline_value and at.cnt_baseline_value != at.rev_current_value %}
+              <p class="fact-submeta">{{ t('apps.mail_organizer.desktop.atom_prior_baseline', cnt=at.cnt_baseline_value) }}</p>
+              {% endif %}
+              <p class="fact-submeta">{{ t('apps.mail_organizer.desktop.atom_source_meta', channel=at.source_channel or 'VAULT', speaker=at.source_speaker or '', date=at.source_date or '', status=at.epistemic_status) }}</p>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
         {% endif %}
 
         {% set diff_rows = cnt_rev_rows_view if cnt_rev_rows_view is defined and cnt_rev_rows_view else active_state.card.cnt_rev_rows %}
@@ -765,19 +804,24 @@
         {% endif %}
 
         {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
+        {% if card.staged_draft.track_changes_html_tokens or card.staged_draft.voice_gist_pills or card.staged_draft.readback_chips %}
         <div class="diff-box" data-ui-guard="track-changes-composer">
+          {% if card.staged_draft.track_changes_html_tokens %}
           <h3>{{ t('apps.mail_organizer.desktop.track_changes_subheading') }}</h3>
           <p>
             {% for tok in card.staged_draft.track_changes_html_tokens %}
-              {% if tok.get("op") in ("ins", "keep") %}
+              {% if tok.get("op") == "ins" %}
               <ins>{{ tok.get("text", "") }}</ins>
               {% elif tok.get("op") in ("del", "omit") %}
               <del>{{ tok.get("text", "") }}</del>
+              {% elif tok.get("op") == "keep" and tok.get("pill_id") %}
+              <ins>{{ tok.get("text", "") }}</ins>
               {% else %}
               <span>{{ tok.get("text", "") }}</span>
               {% endif %}
             {% endfor %}
           </p>
+          {% endif %}
 
           {% if card.staged_draft.voice_gist_pills %}
           <div class="pills" aria-label="{{ t('apps.mail_organizer.a11y.mobile_gist_pills') }}">
@@ -796,6 +840,7 @@
           </div>
           {% endif %}
         </div>
+        {% endif %}
 
         <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/approve" data-form="desktop-approve">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

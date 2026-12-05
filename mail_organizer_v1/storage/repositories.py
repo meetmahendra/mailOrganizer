@@ -92,12 +92,16 @@ from mail_organizer_v1.contracts.envelopes import (
     AttachmentMetaDto,
     CntRevDiffRow,
     CommitmentDto,
+    HybridSearchHit,
     KnowledgeChunkDto,
     RedactedStaffAskSpec,
     SemanticAtomDto,
     StagedDraftDto,
     VoiceGistPill,
     dedup_repeated_text_block,
+    extract_topic_slot_facets,
+    select_winning_active_atoms,
+    slot_matches_facets,
 )
 from mail_organizer_v1.contracts.errors import (
     PrivacyScopeSealedError,
@@ -115,6 +119,7 @@ from mail_organizer_v1.platform_ext.vault_pool import format_utc_iso, parse_utc_
 from mail_organizer_v1.storage.ram_search_index import (
     RamHybridSearchIndex,
     RamIndexDocument,
+    extract_sparse_tokens,
 )
 from mail_organizer_v1.storage.vault_models import (
     ActorStanceModel,
@@ -1963,7 +1968,13 @@ class ProjectAndSituationRepo(_BaseEncryptedRepo):
                         scope,
                     )
                 )
-                if " ".join(ex_summary.split()).casefold() == norm_key:
+                same_timestamp_turn = (
+                    asserted_at_utc is not None
+                    and actor_contact_id is not None
+                    and provenance == StanceProvenance.DIRECT
+                    and parse_utc_iso(ex_row.asserted_at_utc) == ts
+                )
+                if " ".join(ex_summary.split()).casefold() == norm_key or same_timestamp_turn:
                     ex_row.epistemic_mode = epistemic_mode.value
                     ex_row.authority_verified = 1 if (authority_verified or bool(ex_row.authority_verified)) else 0
                     if contradicts_stance_id is not None:
@@ -2387,6 +2398,58 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         )
         return found is not None
 
+    def get_persisted_embedding_by_external_id(
+        self, external_msg_id: str
+    ) -> tuple[float, ...] | None:
+        """Return persisted `dense_embedding_enc` vector if already stored for `external_msg_id` (`0` API re-calls)."""
+        msg_hmac = self._hmac(external_msg_id)
+        row = self._session.scalar(
+            select(InteractionEventModel).where(
+                InteractionEventModel.external_msg_hmac == msg_hmac
+            )
+        )
+        if row is None or row.dense_embedding_enc is None:
+            return None
+        scope = DekScope(row.dek_scope)
+        if scope == DekScope.PERSONAL and not self._personal_unlocked:
+            return None
+        raw_b = self._dec_blob(
+            row.dense_embedding_enc,
+            "mo2_interaction_events",
+            row.event_id,
+            "dense_embedding_enc",
+            scope,
+        )
+        if len(raw_b) < 4 or len(raw_b) % 4 != 0:
+            return None
+        return tuple(float(x) for x in np.frombuffer(raw_b, dtype=np.float32))
+
+    def set_event_embedding(
+        self,
+        event_id: str,
+        dense_embedding: Sequence[float] | bytes,
+    ) -> None:
+        """Persist `dense_embedding` on an existing `InteractionEventModel` once."""
+        row = self._session.get(InteractionEventModel, event_id)
+        if row is None:
+            return
+        scope = DekScope(row.dek_scope)
+        if scope == DekScope.PERSONAL and not self._personal_unlocked:
+            return
+        raw_vec_bytes = (
+            dense_embedding
+            if isinstance(dense_embedding, bytes)
+            else np.asarray(dense_embedding, dtype=np.float32).tobytes()
+        )
+        row.dense_embedding_enc = self._enc_blob(
+            raw_vec_bytes,
+            "mo2_interaction_events",
+            row.event_id,
+            "dense_embedding_enc",
+            scope,
+        )
+        self._session.flush()
+
     def find_by_root_claim_hash(self, root_claim_hash: str) -> list[InteractionEventRecord]:
         stmt = select(InteractionEventModel).where(
             InteractionEventModel.root_claim_hash == root_claim_hash
@@ -2541,9 +2604,11 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         situation_id: str | None,
         *,
         fallback_thread_id: str | None = None,
+        dedup_by_claim_hash: bool = True,
     ) -> list[InteractionEventRecord]:
-        """Return chronological omnichannel events across `situation_id` (EMAIL, WHATSAPP, VOICE_CALL, MEETING_AUDIO)."""
+        """Return chronological omnichannel events across `situation_id` (read-time deduplicated by `root_claim_hash`)."""
         predicates = []
+        fb_tid = fallback_thread_id.strip() if fallback_thread_id and fallback_thread_id.strip() else None
         if situation_id is not None and situation_id.strip():
             sid = situation_id.strip()
             predicates.append(InteractionEventModel.situation_id == sid)
@@ -2564,8 +2629,8 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                         InteractionEventModel.situation_id.is_(None),
                     )
                 )
-        if fallback_thread_id is not None and fallback_thread_id.strip():
-            predicates.append(InteractionEventModel.thread_id == fallback_thread_id.strip())
+        if fb_tid is not None:
+            predicates.append(InteractionEventModel.thread_id == fb_tid)
         if not predicates:
             return []
 
@@ -2576,14 +2641,25 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             InteractionEventModel.occurred_at_utc.asc(),
             InteractionEventModel.event_id.asc(),
         )
+        raw_rows = list(self._session.scalars(stmt).all())
         seen_eids: set[str] = set()
-        out: list[InteractionEventRecord] = []
-        for row in self._session.scalars(stmt).all():
+        dedup_index: dict[tuple[str, str, str], int] = {}
+        chosen_rows: list[InteractionEventModel] = []
+        for row in raw_rows:
             if row.event_id in seen_eids:
                 continue
             seen_eids.add(row.event_id)
-            out.append(self._decode_event(row))
-        return out
+            if dedup_by_claim_hash and row.root_claim_hash:
+                claim_key = (row.direction, row.sender_contact_id or "", row.root_claim_hash)
+                prev_idx = dedup_index.get(claim_key)
+                if prev_idx is not None:
+                    # Prefer the copy attached to `fallback_thread_id` if present; never delete DB rows
+                    if fb_tid is not None and row.thread_id == fb_tid and chosen_rows[prev_idx].thread_id != fb_tid:
+                        chosen_rows[prev_idx] = row
+                    continue
+                dedup_index[claim_key] = len(chosen_rows)
+            chosen_rows.append(row)
+        return [self._decode_event(r) for r in chosen_rows]
 
     def _decode_thread(self, row: ThreadModel) -> ThreadRecord:
         scope = DekScope(row.dek_scope)
@@ -2918,6 +2994,20 @@ class SemanticAtomAndFactRepo(_BaseEncryptedRepo):
     def list_situation_hot_atoms(self, situation_id: str) -> list[SemanticAtomDto]:
         stmt = select(SemanticAtomModel).where(
             SemanticAtomModel.situation_id == situation_id,
+            SemanticAtomModel.memory_tier != MemoryTier.CONDENSED_ARCHIVE.value,
+            SemanticAtomModel.valid_until_utc.is_(None),
+        )
+        if not self._personal_unlocked:
+            stmt = stmt.where(SemanticAtomModel.dek_scope == DekScope.WORK.value)
+        stmt = stmt.order_by(
+            SemanticAtomModel.activation_score.desc(),
+            SemanticAtomModel.valid_from_utc.desc(),
+        )
+        return [self._decode_atom(r) for r in self._session.scalars(stmt).all()]
+
+    def list_project_hot_atoms(self, project_id: str) -> list[SemanticAtomDto]:
+        stmt = select(SemanticAtomModel).where(
+            SemanticAtomModel.project_id == project_id,
             SemanticAtomModel.memory_tier != MemoryTier.CONDENSED_ARCHIVE.value,
             SemanticAtomModel.valid_until_utc.is_(None),
         )
@@ -4386,6 +4476,350 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
         )
 
 
+class FourLegThreadEvidence(BaseModel):
+    """Foolproof 4-Leg Evidence Union scoped to a selected thread's asked facets (`STEP_02`/`STEP_05B`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    thread_id: str
+    project_id: str | None = None
+    situation_id: str | None = None
+    target_facets: tuple[str, ...] = ("general_alignment",)
+    thread_events: tuple[InteractionEventRecord, ...] = ()
+    corroborating_events: tuple[InteractionEventRecord, ...] = ()
+    all_scoped_events: tuple[InteractionEventRecord, ...] = ()
+    stratified_rrf_hits: tuple[HybridSearchHit, ...] = ()
+    primary_atoms: tuple[SemanticAtomDto, ...] = ()
+    related_project_atoms: tuple[SemanticAtomDto, ...] = ()
+
+
+def assemble_four_leg_thread_evidence(
+    session: Session,
+    cipher: VaultCipherPort,
+    keys: UnlockedVaultKeys,
+    *,
+    thread_id: str,
+    ram_index: RamHybridSearchIndex | None = None,
+    query_embedding: Sequence[float] | None = None,
+    self_aliases: Collection[str] = (),
+    clock: ClockPort | None = None,
+    now_utc: datetime | None = None,
+) -> FourLegThreadEvidence:
+    """Assemble 4-leg thread evidence: (1) 100% thread events, (2) participant/org cross-channel,
+    (3) chronologically stratified 4-way RRF (`CNT` + latest `REV`), and (4) scoped winning atoms.
+    """
+    clk = clock if clock is not None else SystemUtcClock()
+    ref_now = now_utc if now_utc is not None else clk.now_utc()
+    allow_personal = keys.dek_personal is not None and not keys.is_break_glass_handover
+
+    thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    contact_repo = ContactAndIdentityRepo(session, cipher, keys, clock=clk)
+    atom_repo = SemanticAtomAndFactRepo(session, cipher, keys, clock=clk)
+    att_repo = AttachmentAndExtLinkRepo(session, cipher, keys, clock=clk)
+
+    thread = thr_repo.get_thread_by_id(thread_id)
+    if thread is None:
+        return FourLegThreadEvidence(thread_id=thread_id)
+
+    # ── Leg 1: 100% of active thread's own events + attachment summaries ──────
+    own_events = thr_repo.list_thread_events(thread_id)
+    inb_texts = [
+        (ev.recap_highlights or ev.normalized_text or "").strip()
+        for ev in own_events
+        if ev.direction == EventDirection.INBOUND
+    ]
+    att_summaries: list[str] = []
+    own_ev_ids_list = [e.event_id for e in own_events]
+    if own_ev_ids_list:
+        for att_vid in session.scalars(
+            select(AttachmentVaultModel.vault_file_id).where(
+                AttachmentVaultModel.source_event_id.in_(own_ev_ids_list)
+            )
+        ).all():
+            att_meta = att_repo.get_attachment(att_vid)
+            if att_meta is not None and att_meta.extracted_summary:
+                att_summaries.append(att_meta.extracted_summary)
+
+    combined_ask_context = "\n".join(
+        part for part in (*(inb_texts[-2:] if inb_texts else [e.normalized_text for e in own_events[-2:]]), *att_summaries) if part
+    )
+    target_facets = extract_topic_slot_facets(thread.subject, combined_ask_context)
+    is_general = "general_alignment" in target_facets
+
+    # Deduplicate own_events + same-facet email events in `thread.situation_id`
+    sit_events = (
+        thr_repo.list_situation_events(
+            thread.situation_id,
+            fallback_thread_id=thread_id,
+            dedup_by_claim_hash=True,
+        )
+        if thread.situation_id
+        else list(own_events)
+    )
+    own_eids = {ev.event_id for ev in own_events}
+    primary_thread_events: list[InteractionEventRecord] = []
+    seen_claim_keys: set[tuple[str, str, str]] = set()
+
+    for ev in sit_events:
+        ck = (ev.direction.value, ev.sender_contact_id or "", ev.root_claim_hash)
+        if ev.event_id in own_eids:
+            if not ev.root_claim_hash or ck not in seen_claim_keys:
+                if ev.root_claim_hash:
+                    seen_claim_keys.add(ck)
+                primary_thread_events.append(ev)
+            continue
+        # Only include sibling EMAIL events in primary stream if their facet matches `target_facets`
+        if ev.channel == ChannelKind.EMAIL:
+            sib_thr = thr_repo.get_thread_by_id(ev.thread_id)
+            sib_subj = sib_thr.subject if sib_thr is not None else ""
+            ev_facets = extract_topic_slot_facets(sib_subj, ev.normalized_text)
+            if is_general or bool(set(target_facets) & set(ev_facets)):
+                if not ev.root_claim_hash or ck not in seen_claim_keys:
+                    if ev.root_claim_hash:
+                        seen_claim_keys.add(ck)
+                    primary_thread_events.append(ev)
+
+    primary_thread_events.sort(key=lambda e: (e.occurred_at_utc, e.event_id))
+    primary_eids = {e.event_id for e in primary_thread_events}
+
+    # ── Leg 2: Participant & Client-Org Cross-Channel Timeline Union ──────────
+    participant_cids: list[str] = []
+    for ev in own_events:
+        if ev.sender_contact_id and ev.sender_contact_id not in participant_cids:
+            participant_cids.append(ev.sender_contact_id)
+    cp_rec = thr_repo.resolve_thread_counterparty(thread_id, self_aliases)
+    if cp_rec is not None and cp_rec.contact_id not in participant_cids:
+        participant_cids.append(cp_rec.contact_id)
+    ov_sh = str(thread.overlay_meta.get("sender_handle") or "").strip()
+    if ov_sh and ov_sh != "counterparty@example.com":
+        ov_c = contact_repo.get_by_handle(ov_sh)
+        if ov_c is not None and ov_c.contact_id not in participant_cids:
+            participant_cids.append(ov_c.contact_id)
+
+    org_domain_hmacs: set[str] = set()
+    for cid in list(participant_cids):
+        c_model = session.get(ContactModel, cid)
+        if c_model is not None and c_model.org_domain_hmac:
+            org_domain_hmacs.add(c_model.org_domain_hmac)
+    if org_domain_hmacs:
+        for org_cid in session.scalars(
+            select(ContactModel.contact_id).where(
+                ContactModel.org_domain_hmac.in_(tuple(org_domain_hmacs))
+            )
+        ).all():
+            if org_cid not in participant_cids:
+                participant_cids.append(org_cid)
+
+    candidate_cross_rows: dict[str, InteractionEventModel] = {}
+    cross_predicates = []
+    if thread.project_id:
+        cross_predicates.append(InteractionEventModel.project_id == thread.project_id)
+    if thread.situation_id:
+        cross_predicates.append(InteractionEventModel.situation_id == thread.situation_id)
+    if participant_cids:
+        cross_predicates.append(InteractionEventModel.sender_contact_id.in_(tuple(participant_cids)))
+
+    if cross_predicates:
+        cross_stmt = select(InteractionEventModel).where(or_(*cross_predicates))
+        if not allow_personal:
+            cross_stmt = cross_stmt.where(InteractionEventModel.dek_scope == DekScope.WORK.value)
+        for r_ev in session.scalars(cross_stmt).all():
+            if r_ev.event_id in primary_eids:
+                continue
+            if (
+                thread.project_id is not None
+                and r_ev.project_id is not None
+                and r_ev.project_id != thread.project_id
+            ):
+                continue
+            candidate_cross_rows[r_ev.event_id] = r_ev
+
+    # ── Leg 3: 4-Way Neural + FTS5 RRF Search & Chronological `CNT`/`REV` Stratification ──
+    eff_vec: Sequence[float] | None = query_embedding
+    if eff_vec is None:
+        for ev in reversed(own_events):
+            if ev.dense_embedding is not None:
+                eff_vec = ev.dense_embedding
+                break
+
+    query_str = f"{thread.subject}\n{combined_ask_context}".strip()[:400]
+    q_sparse = extract_sparse_tokens(query_str)
+    owns_temp_idx = ram_index is None
+    eff_idx = ram_index if ram_index is not None else RamHybridSearchIndex(clock=clk)
+    raw_hits: list[HybridSearchHit] = []
+    try:
+        if owns_temp_idx:
+            eff_idx.rebuild_from_vault(session, cipher, keys, now_utc=ref_now)
+        raw_hits = eff_idx.search(
+            query_str,
+            query_embedding=eff_vec,
+            query_sparse_terms=q_sparse,
+            anchor_situation_id=thread.situation_id,
+            anchor_project_id=thread.project_id,
+            anchor_contact_ids=tuple(participant_cids),
+            keys=keys,
+            top_k=25,
+            now_utc=ref_now,
+        )
+    finally:
+        if owns_temp_idx:
+            eff_idx.clear_and_zero_ram()
+
+    for hit in raw_hits:
+        if hit.item_kind == "EVENT" and hit.item_id not in primary_eids:
+            ev_m = session.get(InteractionEventModel, hit.item_id)
+            if ev_m is not None:
+                if (
+                    thread.project_id is not None
+                    and ev_m.project_id is not None
+                    and ev_m.project_id != thread.project_id
+                ):
+                    continue
+                if not allow_personal and ev_m.dek_scope != DekScope.WORK.value:
+                    continue
+                candidate_cross_rows[ev_m.event_id] = ev_m
+
+    # Filter cross-channel candidates to matching topic facets & stratify (earliest CNT + latest REV)
+    facet_buckets: dict[str, list[InteractionEventRecord]] = {}
+    for ev_m in candidate_cross_rows.values():
+        dec_ev = thr_repo._decode_event(ev_m)
+        parent_t = session.get(ThreadModel, dec_ev.thread_id)
+        p_subj = thr_repo._decode_thread(parent_t).subject if parent_t is not None else ""
+        ev_txt = (dec_ev.recap_highlights or dec_ev.normalized_text or "").strip()
+        if not ev_txt:
+            continue
+        ev_facets = extract_topic_slot_facets(p_subj, ev_txt)
+        same_sit = bool(thread.situation_id and dec_ev.situation_id == thread.situation_id)
+        matched_facets = (
+            ev_facets
+            if is_general
+            else tuple(f for f in ev_facets if f in target_facets)
+        )
+        if not matched_facets and not (same_sit and dec_ev.channel != ChannelKind.EMAIL and ev_facets == ("general_alignment",)):
+            continue
+        bucket_key = matched_facets[0] if matched_facets else "general_alignment"
+        facet_buckets.setdefault(bucket_key, []).append(dec_ev)
+
+    corroborating_map: dict[str, InteractionEventRecord] = {}
+    for b_evs in facet_buckets.values():
+        b_evs.sort(key=lambda e: (e.occurred_at_utc, e.event_id))
+        # Always preserve earliest baseline (CNT), up to last 3 recent updates, and newest truth (REV)
+        selected_slice = [b_evs[0], *b_evs[-3:]] if len(b_evs) > 1 else b_evs
+        for s_ev in selected_slice:
+            ck = (s_ev.direction.value, s_ev.sender_contact_id or "", s_ev.root_claim_hash)
+            if s_ev.root_claim_hash and ck in seen_claim_keys:
+                continue
+            if s_ev.root_claim_hash:
+                seen_claim_keys.add(ck)
+            corroborating_map[s_ev.event_id] = s_ev
+
+    corroborating_events = tuple(
+        sorted(corroborating_map.values(), key=lambda e: (e.occurred_at_utc, e.event_id))
+    )
+    all_scoped_events = tuple(
+        sorted(
+            [*primary_thread_events, *corroborating_events],
+            key=lambda e: (e.occurred_at_utc, e.event_id),
+        )
+    )
+
+    # Build stratified `HybridSearchHit`s (up to 6) prioritizing `corroborating_events` for `SYS2` packing
+    hit_by_id = {h.item_id: h for h in raw_hits}
+    stratified_hits: list[HybridSearchHit] = []
+    for c_ev in reversed(corroborating_events):
+        ex_h = hit_by_id.get(c_ev.event_id)
+        if ex_h is not None:
+            stratified_hits.append(ex_h)
+        else:
+            ev_tier = (
+                EvidenceTier.G2_CALL_OR_MEETING
+                if c_ev.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO}
+                else EvidenceTier.G3_WHATSAPP_OR_ZIP
+                if c_ev.channel in {ChannelKind.WHATSAPP, ChannelKind.WHATSAPP_ZIP}
+                else EvidenceTier.G1_WRITTEN_THREAD
+            )
+            stratified_hits.append(
+                HybridSearchHit(
+                    item_id=c_ev.event_id,
+                    item_kind="EVENT",
+                    rrf_score=0.05,
+                    evidence_tier=ev_tier,
+                    situation_id=c_ev.situation_id,
+                    title_text=f"{c_ev.channel.value} corroborating evidence",
+                    snippet_text=(c_ev.recap_highlights or c_ev.normalized_text)[:360],
+                    valid_from_utc=c_ev.occurred_at_utc,
+                    is_stale_volatile=False,
+                    is_stale_wiki=False,
+                )
+            )
+        if len(stratified_hits) >= 6:
+            break
+
+    if len(stratified_hits) < 6:
+        seen_hit_ids = {h.item_id for h in stratified_hits} | primary_eids
+        for h in raw_hits:
+            if h.item_id in seen_hit_ids:
+                continue
+            if is_general or bool(
+                set(target_facets) & set(extract_topic_slot_facets("", h.snippet_text))
+            ):
+                stratified_hits.append(h)
+                seen_hit_ids.add(h.item_id)
+                if len(stratified_hits) >= 6:
+                    break
+
+    # ── Leg 4: Scoped Winning Semantic Atoms (`primary_atoms` vs `related_project_atoms`) ──
+    raw_atom_map: dict[str, SemanticAtomDto] = {}
+    if thread.situation_id:
+        for at in atom_repo.list_situation_hot_atoms(thread.situation_id):
+            raw_atom_map[at.atom_id] = at
+    if thread.project_id:
+        for at in atom_repo.list_project_hot_atoms(thread.project_id):
+            raw_atom_map[at.atom_id] = at
+
+    scoped_eids = [e.event_id for e in all_scoped_events]
+    if scoped_eids:
+        ev_atom_stmt = select(SemanticAtomModel).where(
+            SemanticAtomModel.source_event_id.in_(scoped_eids),
+            SemanticAtomModel.valid_until_utc.is_(None),
+            SemanticAtomModel.memory_tier != MemoryTier.CONDENSED_ARCHIVE.value,
+        )
+        if not allow_personal:
+            ev_atom_stmt = ev_atom_stmt.where(SemanticAtomModel.dek_scope == DekScope.WORK.value)
+        for a_m in session.scalars(ev_atom_stmt).all():
+            dec_a = atom_repo._decode_atom(a_m)
+            raw_atom_map[dec_a.atom_id] = dec_a
+
+    winning_project_atoms = select_winning_active_atoms(tuple(raw_atom_map.values()))
+    primary_atoms: list[SemanticAtomDto] = []
+    related_atoms: list[SemanticAtomDto] = []
+    corroborating_eid_set = {e.event_id for e in all_scoped_events}
+    for w_atom in winning_project_atoms:
+        if w_atom.source_event_id in primary_eids or slot_matches_facets(
+            w_atom.entity_slot_key,
+            target_facets,
+            evidence_quote=w_atom.evidence_quote_span,
+        ):
+            primary_atoms.append(w_atom)
+        elif w_atom.source_event_id in corroborating_eid_set and is_general:
+            primary_atoms.append(w_atom)
+        else:
+            related_atoms.append(w_atom)
+
+    return FourLegThreadEvidence(
+        thread_id=thread_id,
+        project_id=thread.project_id,
+        situation_id=thread.situation_id,
+        target_facets=target_facets,
+        thread_events=tuple(primary_thread_events),
+        corroborating_events=corroborating_events,
+        all_scoped_events=all_scoped_events,
+        stratified_rrf_hits=tuple(stratified_hits),
+        primary_atoms=tuple(primary_atoms),
+        related_project_atoms=tuple(related_atoms),
+    )
+
+
 __all__ = [
     "StaleCardVersionError",
     "canonicalize_handle",
@@ -4416,4 +4850,6 @@ __all__ = [
     "CommitmentAndOccasionRepo",
     "AttachmentAndExtLinkRepo",
     "DraftAndChaseRepo",
+    "FourLegThreadEvidence",
+    "assemble_four_leg_thread_evidence",
 ]

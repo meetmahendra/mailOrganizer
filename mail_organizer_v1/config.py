@@ -140,7 +140,7 @@ class MailOrganizerSettings(BaseSettings):
         description="Background poll interval in seconds for PollerDaemon.",
     )
     max_auto_synthesis_threads: int = Field(
-        default=5,
+        default=0,
         ge=0,
         le=500,
         description=(

@@ -496,7 +496,7 @@ class PollerDaemon:
                         continue
                     seen_tids.add(d_row.thread_id)
                     thr_rec = thr_repo_r.get_thread_by_id(d_row.thread_id)
-                    if thr_rec is None:
+                    if thr_rec is None or thr_rec.channel.value != "EMAIL":
                         continue
                     ext_tid = thr_rec.external_thread_id or (
                         self._external_thread_id_resolver(
@@ -505,6 +505,8 @@ class PollerDaemon:
                         if self._external_thread_id_resolver is not None
                         else f"ext:{thr_rec.thread_id}"
                     )
+                    if ext_tid.startswith(("wa:", "call:", "mtg:", "meeting:", "tr_thr:")):
+                        continue
                     drift_candidates.append(
                         (thr_rec.thread_id, ext_tid, thr_rec.updated_at_utc)
                     )

@@ -134,8 +134,13 @@ from mail_organizer_v1.contracts.envelopes import (
     StagedDraftDto,
     TelemetryCountersDto,
     TenantConnectorConfigDto,
+    FACET_LABELS,
     TranscriptResultDto,
     VoiceGistPill,
+    extract_topic_slot_facets,
+    format_faceted_situation_title,
+    has_explicit_parameter_token,
+    slot_matches_facets,
 )
 from mail_organizer_v1.contracts.errors import (
     ERROR_CODE_HTTP_STATUS_MAP,
@@ -349,6 +354,11 @@ __all__ = [
     "KnowledgeChunkDto",
     "TelemetryCountersDto",
     "TranscriptResultDto",
+    "FACET_LABELS",
+    "extract_topic_slot_facets",
+    "has_explicit_parameter_token",
+    "format_faceted_situation_title",
+    "slot_matches_facets",
     # Ports
     "VaultSessionHandle",
     "QuestionSpecPort",

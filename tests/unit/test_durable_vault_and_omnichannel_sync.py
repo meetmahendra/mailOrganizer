@@ -1135,8 +1135,11 @@ async def test_phase1_to_phase4_gap_remediation_suite(
     import io
     import zipfile
 
+    from collections.abc import Sequence
+    from datetime import timedelta
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from sqlalchemy import select
 
     from core_platform.app.auth.jwt_utils import create_jwt_token
 
@@ -1556,6 +1559,517 @@ async def test_phase1_to_phase4_gap_remediation_suite(
     monkeypatch.delenv("MO2_ENVIRONMENT", raising=False)
 
     await container.vault_pool.close_all_and_zero_ram()
+
+
+@pytest.mark.asyncio
+async def test_batch_remediation_5_issues_end_to_end(tmp_path: Path) -> None:
+    """Verify all 5 batch remediation issues:
+    1) Zero startup backfill (`max_auto_synthesis_threads == 0`), cached `dense_embedding_enc` reuse,
+       persisted `sys2_synthesized_event_id` (`0` LLM on repeat browse), and non-EMAIL drift skip.
+    2) Word-level `v1 -> v2` diff tokens (`compute_word_diff_tokens`) & hidden empty `v1` diff box.
+    3) Read-time `root_claim_hash` stream dedup (`0` DB row loss) & `(actor, timestamp)` stance upsert.
+    4) `(Project, Facet)` situation separation + 4-leg union linking Hannah's `v2.1` call while isolating hours/fee.
+    5) Unified system-notice sweep (`Zoho`, `E-Way Bill`), transcript `BRIEFING_WAITING`, & `JEV-02` short-circuit.
+    """
+    from collections.abc import Sequence
+    from datetime import timedelta
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+
+    from core_platform.app.auth.jwt_utils import create_jwt_token
+    from mail_organizer_v1.cognition.tri_engine_router import TriEngineSandwichRouter
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        EpistemicMode,
+        EpistemicStatus,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        PriorityLane,
+        RecipientAction,
+        StanceProvenance,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope, SemanticAtomDto
+    from mail_organizer_v1.contracts.ports import QuestionSpecPort, TriEngineInferencePort
+    from mail_organizer_v1.drafting.voice_gist_composer import compute_word_diff_tokens
+    from mail_organizer_v1.storage.repositories import assemble_four_leg_thread_evidence
+    from mail_organizer_v1.storage.vault_models import InteractionEventModel
+    from mail_organizer_v1.surfaces.desktop_and_admin_routes import (
+        create_desktop_and_admin_router,
+    )
+
+    clock = ManualSteppingClock(datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc))
+    tid = "meridian_global_advisory"
+    uid = 4
+
+    # Issue 1a: Default `max_auto_synthesis_threads` is 0
+    default_cfg = MailOrganizerSettings(
+        default_tenant_id=tid,
+        vaults_root_dir=tmp_path / "batch5_vaults",
+        platform_master_key_hex="cd" * 32,
+        enable_background_daemons=False,
+    )
+    assert default_cfg.max_auto_synthesis_threads == 0
+
+    class _CountingInferenceAdapter(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_calls: int = 0
+            self.sys2_calls: int = 0
+            self.jev_calls: int = 0
+
+        async def classify_jev_heads(
+            self,
+            call_id: str,
+            lane: PriorityLane,
+            text: str,
+            context: str,
+            specs: Sequence[QuestionSpecPort],
+        ) -> dict[str, Any]:
+            self.jev_calls += 1
+            if call_id.startswith("jev02_"):
+                return {
+                    "answers": {
+                        "q1_mutation": {
+                            "selected_choice": "CORROBORATES_EXISTING",
+                            "confidence": 0.96,
+                            "top2_margin": 0.80,
+                        },
+                        "q2_stance": {
+                            "selected_choice": "QUESTION",
+                            "confidence": 0.94,
+                            "top2_margin": 0.75,
+                        },
+                    }
+                }
+            return await super().classify_jev_heads(call_id, lane, text, context, specs)
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            self.sys2_calls += 1
+            return await super().run_structured_sys2(
+                call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data
+            )
+
+        async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+            self.embed_calls += 1
+            return [[0.25, 0.5, 0.75, 0.1] * 64 for _ in texts]
+
+    counting_inf = _CountingInferenceAdapter()
+    mail_port = _RecordingMailPort()
+    container = MailOrganizerContainer(
+        settings=default_cfg,
+        clock=clock,
+        mail_port=mail_port,
+        inference_port=counting_inf,
+        embedding_port=counting_inf,
+        jwt_secret="batch5_test_secret_32_bytes_long!!",
+    )
+    app_inst = MailOrganizerApplication(container=container)
+    container.ensure_user_vault(tid, uid)
+
+    now = clock.now_utc()
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h:
+        prof_repo = VaultProfileAndConsentRepo(h.session, container.cipher, h.keys, clock=clock)
+        prof_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        c_repo = ContactAndIdentityRepo(h.session, container.cipher, h.keys, clock=clock)
+        hannah = c_repo.upsert_contact(
+            handle="hannah.lindqvist@nordiccloud.se",
+            display_name="Hannah Lindqvist",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        markus = c_repo.upsert_contact(
+            handle="markus@nordiccloud.se",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        assert hannah is not None and markus is not None
+
+        p_repo = ProjectAndSituationRepo(h.session, container.cipher, h.keys, clock=clock)
+        t_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+        a_repo = SemanticAtomAndFactRepo(h.session, container.cipher, h.keys, clock=clock)
+
+        # Seed mega-situation initially holding SOW + Hours + Call + Zoho + E-Way Bill
+        mega_sit = p_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            situation_id="sit_mega_sc",
+            last_activity_utc=now,
+        )
+        orphan_call_sit = p_repo.create_or_update_situation(
+            canonical_title="Recorded Call with Hannah Lindqvist",
+            dek_scope=DekScope.WORK,
+            situation_id="sit_hannah_call_orphan",
+            last_activity_utc=now - timedelta(days=30),
+        )
+
+        # Issue 3: 2 forked sub-threads sharing identical root_claim_hash ("Are we past v1.1, Lukas?")
+        for idx_fork in (1, 2):
+            f_thr = t_repo.upsert_thread(
+                external_thread_id=f"ext_fork_{idx_fork}",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.BRIEFING_WAITING,
+                workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                recipient_action=RecipientAction.READ_KEEP_REF,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="Re: Finalizing Supply Chain Control Tower Blueprint SOW",
+                situation_id=mega_sit.situation_id,
+                now_utc=now - timedelta(days=40),
+            )
+            t_repo.append_event(
+                thread_id=f_thr.thread_id,
+                external_msg_id=f"msg_fork_{idx_fork}",
+                root_claim_hash="shared_rch_lukas_v11",
+                direction=EventDirection.OUTBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=now - timedelta(days=40),
+                raw_body="Are we past v1.1, Lukas? Looping Markus and Hannah here.",
+                normalized_text="Are we past v1.1, Lukas? Looping Markus and Hannah here.",
+                situation_id=mega_sit.situation_id,
+            )
+
+        # Issue 3b: Paraphrased stances at identical (actor, timestamp) collapse to 1 row
+        stance_ts = now - timedelta(days=5)
+        p_repo.append_actor_stance(
+            situation_id=mega_sit.situation_id,
+            epistemic_mode=EpistemicMode.QUESTION,
+            provenance=StanceProvenance.DIRECT,
+            stance_summary="Hannah asks whether SOW v2.1 still applies.",
+            actor_contact_id=hannah.contact_id,
+            asserted_at_utc=stance_ts,
+        )
+        p_repo.append_actor_stance(
+            situation_id=mega_sit.situation_id,
+            epistemic_mode=EpistemicMode.QUESTION,
+            provenance=StanceProvenance.DIRECT,
+            stance_summary="Hannah inquires if draft version v2.1 remains applicable.",
+            actor_contact_id=hannah.contact_id,
+            asserted_at_utc=stance_ts,
+        )
+        assert len(p_repo.list_chronological_stances(mega_sit.situation_id)) == 1
+
+        # Issue 4: Hannah SOW thread vs Markus Billable Hours thread + Hannah's "Recorded Call" (no project words in title!)
+        hannah_thr = t_repo.upsert_thread(
+            external_thread_id="ext_hannah_sow",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply chain control tower SOW review",
+            situation_id=mega_sit.situation_id,
+            overlay_meta={
+                "external_thread_id": "ext_hannah_sow",
+                "sender_handle": hannah.primary_handle,
+                "sender_display_name": hannah.display_name,
+                "recipient_tier": RelationshipTier.CLIENT.value,
+            },
+            now_utc=now - timedelta(days=2),
+        )
+        hannah_ev = t_repo.append_event(
+            thread_id=hannah_thr.thread_id,
+            external_msg_id="msg_hannah_sow_1",
+            root_claim_hash="rch_hannah_sow_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2),
+            raw_body="Dear Priya, Does v2.1 still apply? Hannah",
+            normalized_text="Dear Priya, Does v2.1 still apply? Hannah",
+            sender_contact_id=hannah.contact_id,
+            situation_id=mega_sit.situation_id,
+            dense_embedding=[0.25, 0.5, 0.75, 0.1] * 64,
+        )
+
+        markus_thr = t_repo.upsert_thread(
+            external_thread_id="ext_markus_hours",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            situation_id=mega_sit.situation_id,
+            now_utc=now - timedelta(days=1),
+        )
+        markus_ev = t_repo.append_event(
+            thread_id=markus_thr.thread_id,
+            external_msg_id="msg_markus_hours_1",
+            root_claim_hash="rch_markus_hours_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=1),
+            raw_body="Priya, Thought we scoped this at 450 hours? Thanks, Markus",
+            normalized_text="Priya, Thought we scoped this at 450 hours? Thanks, Markus",
+            sender_contact_id=markus.contact_id,
+            situation_id=mega_sit.situation_id,
+        )
+
+        call_thr = t_repo.upsert_thread(
+            external_thread_id="call:hannah_0702",
+            channel=ChannelKind.VOICE_CALL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Recorded Call with Hannah Lindqvist",
+            situation_id=orphan_call_sit.situation_id,
+            now_utc=now - timedelta(days=30),
+        )
+        call_ev = t_repo.append_event(
+            thread_id=call_thr.thread_id,
+            external_msg_id="call_msg_hannah_0702",
+            root_claim_hash="rch_call_hannah_0702",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.VOICE_CALL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=30),
+            raw_body="Priya Kulkarni: July ninth works well I will review v2.1 against our terms.",
+            normalized_text="Priya Kulkarni: July ninth works well I will review v2.1 against our terms.",
+            sender_contact_id=hannah.contact_id,
+            situation_id=orphan_call_sit.situation_id,
+        )
+
+        # Seed SOW atom on Hannah's call & Hours atom on Markus's email
+        a_repo.insert_atom(
+            SemanticAtomDto(
+                atom_id="atom_sow_v21",
+                situation_id=orphan_call_sit.situation_id,
+                source_event_id=call_ev.event_id,
+                speaker_contact_id=hannah.contact_id,
+                dek_scope=DekScope.WORK,
+                atom_kind=AtomKind.FACT,
+                polarity=Polarity.AFFIRMED,
+                epistemic_status=EpistemicStatus.AUTHORITATIVE,
+                volatility_class=FactVolatility.DURABLE_CONTRACT,
+                memory_tier=MemoryTier.HOT_ACTIVE,
+                activation_score=1.0,
+                entity_slot_key="supply_chain.sow_version",
+                cnt_baseline_value="v1.1",
+                rev_current_value="v2.1",
+                citation_prose_atom="[VOICE_CALL | 2026-07-02 | Hannah Lindqvist | AFFIRMED]",
+                evidence_quote_span="review v2.1 against our terms",
+                valid_from_utc=now - timedelta(days=30),
+            ),
+            recorded_at_utc=now - timedelta(days=30),
+        )
+        a_repo.insert_atom(
+            SemanticAtomDto(
+                atom_id="atom_hours_450",
+                situation_id=mega_sit.situation_id,
+                source_event_id=markus_ev.event_id,
+                speaker_contact_id=markus.contact_id,
+                dek_scope=DekScope.WORK,
+                atom_kind=AtomKind.FACT,
+                polarity=Polarity.AFFIRMED,
+                epistemic_status=EpistemicStatus.AUTHORITATIVE,
+                volatility_class=FactVolatility.DURABLE_CONTRACT,
+                memory_tier=MemoryTier.HOT_ACTIVE,
+                activation_score=1.0,
+                entity_slot_key="supply_chain.billable_hours",
+                cnt_baseline_value="380 hours",
+                rev_current_value="450 hours",
+                citation_prose_atom="[EMAIL | 2026-08-19 | Markus Keller | AFFIRMED]",
+                evidence_quote_span="scoped this at 450 hours",
+                valid_from_utc=now - timedelta(days=1),
+            ),
+            recorded_at_utc=now - timedelta(days=1),
+        )
+
+        # Issue 5: Zoho & E-Way Bill automated notices mis-parked in ACTION_QUEUE
+        zoho_thr = t_repo.upsert_thread(
+            external_thread_id="ext_zoho_1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.LOW,
+            subject="Notice: Zoho Workplace subscription renewal reminder - ZW28215512",
+            overlay_meta={"sender_handle": "no-reply@zohoaccounts.com"},
+            now_utc=now,
+        )
+        eway_thr = t_repo.upsert_thread(
+            external_thread_id="ext_eway_1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.LOW,
+            subject="Alert: Validity of E-Way Bill Number 631527424288 is Expiring - 31 Jul 2026",
+            overlay_meta={"sender_handle": "noreply@ewaybillgst.gov.in"},
+            now_utc=now,
+        )
+        hannah_tid = hannah_thr.thread_id
+        markus_tid = markus_thr.thread_id
+        call_tid = call_thr.thread_id
+        zoho_tid = zoho_thr.thread_id
+        eway_tid = eway_thr.thread_id
+        _ = hannah_ev
+
+    # Run deterministic reconciliation (`0` LLM calls)
+    await container.enrichment_worker.reconcile_deterministic_situations_zero_llm(tid, uid)
+    assert counting_inf.sys2_calls == 0
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_ver:
+        t_repo = ThreadAndEventRepo(h_ver.session, container.cipher, h_ver.keys, clock=clock)
+        # Underlying DB still holds both forked rows (0 DB row loss!), while list_situation_events deduplicates to 1!
+        raw_fork_cnt = len(
+            h_ver.session.scalars(
+                select(InteractionEventModel).where(
+                    InteractionEventModel.root_claim_hash == "shared_rch_lukas_v11"
+                )
+            ).all()
+        )
+        assert raw_fork_cnt == 2
+
+        h_after = t_repo.get_thread_by_id(hannah_tid)
+        m_after = t_repo.get_thread_by_id(markus_tid)
+        c_after = t_repo.get_thread_by_id(call_tid)
+        z_after = t_repo.get_thread_by_id(zoho_tid)
+        e_after = t_repo.get_thread_by_id(eway_tid)
+        assert h_after is not None and m_after is not None and c_after is not None
+        assert z_after is not None and e_after is not None
+
+        # Zoho & E-Way Bill swept; standalone Recorded Call moved to BRIEFING_WAITING
+        assert z_after.ui_zone == UiZone.AUTO_SWEPT
+        assert e_after.ui_zone == UiZone.AUTO_SWEPT
+        assert c_after.ui_zone == UiZone.BRIEFING_WAITING
+
+        # Same Project, SEPARATE Situations for SOW vs Billable Hours, and Hannah's Call joined Hannah's SOW situation!
+        assert h_after.project_id is not None
+        assert h_after.project_id == m_after.project_id
+        assert h_after.situation_id != m_after.situation_id
+        assert c_after.situation_id == h_after.situation_id
+
+        deduped_sow_evs = t_repo.list_situation_events(h_after.situation_id)
+        lukas_copies = [e for e in deduped_sow_evs if e.root_claim_hash == "shared_rch_lukas_v11"]
+        assert len(lukas_copies) == 1
+
+        # 4-Leg union on Hannah's thread includes SOW v2.1 in primary_atoms and puts 450h in related_project_atoms!
+        four_leg = assemble_four_leg_thread_evidence(
+            h_ver.session,
+            container.cipher,
+            h_ver.keys,
+            thread_id=hannah_tid,
+            ram_index=h_ver.ram_index,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        assert any(a.rev_current_value == "v2.1" for a in four_leg.primary_atoms)
+        assert all("450" not in a.rev_current_value for a in four_leg.primary_atoms)
+        assert any(a.rev_current_value == "450 hours" for a in four_leg.related_project_atoms)
+        assert any(ev.channel == ChannelKind.VOICE_CALL for ev in four_leg.corroborating_events)
+
+    # Issue 1b: First open of unsynthesized Hannah thread synthesizes ONCE (reusing persisted embedding -> 0 embed_calls!)
+    embeds_before = counting_inf.embed_calls
+    tok_h = app_inst.card_service.issue_card_token(tenant_id=tid, user_id=uid, thread_id=hannah_tid)
+    claims_h = app_inst.card_service.verify_token(tok_h)
+    await app_inst.card_service.render_card_state(claims_h)
+    assert counting_inf.embed_calls == embeds_before  # Reused persisted dense_embedding_enc!
+    sys2_after_first_open = counting_inf.sys2_calls
+    assert sys2_after_first_open >= 1
+
+    # Second open (even after clearing in-RAM caches to simulate server restart!) spends ZERO SYS2 calls!
+    container.enrichment_worker._synthesized_event_ids.clear()
+    await app_inst.card_service.render_card_state(claims_h)
+    assert counting_inf.sys2_calls == sys2_after_first_open
+
+    # Issue 2: Auto-stage v1 has empty track_changes_html_tokens (no empty diff box), v2 re-stage computes word diff!
+    v1_stage = await container.decision_orchestrator.stage_draft(
+        tenant_id=tid, user_id=uid, thread_id=hannah_tid, raw_voice_gist=""
+    )
+    assert v1_stage["draft"]["track_changes_html_tokens"] == []
+
+    web_app = FastAPI()
+    web_app.include_router(create_desktop_and_admin_router(app_inst.desktop_service))
+    jwt_tok = create_jwt_token(
+        principal_id=str(uid),
+        roles=["inbox_user"],
+        permitted_apps=["mail_organizer"],
+        tenant_id=tid,
+    )
+    with TestClient(web_app) as client:
+        client.cookies.set("admin_token", jwt_tok)
+        ws_v1 = client.get(f"/admin/apps/mail-organizer/workspace?thread_id={hannah_tid}")
+        assert ws_v1.status_code == 200
+        assert 'data-ui-guard="track-changes-composer"' not in ws_v1.text
+        assert "Other Project Facts" in ws_v1.text
+
+        v2_stage = await container.decision_orchestrator.stage_draft(
+            tenant_id=tid,
+            user_id=uid,
+            thread_id=hannah_tid,
+            raw_voice_gist="Confirm SOW v2.1 applies and feedback arrives July 9th.",
+        )
+        assert len(v2_stage["draft"]["track_changes_html_tokens"]) >= 1
+        ws_v2 = client.get(f"/admin/apps/mail-organizer/workspace?thread_id={hannah_tid}")
+        assert ws_v2.status_code == 200
+        assert "Draft Changes (Added / Removed)" in ws_v2.text
+
+    diff_toks = compute_word_diff_tokens("Scope is 380 hours.", "Scope is 450 hours.")
+    assert any(t["op"] == "del" and "380" in t["text"] for t in diff_toks)
+    assert any(t["op"] == "ins" and "450" in t["text"] for t in diff_toks)
+
+    # Issue 5b: JEV-02 short-circuits pure follow-up nudge ("Any update on this?") with 0 SYS2 calls!
+    router = TriEngineSandwichRouter(counting_inf, clock=clock)
+    sys2_before_nudge = counting_inf.sys2_calls
+    nudge_res = await router.route_envelope(
+        RawIngressEnvelope(
+            tenant_id=tid,
+            user_id=uid,
+            channel=ChannelKind.EMAIL,
+            external_msg_id="msg_nudge_followup",
+            external_thread_id="ext_hannah_sow",
+            direction=EventDirection.INBOUND,
+            sender_handle="hannah.lindqvist@nordiccloud.se",
+            sender_display_name="Hannah Lindqvist",
+            to_handles=("priya.kulkarni@meridianadvisory.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            headers_map={},
+            spf_dkim_status="PASS",
+            subject="Re: Supply chain control tower SOW review",
+            body_text="Hi Priya, following up—have you had a chance to check on my earlier note?",
+            occurred_at_utc=now,
+        ),
+        contact_tier=RelationshipTier.CLIENT,
+        existing_situation_corroborated=True,
+        now_utc=now,
+    )
+    assert nudge_res.jev02_decision is not None
+    assert nudge_res.jev02_decision.short_circuit_corroboration is True
+    assert nudge_res.sys2_executed is False
+    assert counting_inf.sys2_calls == sys2_before_nudge
+
+    await container.vault_pool.close_all_and_zero_ram()
+
 
 
 

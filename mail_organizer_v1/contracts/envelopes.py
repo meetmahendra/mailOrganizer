@@ -638,6 +638,113 @@ def canonicalize_slot_family_within_situation(slot_key: str) -> str:
     return f"canonical.{leaf}"
 
 
+_FACET_SOW_RE: re.Pattern[str] = re.compile(
+    r"\b(?:sow\b|statement\s+of\s+work|v\d+(?:\.\d+)+|draft\s+version|which\s+draft|"
+    r"contractual\s+commitments?|agreement\s+draft|redline|clause\s+review)\b",
+    re.IGNORECASE,
+)
+_FACET_HOURS_RE: re.Pattern[str] = re.compile(
+    r"\b(?:\d+\s*(?:hours?|hrs?)\b|billable\s+(?:hours?|effort|work)|committed\s+effort|"
+    r"effort\s+commitment|timesheet|scoped\s+this\s+at|\beffort\b|\bhours\b)",
+    re.IGNORECASE,
+)
+_FACET_DELAY_RE: re.Pattern[str] = re.compile(
+    r"\b(?:\d+[-\s]*days?\s*(?:delay(?:ed)?|late|slip)|(?:delay(?:ed)?|slip(?:ping|ped)?)\b|"
+    r"push\s+the\s+(?:delivery\s+)?schedule|delivery\s+(?:timeline|schedule)|"
+    r"milestone\s+(?:delay|schedule)|schedule\s+(?:update|adjustment|question|check)|"
+    r"timeline\s+(?:update|shifted|question)|\bschedule\b|\btimeline\b)",
+    re.IGNORECASE,
+)
+_FACET_FEE_RE: re.Pattern[str] = re.compile(
+    r"\b(?:milestone\s+fee|raise\s+the\s+po\b|purchase\s+order|\bpo\s+for\b|"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:inr|usd|eur|gbp|lakhs?|crores?)\b|"
+    r"(?:rs\.?|inr|usd|eur)\s*\d[\d,]*|fee\s+review)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PARAM_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?:\bv\d+(?:\.\d+)+\b|\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|days?|weeks?|inr|usd|eur|gbp|lakhs?|crores?)\b|"
+    r"\b(?:rs\.?|inr|usd|eur)\s*\d[\d,]*(?:\.\d+)?\b|\b\d{1,2}[,/]\d{2}[,/]\d{3}\b)",
+    re.IGNORECASE,
+)
+
+FACET_LABELS: dict[str, str] = {
+    "sow_version": "SOW & Contract Terms",
+    "billable_hours": "Billable Effort",
+    "delivery_delay_days": "Delivery Schedule",
+    "milestone_fee": "Milestone Commercials",
+    "general_alignment": "General Alignment",
+}
+
+
+def extract_topic_slot_facets(subject: str, body: str = "") -> tuple[str, ...]:
+    """Deterministically extract ordered canonical topic/slot facets from `subject` and `body`."""
+    found: list[str] = []
+    patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("sow_version", _FACET_SOW_RE),
+        ("billable_hours", _FACET_HOURS_RE),
+        ("delivery_delay_days", _FACET_DELAY_RE),
+        ("milestone_fee", _FACET_FEE_RE),
+    )
+    for segment in (subject or "", body or ""):
+        if not segment.strip():
+            continue
+        for facet_name, pat in patterns:
+            if facet_name not in found and pat.search(segment) is not None:
+                found.append(facet_name)
+    if not found:
+        return ("general_alignment",)
+    return tuple(found)
+
+
+def has_explicit_parameter_token(text: str) -> bool:
+    """Return True if `text` states an explicit numeric/currency/version parameter token."""
+    if not text or not text.strip():
+        return False
+    return _EXPLICIT_PARAM_TOKEN_RE.search(text) is not None
+
+
+def format_faceted_situation_title(project_title: str, primary_facet: str) -> str:
+    """Format canonical `(Project, Facet)` situation title without losing project identity."""
+    clean_proj = (project_title or "").strip() or "General Workspace"
+    if primary_facet == "general_alignment" or primary_facet not in FACET_LABELS:
+        return clean_proj
+    suffix = FACET_LABELS[primary_facet]
+    if suffix.casefold() in clean_proj.casefold():
+        return clean_proj
+    return f"{clean_proj} — {suffix}"
+
+
+def slot_matches_facets(
+    slot_key: str,
+    facets: Sequence[str],
+    *,
+    evidence_quote: str = "",
+) -> bool:
+    """Return True when `slot_key` (or its quote context) belongs to any requested topic facet."""
+    facet_set = {f.strip().casefold() for f in facets if f.strip()}
+    if not facet_set or "general_alignment" in facet_set:
+        return True
+    fam = canonicalize_slot_family_within_situation(slot_key)
+    if fam == "canonical.sow_version":
+        return "sow_version" in facet_set
+    if fam == "canonical.billable_hours":
+        return "billable_hours" in facet_set
+    if fam == "canonical.delivery_delay_days":
+        return "delivery_delay_days" in facet_set
+    if fam == "canonical.milestone_fee":
+        return "milestone_fee" in facet_set
+    if fam == "canonical.target_finalization_date":
+        if "sow_version" in facet_set and _FACET_SOW_RE.search(f"{slot_key} {evidence_quote}"):
+            return True
+        if "delivery_delay_days" in facet_set:
+            return True
+        return "sow_version" in facet_set
+    extracted = extract_topic_slot_facets(slot_key.replace("_", " ").replace(".", " "), evidence_quote)
+    if extracted == ("general_alignment",):
+        return True
+    return bool(facet_set & set(extracted))
+
+
 def select_winning_active_atoms(
     atoms: Sequence[SemanticAtomDto],
 ) -> tuple[SemanticAtomDto, ...]:
@@ -769,6 +876,11 @@ __all__ = [
     "humanize_slot_label",
     "parse_atom_citation_meta",
     "canonicalize_slot_family_within_situation",
+    "FACET_LABELS",
+    "extract_topic_slot_facets",
+    "has_explicit_parameter_token",
+    "format_faceted_situation_title",
+    "slot_matches_facets",
     "select_winning_active_atoms",
     "format_trusted_atoms_xml",
 ]

@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+import re
 from pydantic import BaseModel, ConfigDict
 
 from mail_organizer_v1.contracts.enums import (
@@ -26,6 +27,46 @@ from mail_organizer_v1.storage.repositories import canonicalize_handle
 
 _BULK_PRECEDENCE: frozenset[str] = frozenset({"bulk", "list", "junk"})
 _TRUSTED_SPF_DKIM: frozenset[str] = frozenset({"PASS", "TRUSTED_INTERNAL"})
+_AUTOMATED_PORTAL_SUBJECT_RE: re.Pattern[str] = re.compile(
+    r"(?:\bgstr-[123][ab]?\b.*(?:filed|return|summary|acknowledg|confirmation)|"
+    r"\b(?:validity\s+of\s+)?e-?way\s+bill\s+number\s+\d+\s+is\s+expiring\b|"
+    r"\bsubscription\s+renewal\s+reminder\b|"
+    r"\bsecurity\s+alert:\s*new\s+device\s+login\b|"
+    r"\bnew\s+device\s+login\s+detected\b|"
+    r"\bautomated\s+notification\s+from\s+the\s+e-?way\s+bill\b)",
+    re.IGNORECASE,
+)
+_NOREPLY_HANDLE_PREFIXES: tuple[str, ...] = (
+    "noreply@",
+    "no-reply@",
+    "donotreply@",
+    "do-not-reply@",
+    "notifications@",
+    "alerts@",
+)
+
+
+def is_automated_system_notice(
+    subject: str,
+    sender_handle: str = "",
+    headers_map: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True for automated SaaS/portal expiry, filing, renewal, or login-alert notices."""
+    subj = (subject or "").strip()
+    sender_c = canonicalize_handle(sender_handle)
+    hdrs = {k.strip().lower(): v.strip().lower() for k, v in (headers_map or {}).items()}
+    is_noreply = sender_c.startswith(_NOREPLY_HANDLE_PREFIXES)
+    if _AUTOMATED_PORTAL_SUBJECT_RE.search(subj) is not None:
+        return True
+    if is_noreply and (
+        subj.lower().startswith(("notice:", "alert:", "security alert:"))
+        or "auto-submitted" in hdrs
+    ) and not any(
+        kw in subj.lower()
+        for kw in ("show cause", "summons", "subpoena", "assessment order", "demand notice")
+    ):
+        return True
+    return False
 
 
 def domain_of(handle: str) -> str:
@@ -123,6 +164,7 @@ def evaluate_header_gate(
     domain_swept = bool(sender_dom) and sender_dom not in PublicWebmailDomains and (
         is_domain_sweep_rule or sender_dom in swept_dom_set
     )
+    is_sys_notice = is_automated_system_notice(env.subject, sender_canon, hdrs)
     is_bulk_sweep = (
         contact_tier == RelationshipTier.BULK_SWEEP
         or domain_swept
@@ -134,7 +176,7 @@ def evaluate_header_gate(
     )
 
     bcc_msg = "BCC confidentiality lock active: Reply-All disabled." if is_bcc else None
-    if not is_vip and is_bulk_sweep:
+    if contact_tier != RelationshipTier.VIP and (is_sys_notice or (not is_vip and is_bulk_sweep)):
         return HeaderGateDecision(
             is_bcc_recipient=is_bcc,
             allow_reply_all=not is_bcc,
@@ -148,7 +190,11 @@ def evaluate_header_gate(
             dek_scope=dek_scope,
             priority_lane=lane,
             ball_in_court=BallInCourt.NONE,
-            gate_reason="STAGE1_BULK_OR_DOMAIN_SWEEP",
+            gate_reason=(
+                "STAGE1_AUTOMATED_SYSTEM_NOTICE"
+                if is_sys_notice
+                else "STAGE1_BULK_OR_DOMAIN_SWEEP"
+            ),
         )
     if not is_vip and is_rfc_auto_responder:
         return HeaderGateDecision(
@@ -184,4 +230,10 @@ def evaluate_header_gate(
 
 
 proc_c01_header_gate = evaluate_header_gate
-__all__ = ["HeaderGateDecision", "domain_of", "evaluate_header_gate", "proc_c01_header_gate"]
+__all__ = [
+    "HeaderGateDecision",
+    "domain_of",
+    "is_automated_system_notice",
+    "evaluate_header_gate",
+    "proc_c01_header_gate",
+]

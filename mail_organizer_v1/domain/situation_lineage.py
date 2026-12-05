@@ -888,6 +888,53 @@ def apply_revocation_checklist_confirmation(
     return replace(situation, status=final_sit_status), tuple(final_commitments)
 
 
+def select_best_faceted_situation_id(
+    candidates: Sequence[SituationRecord],
+    signal: IncomingSituationSignal,
+    *,
+    target_project_id: str | None = None,
+) -> str | None:
+    """Select the matching `(Project, Facet)` situation without merging distinct topic facets."""
+    if not candidates:
+        return None
+    sig_slot = (signal.deliverable_slot_key or "").strip().casefold()
+    best_id: str | None = None
+    best_rank: tuple[int, int, float] = (-1, -1, -1.0)
+    for cand in candidates:
+        if (
+            target_project_id is not None
+            and cand.project_id is not None
+            and cand.project_id != target_project_id
+        ):
+            continue
+        cand_slot = (cand.deliverable_slot_key or "").strip().casefold()
+        # Never collapse two distinct explicit facets (e.g. sow_version vs billable_hours)
+        if (
+            sig_slot
+            and cand_slot
+            and sig_slot != "general_alignment"
+            and cand_slot != "general_alignment"
+            and sig_slot != cand_slot
+        ):
+            continue
+        aff = compute_situation_affinity(cand, signal)
+        same_proj = int(
+            target_project_id is not None and cand.project_id == target_project_id
+        )
+        facet_match = int(bool(sig_slot and cand_slot and sig_slot == cand_slot))
+        if (
+            (same_proj and (facet_match or cand_slot == "general_alignment"))
+            or (aff.same_counterparty and facet_match)
+            or aff.shared_hard_identifiers
+            or aff.total_affinity >= DEFAULT_AFFINITY_MERGE_THRESHOLD
+        ):
+            rank = (same_proj + facet_match, int(aff.same_counterparty), aff.total_affinity)
+            if rank > best_rank:
+                best_rank = rank
+                best_id = cand.situation_id
+    return best_id
+
+
 __all__ = [
     "SPLIT_ENTITY_JACCARD_MAX",
     "CORROBORATION_WINDOW_HOURS",
@@ -905,4 +952,5 @@ __all__ = [
     "proc_d02_evaluate_situation",
     "link_signal_to_best_situation",
     "apply_revocation_checklist_confirmation",
+    "select_best_faceted_situation_id",
 ]

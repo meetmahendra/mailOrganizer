@@ -132,6 +132,7 @@ from mail_organizer_v1.storage.repositories import (
     StaleCardVersionError,
     ThreadAndEventRepo,
     VaultProfileAndConsentRepo,
+    assemble_four_leg_thread_evidence,
     canonicalize_handle,
 )
 from mail_organizer_v1.storage.vault_models import (
@@ -371,10 +372,24 @@ class UserDecisionOrchestrator:
                 if attached_vault_ids is not None
                 else (existing.attached_vault_ids if existing is not None else ())
             )
-            active_atoms = (
-                list(select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id)))
-                if thread.situation_id is not None
-                else []
+            four_leg_ev = assemble_four_leg_thread_evidence(
+                r_session,
+                self._cipher,
+                r_keys,
+                thread_id=thread.thread_id,
+                ram_index=getattr(r_handle, "ram_index", None),
+                self_aliases=self_aliases,
+                clock=self._clock,
+                now_utc=now_utc,
+            )
+            active_atoms = list(
+                four_leg_ev.primary_atoms
+                if four_leg_ev.primary_atoms
+                else (
+                    select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id))
+                    if thread.situation_id is not None
+                    else ()
+                )
             )
             thr_evs_draft = thr_repo.list_thread_events(thread.thread_id)
             inb_evs_draft = [e for e in thr_evs_draft if e.direction.value == "INBOUND"]
@@ -384,6 +399,7 @@ class UserDecisionOrchestrator:
                 else (thr_evs_draft[-1].normalized_text if thr_evs_draft else "")
             )
             existing_draft_id = existing.draft_id if existing is not None else None
+            prior_draft_body = existing.body_text if existing is not None else ""
 
         explicit_owner_name = ""
         if self._tenant_service is not None:
@@ -457,6 +473,7 @@ class UserDecisionOrchestrator:
             inference_port=self._inference_port,
             trusted_context_xml=atoms_ctx_xml,
             inbound_body_context=latest_inbound_txt,
+            previous_body_text=prior_draft_body,
             require_sys2=(
                 self._inference_port is not None
                 and not bool(raw_voice_gist and raw_voice_gist.strip())

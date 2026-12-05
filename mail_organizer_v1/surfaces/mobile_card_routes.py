@@ -1038,9 +1038,15 @@ class MobileCardSurfaceService:
             )
             self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
-            # 1. Check external sent reply drift (`has_external_sent_reply_since`)
+            # 1. Check external sent reply drift (`has_external_sent_reply_since` — EMAIL threads only)
             superseded_external = False
-            if self._mail_port is not None:
+            if (
+                self._mail_port is not None
+                and thread.channel == ChannelKind.EMAIL
+                and not overlay.external_thread_id.startswith(
+                    ("wa:", "call:", "mtg:", "meeting:", "tr_thr:")
+                )
+            ):
                 ext_sent = await self._mail_port.has_external_sent_reply_since(
                     claims.tenant_id,
                     claims.user_id,

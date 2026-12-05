@@ -42,6 +42,7 @@ from mail_organizer_v1.cognition.cold_start_profiler import (
     run_bootstrap_job,
 )
 from mail_organizer_v1.cognition.dormant_hydrator import DormantContactHydrator
+from mail_organizer_v1.cognition.header_gate import is_automated_system_notice
 from mail_organizer_v1.cognition.jev_question_specs import (
     Jev04WaChaseDecision,
     build_jev04_wa_and_chase_guard_specs,
@@ -77,6 +78,7 @@ from mail_organizer_v1.contracts.enums import (
     OAuthHealthStatus,
     Polarity,
     PriorityLane,
+    ProjectStatus,
     QueueJobKind,
     RecipientAction,
     RecipientRole,
@@ -109,6 +111,8 @@ from mail_organizer_v1.contracts.envelopes import (
     VoiceGistPill,
     canonicalize_slot_family_within_situation,
     extract_decimal_safe_questions,
+    extract_topic_slot_facets,
+    format_faceted_situation_title,
 )
 from mail_organizer_v1.contracts.errors import ConnectorCircuitOpenError
 from mail_organizer_v1.contracts.ports import (
@@ -228,6 +232,7 @@ from mail_organizer_v1.storage.repositories import (
     ThreadAndEventRepo,
     ThreadRecord,
     VaultProfileAndConsentRepo,
+    assemble_four_leg_thread_evidence,
     canonicalize_handle,
 )
 from mail_organizer_v1.storage.vault_models import StaffChaseModel
@@ -456,6 +461,7 @@ class AsyncEnrichmentWorker:
         self._auto_synthesized_counts: dict[tuple[str, int], int] = {}
         self._reconciled_users: set[tuple[str, int]] = set()
         self._synthesized_event_ids: set[tuple[str, int, str]] = set()
+        self._thread_synthesis_locks: dict[tuple[str, int, str], asyncio.Lock] = {}
         self._stop_event = asyncio.Event()
         self._jobs_processed = 0
 
@@ -906,6 +912,8 @@ class AsyncEnrichmentWorker:
                 extra_self_aliases=extra_aliases,
                 wa_port=_CachedBootWaPort() if outer_wa is not None else None,
                 wa_zip_bytes=wa_zip_bytes,
+                embedding_port=self._embedding_port,
+                inference_port=self._inference_port,
                 org_port=self._tenant_service,
                 clock=self._clock,
             )
@@ -1984,6 +1992,9 @@ class AsyncEnrichmentWorker:
                         )
                     )
 
+            persisted_dense_vec: tuple[float, ...] | None = (
+                t_repo.get_persisted_embedding_by_external_id(env.external_msg_id)
+            )
             existing_thr = t_repo.get_thread_by_external_id(env.external_thread_id)
             if existing_thr is not None:
                 existing_thread_id = existing_thr.thread_id
@@ -1997,10 +2008,35 @@ class AsyncEnrichmentWorker:
                     )
 
                     ev_existing = id_sess.get(_EvLookupModel, existing_event_id)
-                    if ev_existing is not None and ev_existing.situation_id is not None:
-                        existing_situation_id = ev_existing.situation_id
-                if existing_situation_id is not None:
-                    existing_atoms = a_repo.list_situation_hot_atoms(existing_situation_id)
+                    if ev_existing is not None:
+                        if ev_existing.situation_id is not None:
+                            existing_situation_id = ev_existing.situation_id
+                        if ev_existing.project_id is not None and existing_project_id is None:
+                            existing_project_id = ev_existing.project_id
+                        if persisted_dense_vec is None and ev_existing.dense_embedding_enc is not None:
+                            persisted_dense_vec = t_repo._decode_event(ev_existing).dense_embedding
+
+                four_leg = assemble_four_leg_thread_evidence(
+                    id_sess,
+                    self._cipher,
+                    id_keys,
+                    thread_id=existing_thr.thread_id,
+                    ram_index=getattr(id_handle, "ram_index", None),
+                    query_embedding=persisted_dense_vec,
+                    self_aliases=self_aliases,
+                    clock=self._clock,
+                    now_utc=now_utc,
+                )
+                rrf_hits = list(four_leg.stratified_rrf_hits)
+                existing_atoms = (
+                    list(four_leg.primary_atoms)
+                    if four_leg.primary_atoms
+                    else (
+                        a_repo.list_situation_hot_atoms(existing_situation_id)
+                        if existing_situation_id is not None
+                        else []
+                    )
+                )
                 open_commitments = cm_repo.list_commitments_by_filter(
                     thread_id=existing_thr.thread_id
                 )
@@ -2012,35 +2048,100 @@ class AsyncEnrichmentWorker:
                         existing_atoms = a_repo.list_situation_hot_atoms(p_ev.situation_id)
                         break
 
-            ram_idx = RamHybridSearchIndex(clock=self._clock)
-            try:
-                ram_idx.rebuild_from_vault(id_sess, self._cipher, id_keys, now_utc=now_utc)
-                rrf_hits = ram_idx.search(
-                    f"{env.subject} {authored_clean}"[:240],
-                    anchor_situation_id=existing_situation_id,
-                    anchor_project_id=existing_project_id,
-                    keys=id_keys,
-                    top_k=6,
-                    now_utc=now_utc,
-                )
-            finally:
-                ram_idx.clear_and_zero_ram()
-
-            if existing_situation_id is None and rrf_hits:
-                for hit in rrf_hits:
-                    if hit.situation_id is not None:
-                        existing_atoms = a_repo.list_situation_hot_atoms(hit.situation_id)
-                        if not open_commitments:
-                            open_commitments = cm_repo.list_commitments_by_filter(
-                                situation_id=hit.situation_id
-                            )
-                        break
-
         eff_tier = (
             contact_rec.relationship_tier
             if contact_rec is not None
             else RelationshipTier.UNSCREENED
         )
+
+        # Dense neural embedding (`EmbeddingPort` once per unique non-swept message; reuse persisted vector)
+        skip_embed = (
+            is_domain_sweep
+            or eff_tier == RelationshipTier.BULK_SWEEP
+            or (
+                eff_tier != RelationshipTier.VIP
+                and is_automated_system_notice(env.subject, sender_canon, env.headers_map)
+            )
+        )
+        if persisted_dense_vec is not None:
+            dense_vec: tuple[float, ...] = persisted_dense_vec
+        elif skip_embed:
+            dense_vec = tuple(
+                float(x)
+                for x in deterministic_feature_hash_256d(f"{env.subject}\n{authored_clean}")
+            )
+        else:
+            try:
+                vecs = await self._embedding_port.embed_texts(
+                    [f"{env.subject}\n{authored_clean}"[:800]]
+                )
+                dense_vec = (
+                    tuple(float(v) for v in vecs[0])
+                    if vecs and vecs[0]
+                    else tuple(
+                        float(x)
+                        for x in deterministic_feature_hash_256d(
+                            f"{env.subject}\n{authored_clean}"
+                        )
+                    )
+                )
+            except Exception:
+                dense_vec = tuple(
+                    float(x)
+                    for x in deterministic_feature_hash_256d(f"{env.subject}\n{authored_clean}")
+                )
+
+        if existing_thread_id is None and not skip_embed:
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, uid, write=False
+            ) as sr_handle:
+                sr_sess: Session = sr_handle.session
+                sr_keys: UnlockedVaultKeys = getattr(sr_handle, "keys")
+                sr_a_repo = SemanticAtomAndFactRepo(
+                    sr_sess, self._cipher, sr_keys, clock=self._clock
+                )
+                sr_cm_repo = CommitmentAndOccasionRepo(
+                    sr_sess, self._cipher, sr_keys, clock=self._clock
+                )
+                pooled_idx = getattr(sr_handle, "ram_index", None)
+                ram_idx = (
+                    pooled_idx
+                    if pooled_idx is not None
+                    else RamHybridSearchIndex(clock=self._clock)
+                )
+                try:
+                    if pooled_idx is None:
+                        ram_idx.rebuild_from_vault(
+                            sr_sess, self._cipher, sr_keys, now_utc=now_utc
+                        )
+                    rrf_hits = ram_idx.search(
+                        f"{env.subject} {authored_clean}"[:240],
+                        query_embedding=dense_vec,
+                        query_sparse_terms=sparse_tokens,
+                        anchor_situation_id=existing_situation_id,
+                        anchor_project_id=existing_project_id,
+                        anchor_contact_ids=(
+                            (contact_rec.contact_id,) if contact_rec is not None else ()
+                        ),
+                        keys=sr_keys,
+                        top_k=6,
+                        now_utc=now_utc,
+                    )
+                finally:
+                    if pooled_idx is None:
+                        ram_idx.clear_and_zero_ram()
+
+                if existing_situation_id is None and rrf_hits:
+                    for hit in rrf_hits:
+                        if hit.situation_id is not None:
+                            existing_atoms = sr_a_repo.list_situation_hot_atoms(
+                                hit.situation_id
+                            )
+                            if not open_commitments:
+                                open_commitments = sr_cm_repo.list_commitments_by_filter(
+                                    situation_id=hit.situation_id
+                                )
+                            break
 
         # ── Step E: Tri-Engine Sandwich Cognition (`PROC-C01..C04`) ───────────────
         route_res: TriEngineRouteResult = await self._router.route_envelope(
@@ -2055,27 +2156,13 @@ class AsyncEnrichmentWorker:
             active_atoms=existing_atoms,
             open_commitments=open_commitments,
             rrf_hits=rrf_hits,
+            existing_situation_corroborated=(
+                existing_situation_id is not None
+                and not allow_resynthesize_existing
+                and len(existing_atoms) > 0
+            ),
             now_utc=now_utc,
         )
-
-        # Dense 256d embedding (`EmbeddingPort` / deterministic fallback)
-        try:
-            vecs = await self._embedding_port.embed_texts([f"{env.subject}\n{authored_clean}"[:800]])
-            dense_vec: tuple[float, ...] = (
-                tuple(float(v) for v in vecs[0])
-                if vecs and vecs[0]
-                else tuple(
-                    float(x)
-                    for x in deterministic_feature_hash_256d(
-                        f"{env.subject}\n{authored_clean}"
-                    )
-                )
-            )
-        except Exception:
-            dense_vec = tuple(
-                float(x)
-                for x in deterministic_feature_hash_256d(f"{env.subject}\n{authored_clean}")
-            )
 
         # ── Step F: Domain Graph, Stances, Commitments, Gaps & FSM (`PROC-D01..D09`) ──
         cloud_urls = extract_cloud_drive_urls(authored_clean)
@@ -2801,6 +2888,8 @@ class AsyncEnrichmentWorker:
                     ev_model.situation_id = sit_rec.situation_id
                     if existing_project_id is not None:
                         ev_model.project_id = existing_project_id
+                    if ev_model.dense_embedding_enc is None and not skip_embed:
+                        thr_repo.set_event_embedding(ev_rec.event_id, dense_vec)
             else:
                 ev_rec = thr_repo.append_event(
                     thread_id=thr_rec.thread_id,
@@ -3362,6 +3451,7 @@ class AsyncEnrichmentWorker:
                     style_profiler=style_prof,
                     inference_port=self._inference_port,
                     trusted_context_xml=packed_ctx_xml,
+                    inbound_body_context=authored_clean,
                     require_sys2=True,
                     now_utc=now_utc,
                 )
@@ -3444,6 +3534,11 @@ class AsyncEnrichmentWorker:
                 "sender_asks": list(sender_asks),
                 "tone_flag": tone_flag,
                 "event_occurred_at_utc": env.occurred_at_utc.isoformat(),
+                **(
+                    {"sys2_synthesized_event_id": ev_rec.event_id}
+                    if not route_res.sys2_degraded
+                    else {}
+                ),
             }
             f_thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
@@ -3624,7 +3719,9 @@ class AsyncEnrichmentWorker:
         return tuple(toks)
 
     @staticmethod
-    def _is_automated_notification_subject(subject: str) -> bool:
+    def _is_automated_notification_subject(subject: str, sender_handle: str = "") -> bool:
+        if is_automated_system_notice(subject, sender_handle):
+            return True
         low = (subject or "").lower()
         return any(
             cue in low
@@ -3706,13 +3803,15 @@ class AsyncEnrichmentWorker:
         tenant_id: str,
         user_id: int,
     ) -> int:
-        """Link historical email, meeting, call & per-message WhatsApp turns into consolidated `Situation`s (`0` LLM calls)."""
+        """Link historical email, meeting, call & per-message WhatsApp turns into `(Project, Facet)` `Situation`s (`0` LLM calls)."""
         from mail_organizer_v1.storage.vault_models import (
             ActorStanceModel,
             CommitmentModel,
+            ContactModel,
             InteractionEventModel,
             SemanticAtomModel,
             SituationModel,
+            StagedDraftModel,
             TemporalFactModel,
             ThreadModel,
         )
@@ -3734,13 +3833,16 @@ class AsyncEnrichmentWorker:
             atom_repo = SemanticAtomAndFactRepo(
                 session, self._cipher, keys, clock=self._clock
             )
+            contact_repo = ContactAndIdentityRepo(
+                session, self._cipher, keys, clock=self._clock
+            )
 
             all_threads = thr_repo.list_threads_by_zone()
             if not all_threads:
                 self._reconciled_users.add((clean_tid, uid))
                 return 0
 
-            # 1. Consolidate existing Situations sharing >= 2 initiative tokens into a single canonical Situation
+            # 1. Consolidate existing project-level Situations sharing >= 2 initiative tokens
             initiatives: list[tuple[frozenset[str], SituationRecord]] = []
             duplicate_sit_merges: dict[str, str] = {}
             all_sit_rows = session.scalars(
@@ -3752,11 +3854,17 @@ class AsyncEnrichmentWorker:
                 sit_rec = proj_repo.get_situation(sit_row.situation_id)
                 if sit_rec is None:
                     continue
-                if sit_rec.canonical_title in {"Omnichannel Thread"} or sit_rec.canonical_title.startswith(
-                    "Recorded Call with "
+                low_stitle = sit_rec.canonical_title.strip().lower()
+                if (
+                    sit_rec.canonical_title in {"Omnichannel Thread", "(no subject)"}
+                    or sit_rec.canonical_title.startswith("Recorded Call with ")
+                    or self._is_automated_notification_subject(sit_rec.canonical_title)
+                    or low_stitle.startswith(("alert ", "notice "))
                 ):
                     continue
-                toks = frozenset(self._extract_initiative_tokens(sit_rec.canonical_title))
+                # Strip faceted suffix (` — SOW & Contract Terms`, etc.) when extracting project initiative stem
+                base_title = sit_rec.canonical_title.split(" — ", 1)[0].strip()
+                toks = frozenset(self._extract_initiative_tokens(base_title))
                 if len(toks) < 2:
                     continue
                 existing_idx = next(
@@ -3772,10 +3880,10 @@ class AsyncEnrichmentWorker:
                 else:
                     ex_toks, ex_sit = initiatives[existing_idx]
                     initiatives[existing_idx] = (ex_toks | toks, ex_sit)
-                    if sit_rec.situation_id != ex_sit.situation_id:
+                    # Only pre-merge if not already an intentional faceted child situation (` — `)
+                    if sit_rec.situation_id != ex_sit.situation_id and " — " not in sit_rec.canonical_title:
                         duplicate_sit_merges[sit_rec.situation_id] = ex_sit.situation_id
 
-            # Migrate all child records from fragmented duplicate Situations to their canonical Situation
             for dup_sid, canon_sid in duplicate_sit_merges.items():
                 for t_m in session.scalars(
                     select(ThreadModel).where(ThreadModel.situation_id == dup_sid)
@@ -3807,8 +3915,9 @@ class AsyncEnrichmentWorker:
             # Discover repeated 3-token initiative stems across EMAIL subjects if not yet in initiatives
             stem_groups: dict[tuple[str, ...], list[ThreadRecord]] = {}
             for thr in all_threads:
+                ov_sender = str(thr.overlay_meta.get("sender_handle") or "")
                 if thr.channel != ChannelKind.EMAIL or self._is_automated_notification_subject(
-                    thr.subject
+                    thr.subject, ov_sender
                 ):
                     continue
                 t_toks = self._extract_initiative_tokens(thr.subject)
@@ -3831,9 +3940,33 @@ class AsyncEnrichmentWorker:
                     )
                     initiatives.append((stem_set, new_sit))
 
-            channels_by_sit: dict[str, set[str]] = {
-                s.situation_id: set(s.sources_badge) for _, s in initiatives
-            }
+            # Ensure each canonical initiative has a `mo2_projects` container (`ProjectRecord`)
+            init_projects: dict[str, str] = {}
+            init_clean_titles: dict[str, str] = {}
+            for init_toks, base_sit in initiatives:
+                raw_bt = base_sit.canonical_title.split(" — ", 1)[0].strip()
+                clean_bt = strip_reply_forward_wrappers(raw_bt) or raw_bt
+                clean_bt = re.sub(
+                    r"\s*[-–:]\s*(?:billable\s+effort|milestone\s+fee(?:\s+review)?|sow\s+review|schedule|effort|hours)\s*$",
+                    "",
+                    clean_bt,
+                    flags=re.IGNORECASE,
+                ).strip() or clean_bt
+                init_clean_titles[base_sit.situation_id] = clean_bt
+                if base_sit.project_id:
+                    init_projects[base_sit.situation_id] = base_sit.project_id
+                else:
+                    p_rec = proj_repo.upsert_project(
+                        project_name=clean_bt,
+                        dek_scope=base_sit.dek_scope,
+                        status=ProjectStatus.ACTIVE,
+                        memory_tier=MemoryTier.HOT_ACTIVE,
+                        now_utc=now_utc,
+                    )
+                    init_projects[base_sit.situation_id] = p_rec.project_id
+                    base_sit_row = session.get(SituationModel, base_sit.situation_id)
+                    if base_sit_row is not None:
+                        base_sit_row.project_id = p_rec.project_id
 
             def _match_best_initiative(doc_toks: frozenset[str], *, min_overlap: int = 2) -> SituationRecord | None:
                 if not doc_toks:
@@ -3855,59 +3988,214 @@ class AsyncEnrichmentWorker:
                     return best_s
                 return None
 
-            # 2. Match threads + disentangle 1:1 WhatsApp chats PER EVENT (`PROC-N03`) + clean ACTION_QUEUE hygiene
+            # Pre-scan EMAIL threads per initiative to detect multi-facet projects (`>= 2` explicit facets)
+            inbound_email_facets_by_init: dict[str, list[str]] = {}
+            org_domains_by_init_facet: dict[tuple[str, str], set[str]] = {}
+            contact_ids_by_init_facet: dict[tuple[str, str], set[str]] = {}
+
+            decoded_threads: list[tuple[ThreadModel, ThreadRecord, list[Any]]] = []
             for thr_row in session.scalars(select(ThreadModel)).all():
                 if thr_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
                     continue
                 thr = thr_repo._decode_thread(thr_row)
                 evs = thr_repo.list_thread_events(thr.thread_id)
+                decoded_threads.append((thr_row, thr, evs))
 
-                # Hygiene: automated notifications & owner-last-sent threads belong out of ACTION_QUEUE
-                if thr.channel == ChannelKind.EMAIL and thr_row.ui_zone == UiZone.ACTION_QUEUE.value:
-                    if self._is_automated_notification_subject(thr.subject):
+                # Hygiene 1: Automated system notices (`Zoho`, `E-Way Bill`, `GSTR-*`, etc.) -> AUTO_SWEPT
+                ev_sender_h = ""
+                if evs and evs[-1].sender_contact_id:
+                    sc_rec = contact_repo.get_by_id(evs[-1].sender_contact_id)
+                    if sc_rec is not None:
+                        ev_sender_h = sc_rec.primary_handle
+                if not ev_sender_h:
+                    ev_sender_h = str(thr.overlay_meta.get("sender_handle") or "")
+                if thr.channel == ChannelKind.EMAIL and self._is_automated_notification_subject(
+                    thr.subject, ev_sender_h
+                ):
+                    if thr_row.ui_zone == UiZone.ACTION_QUEUE.value:
                         thr_row.ui_zone = UiZone.AUTO_SWEPT.value
                         thr_row.workflow_state = ThreadWorkflowState.SWEPT.value
-                        continue
-                    if evs and evs[-1].direction == EventDirection.OUTBOUND:
-                        from mail_organizer_v1.storage.vault_models import StagedDraftModel
-
-                        has_active_draft = (
-                            session.scalar(
-                                select(StagedDraftModel.draft_id)
-                                .where(
-                                    StagedDraftModel.thread_id == thr.thread_id,
-                                    StagedDraftModel.status.in_(
-                                        (DraftStatus.STAGED.value, DraftStatus.UNDO_HOLD.value)
-                                    ),
-                                )
-                                .limit(1)
-                            )
-                            is not None
-                        )
-                        if not has_active_draft:
-                            thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
-                            thr_row.workflow_state = ThreadWorkflowState.SENT_WAITING_THEM.value
-                            thr_row.ball_in_court = BallInCourt.COUNTERPARTY.value
-
-                if not initiatives:
+                        thr_row.ball_in_court = BallInCourt.NONE.value
                     continue
 
-                # 1:1 WhatsApp chats carry multiple projects across time -> bind per message / short burst!
+                # Hygiene 2: Owner-last-sent EMAIL threads without active staged draft -> BRIEFING_WAITING
+                if (
+                    thr.channel == ChannelKind.EMAIL
+                    and thr_row.ui_zone == UiZone.ACTION_QUEUE.value
+                    and evs
+                    and evs[-1].direction == EventDirection.OUTBOUND
+                ):
+                    has_active_draft = (
+                        session.scalar(
+                            select(StagedDraftModel.draft_id)
+                            .where(
+                                StagedDraftModel.thread_id == thr.thread_id,
+                                StagedDraftModel.status.in_(
+                                    (DraftStatus.STAGED.value, DraftStatus.UNDO_HOLD.value)
+                                ),
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                    if not has_active_draft:
+                        thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
+                        thr_row.workflow_state = ThreadWorkflowState.SENT_WAITING_THEM.value
+                        thr_row.ball_in_court = BallInCourt.COUNTERPARTY.value
+
+                # Hygiene 3: Standalone Call / Meeting / WA transcripts without open staff chase -> BRIEFING_WAITING
+                if (
+                    thr.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO, ChannelKind.WHATSAPP, ChannelKind.WHATSAPP_ZIP}
+                    and thr_row.ui_zone == UiZone.ACTION_QUEUE.value
+                    and thr.pre_t0_bucket is None
+                ):
+                    has_open_chase = (
+                        session.scalar(
+                            select(StaffChaseModel.chase_id)
+                            .where(
+                                StaffChaseModel.thread_id == thr.thread_id,
+                                StaffChaseModel.status.in_(
+                                    (
+                                        StaffChaseStatus.STAGED_AWAITING_TAP.value,
+                                        StaffChaseStatus.PENDING_REPLY.value,
+                                        StaffChaseStatus.AMOUNT_MISMATCH_HOLD.value,
+                                        StaffChaseStatus.AMBIGUOUS_DISAMBIG.value,
+                                    )
+                                ),
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                    if not has_open_chase:
+                        thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
+                        thr_row.ball_in_court = BallInCourt.NONE.value
+
+                if thr.channel == ChannelKind.EMAIL and evs:
+                    comb_e = thr.subject + " " + " ".join(e.normalized_text[:400] for e in evs[-2:])
+                    matched_init = _match_best_initiative(
+                        frozenset(self._extract_initiative_tokens(comb_e)), min_overlap=2
+                    )
+                    if matched_init is not None:
+                        p_facet = extract_topic_slot_facets(
+                            thr.subject,
+                            evs[-1].normalized_text,
+                        )[0]
+                        if any(e.direction == EventDirection.INBOUND for e in evs) and p_facet != "general_alignment":
+                            flist = inbound_email_facets_by_init.setdefault(matched_init.situation_id, [])
+                            if p_facet not in flist:
+                                flist.append(p_facet)
+                        for e in evs:
+                            if e.sender_contact_id:
+                                contact_ids_by_init_facet.setdefault(
+                                    (matched_init.situation_id, p_facet), set()
+                                ).add(e.sender_contact_id)
+                                cm_obj = session.get(ContactModel, e.sender_contact_id)
+                                if cm_obj is not None and cm_obj.org_domain_hmac:
+                                    org_domains_by_init_facet.setdefault(
+                                        (matched_init.situation_id, p_facet), set()
+                                    ).add(cm_obj.org_domain_hmac)
+
+            # Build `(init_sid, facet) -> target_sit_id` map (splits ONLY when >= 2 explicit inbound EMAIL facets exist)
+            faceted_sit_map: dict[tuple[str, str], SituationRecord] = {}
+            all_managed_sits: dict[str, SituationRecord] = {s.situation_id: s for _, s in initiatives}
+            for _, base_sit in initiatives:
+                b_sid = base_sit.situation_id
+                proj_id = init_projects[b_sid]
+                proj_title = init_clean_titles[b_sid]
+                exp_facets = inbound_email_facets_by_init.get(b_sid, [])
+                if len(exp_facets) < 2:
+                    # Single-facet or single-situation project: keep canonical Situation intact!
+                    faceted_sit_map[(b_sid, "general_alignment")] = base_sit
+                    for f_only in exp_facets:
+                        faceted_sit_map[(b_sid, f_only)] = base_sit
+                else:
+                    # Multi-facet project: reuse `base_sit` for the first facet, create clean sibling Situations for other facets
+                    existing_proj_sits = [
+                        proj_repo.get_situation(sr.situation_id)
+                        for sr in session.scalars(
+                            select(SituationModel).where(SituationModel.project_id == proj_id)
+                        ).all()
+                    ]
+                    valid_proj_sits = [ps for ps in existing_proj_sits if ps is not None]
+                    for idx_f, facet_key in enumerate(exp_facets):
+                        target_title = format_faceted_situation_title(proj_title, facet_key)
+                        found_f_sit = next(
+                            (
+                                ps
+                                for ps in valid_proj_sits
+                                if facet_key in ps.anchor_entities
+                                or ps.canonical_title.casefold() == target_title.casefold()
+                            ),
+                            None,
+                        )
+                        if found_f_sit is None and idx_f == 0:
+                            found_f_sit = proj_repo.create_or_update_situation(
+                                canonical_title=target_title,
+                                dek_scope=base_sit.dek_scope,
+                                status=base_sit.status,
+                                project_id=proj_id,
+                                anchor_entities=(*base_sit.anchor_entities, facet_key),
+                                indep_corroboration_count=base_sit.indep_corroboration_count,
+                                sources_badge=base_sit.sources_badge,
+                                situation_id=b_sid,
+                                last_activity_utc=now_utc,
+                            )
+                        elif found_f_sit is None:
+                            found_f_sit = proj_repo.create_or_update_situation(
+                                canonical_title=target_title,
+                                dek_scope=base_sit.dek_scope,
+                                status=SituationStatus.ACTIVE,
+                                project_id=proj_id,
+                                anchor_entities=(facet_key,),
+                                indep_corroboration_count=1,
+                                sources_badge=(ChannelKind.EMAIL.value,),
+                                last_activity_utc=now_utc,
+                            )
+                        faceted_sit_map[(b_sid, facet_key)] = found_f_sit
+                        all_managed_sits[found_f_sit.situation_id] = found_f_sit
+                    faceted_sit_map[(b_sid, "general_alignment")] = faceted_sit_map[(b_sid, exp_facets[0])]
+
+            def _resolve_faceted_sit(base_sit: SituationRecord, facet_key: str) -> SituationRecord:
+                return (
+                    faceted_sit_map.get((base_sit.situation_id, facet_key))
+                    or faceted_sit_map.get((base_sit.situation_id, "general_alignment"))
+                    or base_sit
+                )
+
+            channels_by_sit: dict[str, set[str]] = {
+                sid_k: set(s_obj.sources_badge) for sid_k, s_obj in all_managed_sits.items()
+            }
+
+            # 2. Bind threads, disentangle 1:1 WhatsApp per message, and link client-org Calls/Meetings
+            for thr_row, thr, evs in decoded_threads:
+                if not initiatives or thr_row.ui_zone == UiZone.AUTO_SWEPT.value:
+                    continue
+
                 if thr.channel in {ChannelKind.WHATSAPP, ChannelKind.WHATSAPP_ZIP}:
                     prev_ev_sit: SituationRecord | None = None
+                    prev_ev_proj: str | None = None
                     prev_ev_ts: datetime | None = None
                     last_wa_sit: SituationRecord | None = None
+                    last_wa_proj: str | None = None
                     for ev in evs:
                         ev_toks = frozenset(self._extract_initiative_tokens(ev.normalized_text))
-                        matched_ev_sit = _match_best_initiative(ev_toks, min_overlap=1)
-                        if (
-                            matched_ev_sit is None
-                            and len(ev_toks) <= 1
+                        base_init = _match_best_initiative(ev_toks, min_overlap=1)
+                        matched_ev_sit: SituationRecord | None = None
+                        matched_ev_proj: str | None = None
+                        if base_init is not None:
+                            ev_facet = extract_topic_slot_facets("", ev.normalized_text)[0]
+                            matched_ev_sit = _resolve_faceted_sit(base_init, ev_facet)
+                            matched_ev_proj = init_projects.get(base_init.situation_id)
+                        elif (
+                            len(ev_toks) <= 1
                             and prev_ev_sit is not None
                             and prev_ev_ts is not None
                             and abs((ev.occurred_at_utc - prev_ev_ts).total_seconds()) <= 600.0
                         ):
                             matched_ev_sit = prev_ev_sit
+                            matched_ev_proj = prev_ev_proj
+
                         ev_db_row = session.get(InteractionEventModel, ev.event_id)
                         if ev_db_row is not None:
                             target_ev_sid = (
@@ -3916,59 +4204,78 @@ class AsyncEnrichmentWorker:
                             if ev_db_row.situation_id != target_ev_sid:
                                 ev_db_row.situation_id = target_ev_sid
                                 linked_count += 1
+                            if matched_ev_proj is not None:
+                                ev_db_row.project_id = matched_ev_proj
                         if matched_ev_sit is not None:
                             channels_by_sit.setdefault(matched_ev_sit.situation_id, set()).add(
                                 thr.channel.value
                             )
                             prev_ev_sit = matched_ev_sit
+                            prev_ev_proj = matched_ev_proj
                             prev_ev_ts = ev.occurred_at_utc
                             last_wa_sit = matched_ev_sit
+                            last_wa_proj = matched_ev_proj
                     if last_wa_sit is not None:
                         thr_row.situation_id = last_wa_sit.situation_id
-                    if (
-                        thr_row.ui_zone == UiZone.ACTION_QUEUE.value
-                        and thr_row.workflow_state
-                        == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS.value
-                    ):
-                        thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
-                    continue
-
-                if thr.channel == ChannelKind.EMAIL and self._is_automated_notification_subject(
-                    thr.subject
-                ):
+                    if last_wa_proj is not None:
+                        thr_row.project_id = last_wa_proj
                     continue
 
                 combined_text = thr.subject + " " + " ".join(
                     (e.recap_highlights or e.normalized_text)[:500] for e in evs[-4:]
                 )
                 doc_toks = frozenset(self._extract_initiative_tokens(combined_text))
-                best_sit = _match_best_initiative(doc_toks, min_overlap=2)
-                if best_sit is None:
+                matched_base_sit: SituationRecord | None = _match_best_initiative(doc_toks, min_overlap=2)
+                doc_facet = extract_topic_slot_facets(
+                    thr.subject,
+                    " ".join((e.recap_highlights or e.normalized_text)[:500] for e in evs[-2:]),
+                )[0]
+
+                # Fallback for Calls/Meetings whose title omitted project words (e.g. "Recorded Call with Hannah Lindqvist")
+                if matched_base_sit is None and thr.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO} and evs:
+                    caller_cid = evs[-1].sender_contact_id
+                    caller_org = None
+                    if caller_cid:
+                        c_m = session.get(ContactModel, caller_cid)
+                        if c_m is not None:
+                            caller_org = c_m.org_domain_hmac
+                    cand_inits: list[SituationRecord] = []
+                    for _, i_sit in initiatives:
+                        i_sid = i_sit.situation_id
+                        # Exact contact + facet match (highest precision: e.g. Hannah + sow_version)
+                        if caller_cid and caller_cid in contact_ids_by_init_facet.get((i_sid, doc_facet), set()):
+                            cand_inits.append(i_sit)
+                    if not cand_inits and caller_org:
+                        for _, i_sit in initiatives:
+                            if caller_org in org_domains_by_init_facet.get((i_sit.situation_id, doc_facet), set()):
+                                cand_inits.append(i_sit)
+                    if len(cand_inits) == 1:
+                        matched_base_sit = cand_inits[0]
+
+                if matched_base_sit is None:
                     continue
 
+                best_sit = _resolve_faceted_sit(matched_base_sit, doc_facet)
+                target_proj_id = init_projects.get(matched_base_sit.situation_id)
                 channels_by_sit.setdefault(best_sit.situation_id, set()).add(
                     thr.channel.value
                 )
-                if thr_row.situation_id != best_sit.situation_id:
+                if thr_row.situation_id != best_sit.situation_id or thr_row.project_id != target_proj_id:
                     thr_row.situation_id = best_sit.situation_id
-                    if thr_row.project_id is None and best_sit.project_id is not None:
-                        thr_row.project_id = best_sit.project_id
-                    if (
-                        thr.channel != ChannelKind.EMAIL
-                        and thr_row.ui_zone == UiZone.ACTION_QUEUE.value
-                        and thr_row.workflow_state
-                        == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS.value
-                    ):
-                        thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
+                    if target_proj_id is not None:
+                        thr_row.project_id = target_proj_id
                     linked_count += 1
                 for ev in evs:
                     ev_link_row = session.get(InteractionEventModel, ev.event_id)
-                    if ev_link_row is not None and ev_link_row.situation_id != best_sit.situation_id:
+                    if ev_link_row is not None:
                         ev_link_row.situation_id = best_sit.situation_id
+                        if target_proj_id is not None:
+                            ev_link_row.project_id = target_proj_id
 
             session.flush()
 
-            # 3. Attach/close orphaned `boot:*` atoms & reconcile co-active stale slot atoms per Situation
+            # 3. Route SemanticAtomModel & CommitmentModel to `(Project, AtomFacet)` & close stale co-active slot atoms
+            proj_to_init_sid = {v_pid: k_sid for k_sid, v_pid in init_projects.items()}
             active_atom_rows = session.scalars(
                 select(SemanticAtomModel).where(SemanticAtomModel.valid_until_utc.is_(None))
             ).all()
@@ -3976,24 +4283,34 @@ class AsyncEnrichmentWorker:
             for a_row in active_atom_rows:
                 if a_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
                     continue
-                src_ev = session.get(InteractionEventModel, a_row.source_event_id)
-                if (
-                    src_ev is not None
-                    and src_ev.situation_id is not None
-                    and src_ev.situation_id != a_row.situation_id
-                ):
-                    a_row.situation_id = src_ev.situation_id
-                    session.execute(
-                        update(CommitmentModel)
-                        .where(CommitmentModel.atom_id == a_row.atom_id)
-                        .values(situation_id=src_ev.situation_id)
-                    )
                 a_dto = atom_repo._decode_atom(a_row)
                 if a_dto.entity_slot_key.startswith("boot:"):
-                    # Bootstrap commitment shadow slots are tracked in mo2_commitments, not fact slots
                     a_row.valid_until_utc = a_row.valid_from_utc
                     a_row.expired_at_utc = a_row.valid_from_utc
                     continue
+                src_ev = session.get(InteractionEventModel, a_row.source_event_id)
+                if src_ev is not None:
+                    eff_pid = src_ev.project_id or a_row.project_id
+                    if eff_pid is not None and a_row.project_id != eff_pid:
+                        a_row.project_id = eff_pid
+                    target_atom_sid = src_ev.situation_id
+                    # Multi-topic meetings/calls: route each extracted atom to its own facet Situation!
+                    if eff_pid is not None and eff_pid in proj_to_init_sid:
+                        init_sid_for_atom = proj_to_init_sid[eff_pid]
+                        atom_facet = extract_topic_slot_facets(
+                            a_dto.entity_slot_key.replace("_", " ").replace(".", " "),
+                            f"{a_dto.rev_current_value} {a_dto.evidence_quote_span}",
+                        )[0]
+                        base_for_atom = all_managed_sits.get(init_sid_for_atom)
+                        if base_for_atom is not None and atom_facet != "general_alignment":
+                            target_atom_sid = _resolve_faceted_sit(base_for_atom, atom_facet).situation_id
+                    if target_atom_sid is not None and target_atom_sid != a_row.situation_id:
+                        a_row.situation_id = target_atom_sid
+                        session.execute(
+                            update(CommitmentModel)
+                            .where(CommitmentModel.atom_id == a_row.atom_id)
+                            .values(situation_id=target_atom_sid, project_id=eff_pid)
+                        )
                 if a_row.situation_id and not a_dto.entity_slot_key.startswith("cmt_slot:"):
                     fam_key = canonicalize_slot_family_within_situation(a_dto.entity_slot_key)
                     atoms_by_sit_slot.setdefault((a_row.situation_id, fam_key), []).append(
@@ -4029,10 +4346,50 @@ class AsyncEnrichmentWorker:
                             r_other.valid_until_utc = close_iso
                             r_other.expired_at_utc = close_iso
 
-            # 4. Update multi-channel sources_badge on each canonical Situation
-            for _, sit_rec in initiatives:
-                merged_ch = tuple(sorted(channels_by_sit.get(sit_rec.situation_id, set())))
-                if set(merged_ch) != set(sit_rec.sources_badge):
+            # 4. Deduplicate stacked/paraphrased `mo2_actor_stances` per `(situation_id, actor, provenance, second_utc)`
+            all_stance_rows = session.scalars(
+                select(ActorStanceModel).order_by(
+                    ActorStanceModel.situation_id.asc(),
+                    ActorStanceModel.asserted_at_utc.asc(),
+                    ActorStanceModel.stance_id.asc(),
+                )
+            ).all()
+            seen_stance_ts: dict[tuple[str, str, str, str], ActorStanceModel] = {}
+            seen_stance_norm: set[tuple[str, str, str, str]] = set()
+            for st_row in all_stance_rows:
+                sit_parent = session.get(SituationModel, st_row.situation_id)
+                if sit_parent is None:
+                    continue
+                st_scope = DekScope(sit_parent.dek_scope)
+                if st_scope == DekScope.PERSONAL and keys.dek_personal is None:
+                    continue
+                dec_st = proj_repo._decode_stance(st_row, st_scope)
+                st_norm = " ".join(dec_st.stance_summary.split()).casefold()
+                norm_k = (st_row.situation_id, st_row.actor_contact_id or "", st_row.provenance, st_norm)
+                ts_k: tuple[str, str, str, str] | None = (
+                    (
+                        st_row.situation_id,
+                        st_row.actor_contact_id,
+                        st_row.provenance,
+                        st_row.asserted_at_utc,
+                    )
+                    if st_row.actor_contact_id and st_row.provenance == StanceProvenance.DIRECT.value
+                    else None
+                )
+                if norm_k in seen_stance_norm or (ts_k is not None and ts_k in seen_stance_ts):
+                    keeper = seen_stance_ts.get(ts_k) if ts_k is not None else None
+                    if keeper is not None and bool(st_row.authority_verified) and not bool(keeper.authority_verified):
+                        keeper.authority_verified = 1
+                    session.delete(st_row)
+                    continue
+                seen_stance_norm.add(norm_k)
+                if ts_k is not None:
+                    seen_stance_ts[ts_k] = st_row
+
+            # 5. Update multi-channel `sources_badge` on each managed Situation
+            for m_sid, sit_rec in all_managed_sits.items():
+                merged_ch = tuple(sorted(channels_by_sit.get(m_sid, set())))
+                if merged_ch and set(merged_ch) != set(sit_rec.sources_badge):
                     proj_repo.create_or_update_situation(
                         canonical_title=sit_rec.canonical_title,
                         dek_scope=sit_rec.dek_scope,
@@ -4163,103 +4520,45 @@ class AsyncEnrichmentWorker:
         user_id: int,
         thread_id: str,
     ) -> bool:
-        """Synthesize up to `6` unsynthesized `G2`/`G3` omnichannel events in `situation_id` FIRST, then `thread_id`."""
-        from mail_organizer_v1.storage.vault_models import (
-            InteractionEventModel,
-            SemanticAtomModel,
-        )
-
+        """Synthesize an unsynthesized thread at most ONCE under a per-thread lock, packing 4-leg context in 1 call."""
         clean_tid = tenant_id.strip()
         uid = int(user_id)
-        if (clean_tid, uid) not in self._reconciled_users:
-            await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
+        lock_key = (clean_tid, uid, thread_id)
+        lock = self._thread_synthesis_locks.setdefault(lock_key, asyncio.Lock())
 
-        need_target = False
-        unsynthesized_omni_ev_ids: list[str] = []
-        async with self._vault_pool.acquire_user_session(
-            clean_tid, uid, write=False
-        ) as r_h:
-            r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
-            t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
-            thr = t_repo.get_thread_by_id(thread_id)
-            if thr is None:
-                return False
-            need_target = (
-                thr.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
-            )
-            if thr.situation_id is not None:
-                from mail_organizer_v1.storage.vault_models import ThreadModel
+        async with lock:
+            if (clean_tid, uid) not in self._reconciled_users:
+                await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
 
-                synthesized_ev_ids = set(
-                    r_h.session.scalars(
-                        select(SemanticAtomModel.source_event_id).where(
-                            SemanticAtomModel.situation_id == thr.situation_id
-                        )
-                    ).all()
+            need_target = False
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, uid, write=False
+            ) as r_h:
+                r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
+                t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
+                thr = t_repo.get_thread_by_id(thread_id)
+                if thr is None:
+                    return False
+                evs = t_repo.list_thread_events(thread_id)
+                if not evs:
+                    return False
+                inb_evs = [e for e in evs if e.direction == EventDirection.INBOUND]
+                latest_ev_id = (inb_evs[-1] if inb_evs else evs[-1]).event_id
+                synthesized_marker = str(thr.overlay_meta.get("sys2_synthesized_event_id") or "")
+                need_target = (
+                    thr.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                    and synthesized_marker != latest_ev_id
                 )
-                omni_ev_rows = r_h.session.scalars(
-                    select(InteractionEventModel)
-                    .where(
-                        InteractionEventModel.situation_id == thr.situation_id,
-                        InteractionEventModel.channel != ChannelKind.EMAIL.value,
-                        InteractionEventModel.direction == EventDirection.INBOUND.value,
-                    )
-                    .order_by(InteractionEventModel.occurred_at_utc.asc())
-                ).all()
-                for ev_r in omni_ev_rows:
-                    if (
-                        ev_r.event_id in synthesized_ev_ids
-                        or (clean_tid, uid, ev_r.event_id) in self._synthesized_event_ids
-                    ):
-                        continue
-                    parent_m = r_h.session.get(ThreadModel, ev_r.thread_id)
-                    parent_pending = (
-                        parent_m is not None
-                        and parent_m.workflow_state
-                        == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS.value
-                    )
-                    is_multi_msg_wa = False
-                    if (
-                        not parent_pending
-                        and ev_r.channel in (ChannelKind.WHATSAPP.value, ChannelKind.WHATSAPP_ZIP.value)
-                    ):
-                        sib_count = len(
-                            r_h.session.scalars(
-                                select(InteractionEventModel.event_id).where(
-                                    InteractionEventModel.thread_id == ev_r.thread_id
-                                )
-                            ).all()
-                        )
-                        is_multi_msg_wa = sib_count > 1
-                    if not (parent_pending or is_multi_msg_wa):
-                        continue
-                    ev_dec = t_repo._decode_event(ev_r)
-                    if len((ev_dec.recap_highlights or ev_dec.normalized_text).strip()) >= 16:
-                        unsynthesized_omni_ev_ids.append(ev_r.event_id)
-                unsynthesized_omni_ev_ids = unsynthesized_omni_ev_ids[-6:]
 
-        if not need_target and not unsynthesized_omni_ev_ids:
-            return False
-
-        any_omni_ok = False
-        for omni_ev_id in unsynthesized_omni_ev_ids:
-            ok_sib = await self._resynthesize_event_from_vault(
-                clean_tid, uid, omni_ev_id
-            )
-            if not ok_sib:
+            if not need_target:
                 return False
-            self._synthesized_event_ids.add((clean_tid, uid, omni_ev_id))
-            any_omni_ok = True
 
-        if any_omni_ok:
-            # Re-reconcile co-active slot truth after newly extracted sibling WA/Call atoms!
-            await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
-
-        if need_target:
-            return await self._resynthesize_single_thread_from_vault(
+            ok = await self._resynthesize_single_thread_from_vault(
                 clean_tid, uid, thread_id
             )
-        return any_omni_ok
+            if ok:
+                await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
+            return ok
 
     async def sweep_capped_pending_synthesis_for_user(
         self,
@@ -4296,14 +4595,29 @@ class AsyncEnrichmentWorker:
                 and not self._is_automated_notification_subject(t.subject)
             ]
 
-            # Prioritize newest threads linked to multi-channel Situations first!
+            # Prioritize newest threads linked to multi-channel Projects / Situations first!
+            from mail_organizer_v1.storage.vault_models import ThreadModel as _SweepThrModel
+
+            project_channels: dict[str, set[str]] = {}
+            for p_id_val, ch_val in r_h.session.execute(
+                select(_SweepThrModel.project_id, _SweepThrModel.channel).where(
+                    _SweepThrModel.project_id.is_not(None)
+                )
+            ).all():
+                if p_id_val is not None:
+                    project_channels.setdefault(str(p_id_val), set()).add(str(ch_val))
+
             scored: list[tuple[int, datetime, str]] = []
             for t in aq_threads:
                 multi_score = 0
+                if t.project_id is not None:
+                    p_chs = project_channels.get(t.project_id, set())
+                    if len(p_chs) > 1:
+                        multi_score = len(p_chs)
                 if t.situation_id is not None:
                     sit = p_repo.get_situation(t.situation_id)
                     if sit is not None and len(sit.sources_badge) > 1:
-                        multi_score = len(sit.sources_badge)
+                        multi_score = max(multi_score, len(sit.sources_badge))
                 scored.append((multi_score, t.updated_at_utc, t.thread_id))
             scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
             candidate_ids = [tid for _, _, tid in scored[:remaining]]

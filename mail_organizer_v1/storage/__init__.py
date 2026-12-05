@@ -41,6 +41,7 @@ from mail_organizer_v1.storage.repositories import (
     DraftAndChaseRepo,
     EffectiveTeamMemberRecord,
     ExternalLinkRecord,
+    FourLegThreadEvidence,
     InteractionEventRecord,
     OccasionEventRecord,
     ProjectAndSituationRepo,
@@ -56,6 +57,7 @@ from mail_organizer_v1.storage.repositories import (
     UserConnectorAccountRecord,
     VaultProfileAndConsentRepo,
     VaultUserProfileRecord,
+    assemble_four_leg_thread_evidence,
     canonicalize_handle,
 )
 from mail_organizer_v1.storage.tenant_models import (
@@ -192,4 +194,6 @@ __all__ = [
     "CommitmentAndOccasionRepo",
     "AttachmentAndExtLinkRepo",
     "DraftAndChaseRepo",
+    "FourLegThreadEvidence",
+    "assemble_four_leg_thread_evidence",
 ]

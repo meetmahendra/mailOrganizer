@@ -98,6 +98,7 @@ from mail_organizer_v1.contracts.envelopes import (
     VoiceGistPill,
     dedup_repeated_text_block,
     extract_decimal_safe_questions,
+    extract_topic_slot_facets,
     humanize_slot_label,
     parse_atom_citation_meta,
     select_winning_active_atoms,
@@ -148,6 +149,7 @@ from mail_organizer_v1.storage.repositories import (
     SemanticAtomAndFactRepo,
     ThreadAndEventRepo,
     VaultProfileAndConsentRepo,
+    assemble_four_leg_thread_evidence,
     canonicalize_handle,
 )
 from mail_organizer_v1.storage.tenant_models import (
@@ -811,7 +813,10 @@ class DesktopAndAdminSurfaceService:
         active_state: dict[str, Any] | None = None
         stances_list: list[dict[str, Any]] = []
         events_list: list[dict[str, Any]] = []
+        thread_events_list: list[dict[str, Any]] = []
+        corroborating_events_list: list[dict[str, Any]] = []
         atoms_list: list[dict[str, Any]] = []
+        related_project_atoms_list: list[dict[str, Any]] = []
         cnt_rev_rows_view: list[dict[str, Any]] = []
         commitments_list: list[dict[str, Any]] = []
         attachments_list: list[dict[str, Any]] = []
@@ -897,12 +902,17 @@ class DesktopAndAdminSurfaceService:
                             overlay,
                         )
 
-                    raw_events = thr_repo.list_situation_events(
-                        card_vm.situation_id,
-                        fallback_thread_id=active_tid,
+                    four_leg = assemble_four_leg_thread_evidence(
+                        session,
+                        self._cipher,
+                        keys,
+                        thread_id=active_tid,
+                        self_aliases=self_aliases,
+                        clock=self._clock,
                     )
                     channel_by_actor_cid: dict[str, str] = {}
-                    for ev in raw_events:
+
+                    def _format_event_vm(ev: Any) -> dict[str, Any]:
                         if ev.sender_contact_id:
                             channel_by_actor_cid[ev.sender_contact_id] = ev.channel.value
                         if ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}:
@@ -915,13 +925,36 @@ class DesktopAndAdminSurfaceService:
                         disp_txt = dedup_repeated_text_block(
                             (ev.recap_highlights or ev.normalized_text or ev.raw_body or "").strip()
                         )
-                        ev_dict = ev.model_dump(mode="json")
+                        ev_dict: dict[str, Any] = ev.model_dump(mode="json")
                         ev_dict["speaker_name"] = spk_name
                         ev_dict["speaker_tier"] = spk_tier
                         ev_dict["occurred_short"] = ev.occurred_at_utc.strftime("%b %d, %H:%M UTC")
                         ev_dict["display_text"] = disp_txt
                         ev_dict["is_current_thread"] = ev.thread_id == active_tid
-                        events_list.append(ev_dict)
+                        return ev_dict
+
+                    for ev_own in four_leg.thread_events:
+                        thread_events_list.append(_format_event_vm(ev_own))
+                    for ev_cor in four_leg.corroborating_events:
+                        corroborating_events_list.append(_format_event_vm(ev_cor))
+                    for ev_all in four_leg.all_scoped_events:
+                        events_list.append(_format_event_vm(ev_all))
+
+                    def _format_atom_vm(at: Any) -> dict[str, Any]:
+                        at_dict: dict[str, Any] = at.model_dump(mode="json")
+                        c_meta = parse_atom_citation_meta(at.citation_prose_atom)
+                        at_dict["human_label"] = humanize_slot_label(at.entity_slot_key)
+                        at_dict["source_channel"] = c_meta["channel"] or "VAULT"
+                        at_dict["source_date"] = (
+                            c_meta["date"] or at.valid_from_utc.date().isoformat()
+                        )
+                        at_dict["source_speaker"] = c_meta["speaker"] or "Verified"
+                        return at_dict
+
+                    for p_at in four_leg.primary_atoms:
+                        atoms_list.append(_format_atom_vm(p_at))
+                    for r_at in four_leg.related_project_atoms:
+                        related_project_atoms_list.append(_format_atom_vm(r_at))
 
                     if card_vm.situation_id is not None:
                         raw_stances = proj_repo.list_chronological_stances(card_vm.situation_id)
@@ -930,6 +963,9 @@ class DesktopAndAdminSurfaceService:
                             for st in raw_stances
                             if st.provenance.value == "DIRECT"
                         ]
+                        seen_stance_keys: set[tuple[str, str, str]] = set()
+                        seen_stance_norms: set[tuple[str, str]] = set()
+                        is_gen_facet = "general_alignment" in four_leg.target_facets
                         for st in raw_stances:
                             st_norm = " ".join(st.stance_summary.split()).casefold()
                             if (
@@ -938,6 +974,27 @@ class DesktopAndAdminSurfaceService:
                                 and any(st_norm in dn or dn in st_norm for dn in direct_norms)
                             ):
                                 continue
+                            st_ts_key: tuple[str, str, str] | None = (
+                                (
+                                    st.actor_contact_id,
+                                    st.provenance.value,
+                                    st.asserted_at_utc.isoformat(),
+                                )
+                                if st.actor_contact_id and st.provenance.value == "DIRECT"
+                                else None
+                            )
+                            st_text_key = (st.actor_contact_id or "", st_norm)
+                            if (st_ts_key is not None and st_ts_key in seen_stance_keys) or st_text_key in seen_stance_norms:
+                                continue
+                            if not is_gen_facet:
+                                st_facets = extract_topic_slot_facets("", st.stance_summary)
+                                if st_facets != ("general_alignment",) and not (
+                                    set(four_leg.target_facets) & set(st_facets)
+                                ):
+                                    continue
+                            if st_ts_key is not None:
+                                seen_stance_keys.add(st_ts_key)
+                            seen_stance_norms.add(st_text_key)
                             act_name, act_tier = (
                                 _resolve_actor_info(st.actor_contact_id)
                                 if st.actor_contact_id
@@ -956,21 +1013,14 @@ class DesktopAndAdminSurfaceService:
                             st_dict["concise_summary"] = _concise_stance_excerpt(st.stance_summary)
                             stances_list.append(st_dict)
 
-                        hot_atoms = list(
-                            select_winning_active_atoms(
-                                atom_repo.list_situation_hot_atoms(card_vm.situation_id)
+                        if not atoms_list and not related_project_atoms_list:
+                            hot_atoms = list(
+                                select_winning_active_atoms(
+                                    atom_repo.list_situation_hot_atoms(card_vm.situation_id)
+                                )
                             )
-                        )
-                        for at in hot_atoms:
-                            at_dict = at.model_dump(mode="json")
-                            c_meta = parse_atom_citation_meta(at.citation_prose_atom)
-                            at_dict["human_label"] = humanize_slot_label(at.entity_slot_key)
-                            at_dict["source_channel"] = c_meta["channel"] or "VAULT"
-                            at_dict["source_date"] = (
-                                c_meta["date"] or at.valid_from_utc.date().isoformat()
-                            )
-                            at_dict["source_speaker"] = c_meta["speaker"] or "Verified"
-                            atoms_list.append(at_dict)
+                            for at in hot_atoms:
+                                atoms_list.append(_format_atom_vm(at))
 
                     for cr_row in card_vm.cnt_rev_rows:
                         cr_dict = cr_row.model_dump(mode="json")
@@ -1097,7 +1147,10 @@ class DesktopAndAdminSurfaceService:
             "synthesis_brief": synthesis_brief,
             "stances": stances_list,
             "events": events_list,
+            "thread_events": thread_events_list,
+            "corroborating_events": corroborating_events_list,
             "atoms": atoms_list,
+            "related_project_atoms": related_project_atoms_list,
             "cnt_rev_rows_view": cnt_rev_rows_view,
             "commitments": commitments_list,
             "attachments": attachments_list,

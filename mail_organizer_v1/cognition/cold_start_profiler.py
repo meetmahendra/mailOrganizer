@@ -25,8 +25,16 @@ import uuid
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
-from mail_organizer_v1.cognition.header_gate import domain_of, evaluate_header_gate
-from mail_organizer_v1.cognition.jev_question_specs import has_obligation_or_question_signal
+from mail_organizer_v1.cognition.header_gate import (
+    domain_of,
+    evaluate_header_gate,
+    is_automated_system_notice,
+)
+from mail_organizer_v1.cognition.jev_question_specs import (
+    build_jev01_inbound_triage_specs,
+    has_obligation_or_question_signal,
+    parse_jev01_triage_result,
+)
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
@@ -56,10 +64,14 @@ from mail_organizer_v1.contracts.envelopes import (
     OrgMemberRecord,
     RawIngressEnvelope,
     SemanticAtomDto,
+    extract_topic_slot_facets,
+    format_faceted_situation_title,
 )
 from mail_organizer_v1.contracts.ports import (
+    EmbeddingPort,
     MailProviderPort,
     TenantOrgAndKnowledgePort,
+    TriEngineInferencePort,
     VaultCipherPort,
     WhatsAppChannelPort,
 )
@@ -73,6 +85,7 @@ from mail_organizer_v1.normalizers.claim_fingerprint import (
     strip_reply_forward_wrappers,
 )
 from mail_organizer_v1.normalizers.quote_stripper import strip_quotes_and_boilerplate
+from mail_organizer_v1.storage.ram_search_index import extract_sparse_tokens
 from mail_organizer_v1.storage.repositories import (
     CommitmentAndOccasionRepo,
     ContactAndIdentityRepo,
@@ -254,6 +267,7 @@ class ColdStartThreadSummary(BaseModel):
     channel: ChannelKind
     subject: str
     project_cluster_key: str
+    primary_facet: str = "general_alignment"
     pre_t0_bucket: PreT0Bucket
     workflow_state: ThreadWorkflowState
     ui_zone: UiZone
@@ -489,8 +503,19 @@ def profile_cold_start_corpus(
 
         last_evt = ordered[-1]
         last_clean = strip_quotes_and_boilerplate(last_evt.body_text).authored_body_clean or last_evt.body_text
-        has_ask = has_obligation_or_question_signal(last_clean) or (
-            _COMMITMENT_CUE_RE.search(last_clean) is not None
+        last_is_owner_sent = (
+            last_evt.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+            or canonicalize_handle(last_evt.sender_handle) in self_set
+        )
+        is_sys_notice = is_automated_system_notice(
+            last_evt.subject, counterparty_h, last_evt.headers_map
+        )
+        has_ask = (
+            not is_sys_notice
+            and (
+                has_obligation_or_question_signal(last_clean)
+                or (_COMMITMENT_CUE_RE.search(last_clean) is not None)
+            )
         )
 
         fsm_res = advance_thread_workflow_state(
@@ -500,20 +525,44 @@ def profile_cold_start_corpus(
                 channel=last_evt.channel,
                 pre_t0_bucket=bucket,
                 has_owner_decision_gap=(bucket == PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D),
-                new_asks_count=1 if has_ask else 0,
+                expects_counterparty_reply_or_delivery=last_is_owner_sent,
+                new_asks_count=1 if (has_ask and not last_is_owner_sent) else 0,
             ),
         )
+        eff_wf_state = fsm_res.next_state
+        eff_ui_zone = fsm_res.ui_zone
+        if is_sys_notice and c_tier != RelationshipTier.VIP:
+            eff_wf_state = ThreadWorkflowState.SWEPT
+            eff_ui_zone = UiZone.AUTO_SWEPT
+        elif last_is_owner_sent and bucket != PreT0Bucket.CLOSED_HISTORICAL:
+            eff_wf_state = ThreadWorkflowState.SENT_WAITING_THEM
+            eff_ui_zone = UiZone.BRIEFING_WAITING
+        elif (
+            last_evt.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO}
+            and bucket != PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D
+        ):
+            eff_ui_zone = UiZone.BRIEFING_WAITING
 
         subj_stem = strip_reply_forward_wrappers(last_evt.subject).strip() or "General Workspace"
-        cluster_key = subj_stem.lower()[:48]
-        if bucket not in {
+        proj_stem = re.sub(
+            r"\s*[-–:]?\s*\b(?:sow\s+(?:review|version)|milestone\s+(?:fee|delay|schedule(?:\s+adjustment)?)|"
+            r"billable\s+(?:effort|hours)|delivery\s+(?:timeline|schedule)|schedule(?:\s+and\s+timesheet|\s+update)?|"
+            r"effort|hours|timeline\s+update\s+for|finalizing)\b\s*",
+            " ",
+            subj_stem,
+            flags=re.IGNORECASE,
+        )
+        proj_stem = " ".join(proj_stem.split()).strip(" -–:") or subj_stem
+        cluster_key = proj_stem.lower()[:48]
+        primary_facet = extract_topic_slot_facets(last_evt.subject, last_clean)[0]
+        if eff_ui_zone != UiZone.AUTO_SWEPT and bucket not in {
             PreT0Bucket.CLOSED_HISTORICAL,
             PreT0Bucket.INTENTIONALLY_IGNORED_COLD_1_TO_90D,
         }:
             project_clusters[cluster_key].append(ext_tid)
 
         staged_comm: CommitmentDto | None = None
-        if has_ask and bucket in {
+        if has_ask and eff_ui_zone != UiZone.AUTO_SWEPT and bucket in {
             PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D,
             PreT0Bucket.MID_WINDOW_ONGOING_FOLLOWUP_15_TO_30D,
             PreT0Bucket.LONG_RUNNING_MULTIPHASE_OPEN_31_TO_90D,
@@ -521,7 +570,7 @@ def profile_cold_start_corpus(
         }:
             direction = (
                 CommitmentDirection.OWED_BY_ME
-                if canonicalize_handle(last_evt.sender_handle) not in self_set
+                if not last_is_owner_sent
                 else CommitmentDirection.OWED_TO_ME
             )
             staged_comm = CommitmentDto(
@@ -547,9 +596,10 @@ def profile_cold_start_corpus(
                 channel=last_evt.channel,
                 subject=last_evt.subject,
                 project_cluster_key=cluster_key,
+                primary_facet=primary_facet,
                 pre_t0_bucket=bucket,
-                workflow_state=fsm_res.next_state,
-                ui_zone=fsm_res.ui_zone,
+                workflow_state=eff_wf_state,
+                ui_zone=eff_ui_zone,
                 counterparty_handle=counterparty_h,
                 counterparty_tier=c_tier,
                 staged_boot_commitment=staged_comm,
@@ -584,6 +634,8 @@ async def run_bootstrap_job(
     org_port: TenantOrgAndKnowledgePort | None = None,
     wa_port: WhatsAppChannelPort | None = None,
     wa_zip_bytes: bytes | None = None,
+    embedding_port: EmbeddingPort | None = None,
+    inference_port: TriEngineInferencePort | None = None,
     extra_self_aliases: Sequence[str] = (),
     clock: ClockPort | None = None,
 ) -> ColdStartBootstrapReport:
@@ -676,9 +728,9 @@ async def run_bootstrap_job(
         if c_rec is not None:
             contact_id_by_handle[handle_c] = c_rec.contact_id
 
-    # Persist clustered mo2_projects
+    # Persist clustered mo2_projects & faceted (Project, Facet) mo2_situations
     project_id_by_cluster: dict[str, str] = {}
-    situation_id_by_cluster: dict[str, str] = {}
+    situation_id_by_cluster_facet: dict[tuple[str, str], str] = {}
     for cluster_key in base_report.project_clusters:
         p_rec = proj_repo.upsert_project(
             project_name=cluster_key.title(),
@@ -688,30 +740,132 @@ async def run_bootstrap_job(
             now_utc=t_start,
         )
         project_id_by_cluster[cluster_key] = p_rec.project_id
-        if cluster_key.strip().lower() not in {"", "general", "misc"}:
-            s_rec = proj_repo.create_or_update_situation(
-                canonical_title=cluster_key.title(),
-                dek_scope=DekScope.WORK,
-                project_id=p_rec.project_id,
-                sources_badge=(ChannelKind.EMAIL.value,),
-                last_activity_utc=t_start,
-            )
-            situation_id_by_cluster[cluster_key] = s_rec.situation_id
+
+    def _get_or_create_faceted_boot_sit(cluster_key: str, facet: str, ch: ChannelKind) -> str | None:
+        if cluster_key.strip().lower() in {"", "general", "misc", "general workspace"}:
+            return None
+        proj_id = project_id_by_cluster.get(cluster_key)
+        if proj_id is None:
+            return None
+        key_pair = (cluster_key, facet)
+        existing_sid = situation_id_by_cluster_facet.get(key_pair)
+        if existing_sid is not None:
+            return existing_sid
+        sit_title = format_faceted_situation_title(cluster_key.title(), facet)
+        s_rec = proj_repo.create_or_update_situation(
+            canonical_title=sit_title,
+            dek_scope=DekScope.WORK,
+            project_id=proj_id,
+            anchor_entities=(facet,),
+            sources_badge=(ch.value,),
+            last_activity_utc=t_start,
+        )
+        situation_id_by_cluster_facet[key_pair] = s_rec.situation_id
+        return s_rec.situation_id
 
     # Persist threads, events, and PENDING_BOOT_CONFIRM commitments
     events_by_ext_tid: dict[str, list[RawIngressEnvelope]] = defaultdict(list)
     for env in all_envelopes:
         events_by_ext_tid[env.external_thread_id].append(env)
 
+    # Optional Stage-2 JEV-01 active-tail refinement (<= 25 recent unanswered EMAIL threads, 0 SYS2 calls!)
+    jev_refined_zones: dict[str, tuple[UiZone, ThreadWorkflowState]] = {}
+    if inference_port is not None:
+        from mail_organizer_v1.contracts.enums import PriorityLane
+
+        active_tail = [
+            s
+            for s in base_report.thread_summaries
+            if s.ui_zone == UiZone.ACTION_QUEUE
+            and s.channel == ChannelKind.EMAIL
+            and s.pre_t0_bucket == PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D
+        ][:25]
+        jev_specs = build_jev01_inbound_triage_specs()
+        for tail_sum in active_tail:
+            tail_evts = events_by_ext_tid.get(tail_sum.external_thread_id, [])
+            if not tail_evts:
+                continue
+            last_e = sorted(tail_evts, key=lambda x: _ensure_utc(x.occurred_at_utc))[-1]
+            clean_tail = strip_quotes_and_boilerplate(last_e.body_text).authored_body_clean or last_e.body_text
+            try:
+                raw_j = await inference_port.classify_jev_heads(
+                    call_id=f"boot_jev01_{last_e.external_msg_id}",
+                    lane=PriorityLane.LOW,
+                    text=f"{last_e.subject}\n{clean_tail}".strip()[:600],
+                    context=f"channel=EMAIL; tier={tail_sum.counterparty_tier.value}",
+                    specs=jev_specs,
+                )
+                j_res, j_zone = parse_jev01_triage_result(
+                    raw_j,
+                    authored_text=clean_tail,
+                    contact_tier=tail_sum.counterparty_tier,
+                )
+                if j_res.recipient_action == RecipientAction.ARCHIVE_IGNORE:
+                    jev_refined_zones[tail_sum.external_thread_id] = (
+                        UiZone.AUTO_SWEPT,
+                        ThreadWorkflowState.SWEPT,
+                    )
+                elif j_res.recipient_action == RecipientAction.READ_KEEP_REF and j_res.short_circuit_sys2:
+                    jev_refined_zones[tail_sum.external_thread_id] = (
+                        UiZone.BRIEFING_WAITING,
+                        ThreadWorkflowState.RESOLVED,
+                    )
+                elif j_zone == UiZone.COLD_SCREENER:
+                    jev_refined_zones[tail_sum.external_thread_id] = (
+                        UiZone.COLD_SCREENER,
+                        tail_sum.workflow_state,
+                    )
+            except Exception:
+                continue
+
+    # Batch neural `gemini-embedding-001` embeddings (64 texts/call) across non-SWEPT bootstrap events
+    swept_ext_tids = {
+        s.external_thread_id
+        for s in base_report.thread_summaries
+        if jev_refined_zones.get(s.external_thread_id, (s.ui_zone, s.workflow_state))[0]
+        == UiZone.AUTO_SWEPT
+    }
+    embed_Worklist: list[tuple[str, str]] = []
+    for summary in base_report.thread_summaries:
+        if summary.external_thread_id in swept_ext_tids:
+            continue
+        for evt in events_by_ext_tid.get(summary.external_thread_id, []):
+            if thread_repo.get_persisted_embedding_by_external_id(evt.external_msg_id) is not None:
+                continue
+            c_txt = strip_quotes_and_boilerplate(evt.body_text).authored_body_clean or evt.body_text
+            embed_Worklist.append((evt.external_msg_id, f"{evt.subject}\n{c_txt}"[:800]))
+
+    batched_vecs_by_msg_id: dict[str, tuple[float, ...]] = {}
+    if embedding_port is not None and embed_Worklist:
+        for start_i in range(0, len(embed_Worklist), 64):
+            chunk = embed_Worklist[start_i : start_i + 64]
+            try:
+                vecs = await embedding_port.embed_texts([txt for _, txt in chunk])
+                for (m_id, _), v in zip(chunk, vecs, strict=False):
+                    if v:
+                        batched_vecs_by_msg_id[m_id] = tuple(float(x) for x in v)
+            except Exception:
+                break
+
     persisted_boot_commitments: list[CommitmentDto] = []
     for summary in base_report.thread_summaries:
+        eff_zone, eff_wf = jev_refined_zones.get(
+            summary.external_thread_id, (summary.ui_zone, summary.workflow_state)
+        )
         proj_id = project_id_by_cluster.get(summary.project_cluster_key)
-        sit_id = situation_id_by_cluster.get(summary.project_cluster_key)
+        sit_id = (
+            None
+            if eff_zone == UiZone.AUTO_SWEPT
+            else _get_or_create_faceted_boot_sit(
+                summary.project_cluster_key, summary.primary_facet, summary.channel
+            )
+        )
         cp_canon = canonicalize_handle(summary.counterparty_handle)
         cp_cid = contact_id_by_handle.get(cp_canon)
         cp_rec = contact_repo.get_by_id(cp_cid) if cp_cid is not None else None
         boot_overlay: dict[str, Any] = {
             "external_thread_id": summary.external_thread_id,
+            "primary_facet": summary.primary_facet,
         }
         if cp_rec is not None:
             boot_overlay["sender_handle"] = cp_rec.primary_handle
@@ -725,11 +879,11 @@ async def run_bootstrap_job(
             external_thread_id=summary.external_thread_id,
             channel=summary.channel,
             dek_scope=DekScope.WORK,
-            ui_zone=summary.ui_zone,
-            workflow_state=summary.workflow_state,
+            ui_zone=eff_zone,
+            workflow_state=eff_wf,
             recipient_action=(
                 RecipientAction.ARCHIVE_IGNORE
-                if summary.workflow_state == ThreadWorkflowState.SWEPT
+                if eff_wf == ThreadWorkflowState.SWEPT
                 else RecipientAction.DECIDE_APPROVE
             ),
             urgency_tier=UrgencyTier.NORMAL,
@@ -739,7 +893,7 @@ async def run_bootstrap_job(
             pre_t0_bucket=summary.pre_t0_bucket,
             ball_in_court=(
                 BallInCourt.USER
-                if summary.ui_zone == UiZone.ACTION_QUEUE
+                if eff_zone == UiZone.ACTION_QUEUE
                 else BallInCourt.NONE
             ),
             overlay_meta=boot_overlay,
@@ -750,6 +904,12 @@ async def run_bootstrap_job(
             if thread_repo.exists_event_by_external_id(evt.external_msg_id):
                 continue
             clean_txt = strip_quotes_and_boilerplate(evt.body_text).authored_body_clean or evt.body_text
+            evt_sit_id = sit_id
+            if evt.channel in {ChannelKind.WHATSAPP, ChannelKind.WHATSAPP_ZIP} and proj_id is not None:
+                ev_facet = extract_topic_slot_facets(evt.subject, clean_txt)[0]
+                evt_sit_id = _get_or_create_faceted_boot_sit(
+                    summary.project_cluster_key, ev_facet, evt.channel
+                )
             e_rec = thread_repo.append_event(
                 thread_id=t_rec.thread_id,
                 external_msg_id=evt.external_msg_id,
@@ -760,8 +920,10 @@ async def run_bootstrap_job(
                 occurred_at_utc=evt.occurred_at_utc,
                 raw_body=evt.body_text,
                 normalized_text=clean_txt,
+                sparse_terms=extract_sparse_tokens(f"{evt.subject} {clean_txt}"),
+                dense_embedding=batched_vecs_by_msg_id.get(evt.external_msg_id),
                 project_id=proj_id,
-                situation_id=sit_id,
+                situation_id=evt_sit_id,
                 sender_contact_id=contact_id_by_handle.get(canonicalize_handle(evt.sender_handle)),
                 spf_dkim_status=evt.spf_dkim_status,
             )

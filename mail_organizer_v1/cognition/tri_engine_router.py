@@ -24,9 +24,12 @@ from mail_organizer_v1.cognition.context_packer import (
 )
 from mail_organizer_v1.cognition.header_gate import HeaderGateDecision, evaluate_header_gate
 from mail_organizer_v1.cognition.jev_question_specs import (
+    Jev02SituationDecision,
     build_jev01_fine_action_spec,
     build_jev01_inbound_triage_specs,
+    build_jev02_situation_mutation_specs,
     parse_jev01_triage_result,
+    parse_jev02_situation_result,
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
     Sys2GapAndRedactorSchema,
@@ -57,6 +60,7 @@ from mail_organizer_v1.contracts.envelopes import (
     RawIngressEnvelope,
     RedactedStaffAskSpec,
     SemanticAtomDto,
+    has_explicit_parameter_token,
 )
 from mail_organizer_v1.contracts.ports import TriEngineInferencePort
 from mail_organizer_v1.domain.gap_one_tap_chase import build_redacted_staff_ask_spec
@@ -91,6 +95,7 @@ class TriEngineRouteResult(BaseModel):
 
     header_gate: HeaderGateDecision
     jev_triage: JevTriageResult | None = None
+    jev02_decision: Jev02SituationDecision | None = None
     packed_context: PackedPromptContext | None = None
     sys2_situation: Sys2SituationStanceSchema | None = None
     sys2_gaps: Sys2GapAndRedactorSchema | None = None
@@ -270,6 +275,7 @@ class TriEngineSandwichRouter:
         hit_dek_scopes: Mapping[str, DekScope] | None = None,
         sent_style_exemplars: Sequence[SentStyleExemplar] = (),
         thread_sla_due_utc: datetime | None = None,
+        existing_situation_corroborated: bool = False,
         sys2_budget_exhausted: bool = False,
         sys2_saturated: bool = False,
         now_utc: datetime | None = None,
@@ -397,6 +403,48 @@ class TriEngineSandwichRouter:
                 sys2_executed=False,
             )
 
+        # ── Stage 1b: JEV-02 Situation Mutation Gate (Short-Circuits Pure Follow-Up Nudges) ──
+        jev02_decision: Jev02SituationDecision | None = None
+        if (
+            existing_situation_corroborated
+            and not has_explicit_parameter_token(clean_body)
+            and not sys2_budget_exhausted
+            and not sys2_saturated
+        ):
+            sit_ctx_preview = "; ".join(
+                f"{a.entity_slot_key}={a.rev_current_value}" for a in active_atoms[:6]
+            )
+            async with self._limiter.acquire(priority_lane=lane.value):
+                raw_jev02 = await self._inference.classify_jev_heads(
+                    call_id=f"jev02_{env.external_msg_id}",
+                    lane=lane,
+                    text=f"{env.subject}\n{clean_body}".strip(),
+                    context=f"{jev_ctx}; known_facts={sit_ctx_preview[:240]}",
+                    specs=build_jev02_situation_mutation_specs(),
+                )
+            jev02_decision = parse_jev02_situation_result(
+                raw_jev02, hard_id_or_24h_corroborated=True
+            )
+            if jev02_decision.short_circuit_corroboration and not jev02_decision.escalate_to_sys2:
+                return TriEngineRouteResult(
+                    header_gate=gate,
+                    jev_triage=jev_result,
+                    jev02_decision=jev02_decision,
+                    ui_zone=ui_zone,
+                    workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+                    urgency_tier=jev_result.urgency_tier,
+                    dek_scope=eff_dek_scope,
+                    recipient_action=jev_result.recipient_action,
+                    is_bcc_recipient=gate.is_bcc_recipient,
+                    allow_reply_all=gate.allow_reply_all,
+                    allow_one_tap_approve=False,
+                    ball_in_court=BallInCourt.USER,
+                    priority_lane=lane,
+                    draft_status=None,
+                    sys1_executed=True,
+                    sys2_executed=False,
+                )
+
         # ── Stage 2 / Engine 2: Conditional SYS2 Deep Synthesis ──────────────────
         packed = pack_hierarchical_context(
             owner_title=owner_title,
@@ -505,6 +553,7 @@ class TriEngineSandwichRouter:
         return TriEngineRouteResult(
             header_gate=gate,
             jev_triage=jev_result,
+            jev02_decision=jev02_decision,
             packed_context=packed,
             sys2_situation=sit_res,
             sys2_gaps=gap_res,
@@ -569,6 +618,7 @@ class TriEngineSandwichRouter:
         return TriEngineRouteResult(
             header_gate=gate,
             jev_triage=jev_result,
+            jev02_decision=None,
             packed_context=packed,
             sys2_situation=None,
             sys2_gaps=None,
