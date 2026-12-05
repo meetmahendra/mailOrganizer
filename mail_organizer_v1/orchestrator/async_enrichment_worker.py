@@ -3992,6 +3992,7 @@ class AsyncEnrichmentWorker:
             inbound_email_facets_by_init: dict[str, list[str]] = {}
             org_domains_by_init_facet: dict[tuple[str, str], set[str]] = {}
             contact_ids_by_init_facet: dict[tuple[str, str], set[str]] = {}
+            display_names_by_init_facet: dict[tuple[str, str], set[str]] = {}
 
             decoded_threads: list[tuple[ThreadModel, ThreadRecord, list[Any]]] = []
             for thr_row in session.scalars(select(ThreadModel)).all():
@@ -4091,10 +4092,16 @@ class AsyncEnrichmentWorker:
                                     (matched_init.situation_id, p_facet), set()
                                 ).add(e.sender_contact_id)
                                 cm_obj = session.get(ContactModel, e.sender_contact_id)
-                                if cm_obj is not None and cm_obj.org_domain_hmac:
-                                    org_domains_by_init_facet.setdefault(
-                                        (matched_init.situation_id, p_facet), set()
-                                    ).add(cm_obj.org_domain_hmac)
+                                if cm_obj is not None:
+                                    if cm_obj.org_domain_hmac:
+                                        org_domains_by_init_facet.setdefault(
+                                            (matched_init.situation_id, p_facet), set()
+                                        ).add(cm_obj.org_domain_hmac)
+                                    c_rec = contact_repo._decode_contact(cm_obj)
+                                    if c_rec.display_name.strip():
+                                        display_names_by_init_facet.setdefault(
+                                            (matched_init.situation_id, p_facet), set()
+                                        ).add(" ".join(c_rec.display_name.split()).casefold())
 
             # Build `(init_sid, facet) -> target_sit_id` map (splits ONLY when >= 2 explicit inbound EMAIL facets exist)
             faceted_sit_map: dict[tuple[str, str], SituationRecord] = {}
@@ -4222,29 +4229,41 @@ class AsyncEnrichmentWorker:
                     continue
 
                 combined_text = thr.subject + " " + " ".join(
-                    (e.recap_highlights or e.normalized_text)[:500] for e in evs[-4:]
+                    f"{e.recap_highlights or ''} {e.normalized_text[:4000]}".strip()
+                    for e in evs[-4:]
                 )
                 doc_toks = frozenset(self._extract_initiative_tokens(combined_text))
                 matched_base_sit: SituationRecord | None = _match_best_initiative(doc_toks, min_overlap=2)
                 doc_facet = extract_topic_slot_facets(
                     thr.subject,
-                    " ".join((e.recap_highlights or e.normalized_text)[:500] for e in evs[-2:]),
+                    " ".join(
+                        f"{e.recap_highlights or ''} {e.normalized_text[:4000]}".strip()
+                        for e in evs[-2:]
+                    ),
                 )[0]
 
                 # Fallback for Calls/Meetings whose title omitted project words (e.g. "Recorded Call with Hannah Lindqvist")
                 if matched_base_sit is None and thr.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO} and evs:
                     caller_cid = evs[-1].sender_contact_id
                     caller_org = None
+                    caller_name = ""
                     if caller_cid:
                         c_m = session.get(ContactModel, caller_cid)
                         if c_m is not None:
                             caller_org = c_m.org_domain_hmac
+                            c_rec_call = contact_repo._decode_contact(c_m)
+                            if c_rec_call.display_name.strip():
+                                caller_name = " ".join(c_rec_call.display_name.split()).casefold()
                     cand_inits: list[SituationRecord] = []
                     for _, i_sit in initiatives:
                         i_sid = i_sit.situation_id
                         # Exact contact + facet match (highest precision: e.g. Hannah + sow_version)
                         if caller_cid and caller_cid in contact_ids_by_init_facet.get((i_sid, doc_facet), set()):
                             cand_inits.append(i_sit)
+                    if not cand_inits and caller_name:
+                        for _, i_sit in initiatives:
+                            if caller_name in display_names_by_init_facet.get((i_sit.situation_id, doc_facet), set()):
+                                cand_inits.append(i_sit)
                     if not cand_inits and caller_org:
                         for _, i_sit in initiatives:
                             if caller_org in org_domains_by_init_facet.get((i_sit.situation_id, doc_facet), set()):

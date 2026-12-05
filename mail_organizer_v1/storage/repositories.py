@@ -2659,7 +2659,27 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
                     continue
                 dedup_index[claim_key] = len(chosen_rows)
             chosen_rows.append(row)
-        return [self._decode_event(r) for r in chosen_rows]
+        decoded_list = [self._decode_event(r) for r in chosen_rows]
+        if not dedup_by_claim_hash:
+            return decoded_list
+        norm_dedup_idx: dict[tuple[str, str, str], int] = {}
+        final_events: list[InteractionEventRecord] = []
+        for dec_ev in decoded_list:
+            norm_txt = " ".join(dec_ev.normalized_text.split()).casefold()
+            if len(norm_txt) >= 12:
+                nkey = (dec_ev.direction.value, dec_ev.sender_contact_id or "", norm_txt)
+                existing_pos = norm_dedup_idx.get(nkey)
+                if existing_pos is not None:
+                    if (
+                        fb_tid is not None
+                        and dec_ev.thread_id == fb_tid
+                        and final_events[existing_pos].thread_id != fb_tid
+                    ):
+                        final_events[existing_pos] = dec_ev
+                    continue
+                norm_dedup_idx[nkey] = len(final_events)
+            final_events.append(dec_ev)
+        return final_events
 
     def _decode_thread(self, row: ThreadModel) -> ThreadRecord:
         scope = DekScope(row.dek_scope)
@@ -4559,13 +4579,20 @@ def assemble_four_leg_thread_evidence(
     own_eids = {ev.event_id for ev in own_events}
     primary_thread_events: list[InteractionEventRecord] = []
     seen_claim_keys: set[tuple[str, str, str]] = set()
+    seen_norm_bodies: set[tuple[str, str, str]] = set()
 
     for ev in sit_events:
         ck = (ev.direction.value, ev.sender_contact_id or "", ev.root_claim_hash)
+        norm_b = " ".join(ev.normalized_text.split()).casefold()
+        nk = (ev.direction.value, ev.sender_contact_id or "", norm_b)
         if ev.event_id in own_eids:
-            if not ev.root_claim_hash or ck not in seen_claim_keys:
+            if (not ev.root_claim_hash or ck not in seen_claim_keys) and (
+                len(norm_b) < 12 or nk not in seen_norm_bodies
+            ):
                 if ev.root_claim_hash:
                     seen_claim_keys.add(ck)
+                if len(norm_b) >= 12:
+                    seen_norm_bodies.add(nk)
                 primary_thread_events.append(ev)
             continue
         # Only include sibling EMAIL events in primary stream if their facet matches `target_facets`
@@ -4574,9 +4601,13 @@ def assemble_four_leg_thread_evidence(
             sib_subj = sib_thr.subject if sib_thr is not None else ""
             ev_facets = extract_topic_slot_facets(sib_subj, ev.normalized_text)
             if is_general or bool(set(target_facets) & set(ev_facets)):
-                if not ev.root_claim_hash or ck not in seen_claim_keys:
+                if (not ev.root_claim_hash or ck not in seen_claim_keys) and (
+                    len(norm_b) < 12 or nk not in seen_norm_bodies
+                ):
                     if ev.root_claim_hash:
                         seen_claim_keys.add(ck)
+                    if len(norm_b) >= 12:
+                        seen_norm_bodies.add(nk)
                     primary_thread_events.append(ev)
 
     primary_thread_events.sort(key=lambda e: (e.occurred_at_utc, e.event_id))
@@ -4707,10 +4738,16 @@ def assemble_four_leg_thread_evidence(
         selected_slice = [b_evs[0], *b_evs[-3:]] if len(b_evs) > 1 else b_evs
         for s_ev in selected_slice:
             ck = (s_ev.direction.value, s_ev.sender_contact_id or "", s_ev.root_claim_hash)
-            if s_ev.root_claim_hash and ck in seen_claim_keys:
+            norm_b = " ".join(s_ev.normalized_text.split()).casefold()
+            nk = (s_ev.direction.value, s_ev.sender_contact_id or "", norm_b)
+            if (s_ev.root_claim_hash and ck in seen_claim_keys) or (
+                len(norm_b) >= 12 and nk in seen_norm_bodies
+            ):
                 continue
             if s_ev.root_claim_hash:
                 seen_claim_keys.add(ck)
+            if len(norm_b) >= 12:
+                seen_norm_bodies.add(nk)
             corroborating_map[s_ev.event_id] = s_ev
 
     corroborating_events = tuple(
