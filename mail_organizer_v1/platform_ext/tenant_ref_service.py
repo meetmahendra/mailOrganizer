@@ -762,7 +762,8 @@ class TenantOrgAndKnowledgeService:
 
                     session.execute(
                         delete(_KNOWLEDGE_CHUNK_TABLE).where(
-                            _KNOWLEDGE_CHUNK_TABLE.c.chunk_id == cid
+                            _KNOWLEDGE_CHUNK_TABLE.c.tenant_id == clean_tid,
+                            _KNOWLEDGE_CHUNK_TABLE.c.chunk_id == cid,
                         )
                     )
                     session.execute(

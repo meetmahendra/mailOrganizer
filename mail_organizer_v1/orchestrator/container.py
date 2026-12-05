@@ -161,7 +161,7 @@ class MailOrganizerContainer:
 
         # ── Level-1 Sovereign Vault Cipher, Pool & Durable Inbound Queue ──────
         self.master_key_bytes: bytes = self.settings.resolve_master_key_bytes()
-        self.cipher: VaultCipher = VaultCipher(self.master_key_bytes)
+        self.cipher: VaultCipher = VaultCipher(self.master_key_bytes, clock=self.clock)
 
         def _hydrate_ram_index(
             session: Session,
@@ -458,6 +458,7 @@ class MailOrganizerContainer:
             cipher=self.cipher,
             known_users_provider=self.list_known_users,
             local_tz=self.settings.default_timezone,
+            target_hour_local=self.settings.nightly_maintenance_hour_local,
             clock=self.clock,
             check_interval_seconds=self.settings.maintenance_check_interval_seconds,
         )
@@ -479,6 +480,7 @@ class MailOrganizerContainer:
             sender_info_resolver=self._resolve_decision_sender_info,
             cipher=self.cipher,
             clock=self.clock,
+            undo_window_seconds=self.settings.undo_hold_seconds,
         )
 
     # ========================================================================

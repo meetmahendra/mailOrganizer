@@ -319,17 +319,22 @@
       margin-bottom: 0.55rem;
     }
     input, textarea, select, button {
-      font-family: inherit;
-      font-size: 0.9rem;
+      font: inherit;
+      font-size: max(1rem, 0.9rem);
     }
     input[type="text"], textarea, select {
       width: 100%;
       padding: 0.5rem;
+      min-height: 2.75rem;
       border-radius: 0.45rem;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
       margin-bottom: 0.5rem;
+    }
+    input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
     }
     .btn-row {
       display: flex;
@@ -338,6 +343,7 @@
       margin-top: 0.5rem;
     }
     button {
+      min-height: 2.75rem;
       padding: 0.5rem 0.85rem;
       border-radius: 0.45rem;
       border: 1px solid var(--border);
@@ -522,17 +528,19 @@
       {% endif %}
 
       {% if active_state.card.revocation_checklist %}
-      <h4>{{ t('apps.mail_organizer.desktop.revocation_subheading') }}</h4>
-      <ul>
-        {% for item in active_state.card.revocation_checklist %}
-        <li>
-          <label>
-            <input type="checkbox" name="revocation_keep_{{ item.commitment_id }}" value="true" {% if item.owner_selected_keep %}checked{% endif %}>
-            <span>{{ t('apps.mail_organizer.mobile_card.revocation_item', title=item.title_short, action=item.recommended_action) }}</span>
-          </label>
-        </li>
-        {% endfor %}
-      </ul>
+      <h4 id="revocation-form-heading">{{ t('apps.mail_organizer.desktop.revocation_subheading') }}</h4>
+      <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ active_state.card.thread_id }}/revocations" aria-labelledby="revocation-form-heading" data-form="desktop-revocations">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <ul>
+          {% for item in active_state.card.revocation_checklist %}
+          <li>
+            <input id="rev-keep-{{ item.commitment_id }}" type="checkbox" name="revocation_keep_{{ item.commitment_id }}" value="true" {% if item.owner_selected_keep %}checked{% endif %}>
+            <label for="rev-keep-{{ item.commitment_id }}">{{ t('apps.mail_organizer.mobile_card.revocation_item', title=item.title_short, action=item.recommended_action) }}</label>
+          </li>
+          {% endfor %}
+        </ul>
+        <button type="submit">{{ t('apps.mail_organizer.desktop.revocation_apply_btn') }}</button>
+      </form>
       {% endif %}
       {% else %}
       <p>{{ t('apps.mail_organizer.desktop.no_active_thread') }}</p>
@@ -678,8 +686,25 @@
 
     <section class="pane" id="pane-4-composer" aria-label="{{ t('apps.mail_organizer.a11y.pane_composer') }}" data-ui-guard="pane-4-composer">
       <h2>{{ t('apps.mail_organizer.desktop.pane4_heading') }}</h2>
+      {% if flash_message %}
+      <div class="banner banner--ok" role="status" aria-live="polite">
+        <strong>{{ t('apps.mail_organizer.holds.action_completed_banner', flash=flash_message) }}</strong>
+      </div>
+      {% endif %}
+      {% if error_message %}
+      <div class="banner banner--danger" role="alert">
+        <strong>{{ t('apps.mail_organizer.holds.action_error_banner', code=error_code or 'ERROR', message=error_message) }}</strong>
+      </div>
+      {% endif %}
       {% if active_state %}
         {% set card = active_state.card %}
+
+        {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
+        <div class="banner banner--danger" role="alert" data-ui-guard="draft-generation-failed">
+          <strong>{{ t('apps.mail_organizer.holds.draft_failed_heading') }}</strong>
+          <p>{{ t('apps.mail_organizer.holds.draft_failed_body') }}</p>
+        </div>
+        {% endif %}
 
         {% if card.staged_draft and card.staged_draft.status.value == "UNDO_HOLD" %}
         <div class="banner banner--ok" role="status" aria-live="assertive" data-ui-guard="undo-grace-banner">
@@ -739,7 +764,7 @@
         </div>
         {% endif %}
 
-        {% if card.staged_draft %}
+        {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
         <div class="diff-box" data-ui-guard="track-changes-composer">
           <h3>{{ t('apps.mail_organizer.desktop.track_changes_subheading') }}</h3>
           <p>
@@ -807,17 +832,9 @@
             <button type="submit" name="dispatch_mode" value="STAGE_NATIVE_DRAFT">
               {{ t('apps.mail_organizer.mobile_card.stage_native_btn') }}
             </button>
-            <button type="button" data-action="desktop-reply">{{ t('apps.mail_organizer.mobile_card.reply_btn') }}</button>
-            <button
-              type="button"
-              data-action="desktop-reply-all"
-              {% if not card.allow_reply_all %}disabled aria-disabled="true"{% endif %}
-            >
-              {{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}
-            </button>
           </div>
         </form>
-        {% else %}
+        {% elif not card.staged_draft %}
         <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_draft_staged_hint') }}</p>
         {% endif %}
 
@@ -826,7 +843,19 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label for="desktop-voice-gist">{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</label>
           <textarea id="desktop-voice-gist" name="raw_voice_gist" rows="3"></textarea>
-          <button type="submit" class="btn-primary">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
+          <div class="btn-row">
+            <button type="submit" name="reply_all" value="false" class="btn-primary">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
+            <button type="submit" name="reply_all" value="false" data-action="desktop-reply">{{ t('apps.mail_organizer.mobile_card.reply_btn') }}</button>
+            <button
+              type="submit"
+              name="reply_all"
+              value="true"
+              data-action="desktop-reply-all"
+              {% if not card.allow_reply_all %}disabled aria-disabled="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}
+            </button>
+          </div>
         </form>
 
         <details class="disclosure-drawer">

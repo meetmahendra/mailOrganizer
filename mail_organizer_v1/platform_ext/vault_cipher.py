@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import BaseModel, ConfigDict
 
+from mail_organizer_v1.contracts.clock import ClockPort
 from mail_organizer_v1.contracts.enums import (
     AadVersionPrefix,
     BlobMagicPrefix,
@@ -622,20 +623,31 @@ class TenantKnowledgeDEK:
 class VaultCipher:
     """Unified per-user (`MO2:v1:`) and shared-tenant (`MO2T:v1:`) AES-256-GCM AAD cipher."""
 
-    def __init__(self, platform_master_key_bytes: bytes) -> None:
+    def __init__(
+        self,
+        platform_master_key_bytes: bytes,
+        *,
+        clock: ClockPort | None = None,
+    ) -> None:
         self._master_key: bytes = _validate_master_key(platform_master_key_bytes)
+        self._clock: ClockPort | None = clock
         self.tenant_vault: TenantVault = TenantVault(self._master_key)
         self.tenant_knowledge: TenantKnowledgeDEK = TenantKnowledgeDEK(self._master_key)
 
-    @staticmethod
     def _resolve_user_key_and_check_aad(
+        self,
         aad: AadCoordinates,
         keys: UnlockedVaultKeys,
         *,
         now_utc: datetime | None = None,
     ) -> bytes:
-        # Check PERSONAL seal first per STEP_01 § 2.2
-        dek = keys.resolve_dek(aad.dek_scope, now_utc=now_utc)
+        # Check PERSONAL seal and lease expiry first per STEP_01 § 2.2
+        eff_now = (
+            now_utc
+            if now_utc is not None
+            else (self._clock.now_utc() if self._clock is not None else None)
+        )
+        dek = keys.resolve_dek(aad.dek_scope, now_utc=eff_now)
         if aad.tenant_id != keys.tenant_id or aad.user_id != keys.user_id:
             raise VaultIntegrityOrTamperError(
                 "AAD tenant_id or user_id does not match unlocked vault key coordinates."

@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import PurePath
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mail_organizer_v1.contracts.enums import (
     BlockedArchiveExtensions,
@@ -122,9 +122,9 @@ class UnlockedVaultKeys(BaseModel):
     tenant_id: str
     user_id: int
     privacy_mode: PrivacyMode
-    dek_work: bytes
-    dek_personal: bytes | None = None
-    k_hmac: bytes
+    dek_work: bytes = Field(repr=False)
+    dek_personal: bytes | None = Field(default=None, repr=False)
+    k_hmac: bytes = Field(repr=False)
     is_break_glass_handover: bool = False
     lease_expires_utc: datetime | None = None
 

@@ -473,6 +473,17 @@ class OutboxTransmitterDispatcher:
         else:
             subject = raw_subject
 
+        if draft_id:
+            async with self._vault_pool.acquire_user_session(
+                tenant_id, user_id, write=False
+            ) as pre_handle:
+                pre_draft = pre_handle.session.get(StagedDraftModel, draft_id)
+                if pre_draft is not None:
+                    if pre_draft.status == DraftStatus.SENT.value:
+                        return True, "ALREADY_SENT_IDEMPOTENT"
+                    if pre_draft.status == DraftStatus.STAGED.value:
+                        return True, "CANCELLED_BY_UNDO"
+
         # Resolve decrypted attachments from vault if requested
         attachments_payload: list[tuple[str, str, bytes]] = []
         raw_vault_ids = payload.get("attached_vault_ids")

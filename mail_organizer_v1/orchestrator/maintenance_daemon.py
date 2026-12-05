@@ -82,6 +82,7 @@ class MaintenanceDecayDaemon:
         cipher: VaultCipherPort | None = None,
         known_users_provider: Callable[[], list[tuple[str, int]]] | None = None,
         local_tz: str = "Asia/Kolkata",
+        target_hour_local: int = 2,
         clock: ClockPort | None = None,
         check_interval_seconds: float = 300.0,
     ) -> None:
@@ -89,6 +90,7 @@ class MaintenanceDecayDaemon:
         self._cipher: VaultCipherPort = cipher if cipher is not None else vault_pool
         self._known_users_provider = known_users_provider
         self._local_tz = local_tz.strip() or "UTC"
+        self._target_hour_local = max(0, min(23, int(target_hour_local)))
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
         self._check_interval_seconds = max(1.0, float(check_interval_seconds))
         self._stop_event = asyncio.Event()
@@ -120,7 +122,12 @@ class MaintenanceDecayDaemon:
         coord = (clean_tid, int(user_id))
 
         if not force:
-            if not is_nightly_02h_window(now_utc, local_tz=self._local_tz):
+            in_window = (
+                is_nightly_02h_window(now_utc, local_tz=self._local_tz)
+                if self._target_hour_local == 2
+                else (now_utc.astimezone(tz_obj).hour == self._target_hour_local)
+            )
+            if not in_window:
                 return {"executed": False, "reason": "OUTSIDE_02H_WINDOW"}
             if self._last_executed_local_date.get(coord) == local_today:
                 return {"executed": False, "reason": "ALREADY_RAN_TODAY"}

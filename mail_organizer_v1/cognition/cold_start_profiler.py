@@ -809,6 +809,8 @@ async def run_bootstrap_job(
             persisted_boot_commitments.append(c_dto)
 
     # 3. Release PENDING_BOOTSTRAP_GATE threads & run single post-boot delta sync
+    from mail_organizer_v1.cognition.header_gate import evaluate_header_gate
+
     final_hid = init_history_id
     delta_count = 0
     if init_history_id is not None:
@@ -821,19 +823,54 @@ async def run_bootstrap_job(
                 continue
             d_clean = strip_quotes_and_boilerplate(d_env.body_text).authored_body_clean or d_env.body_text
             d_sender_canon = canonicalize_handle(d_env.sender_handle) or d_env.sender_handle
+            d_contact = contact_repo.get_by_handle(d_sender_canon)
+            d_tier = (
+                d_contact.relationship_tier
+                if d_contact is not None
+                else RelationshipTier.UNSCREENED
+            )
+            d_gate = evaluate_header_gate(
+                d_env,
+                self_handles=merged_aliases,
+                contact_tier=d_tier,
+                is_domain_sweep_rule=bool(d_contact and d_contact.is_domain_sweep_rule),
+            )
+            is_d_outbound = d_env.direction == EventDirection.OUTBOUND or d_sender_canon in {
+                canonicalize_handle(a) for a in merged_aliases if a.strip()
+            }
+            if is_d_outbound:
+                d_zone = UiZone.BRIEFING_WAITING
+                d_wf = ThreadWorkflowState.SENT_WAITING_THEM
+                d_act = RecipientAction.ACKNOWLEDGE_RECEIPT
+                d_ball = BallInCourt.COUNTERPARTY
+            elif d_gate.bypass_llm:
+                d_zone = d_gate.ui_zone
+                d_wf = d_gate.workflow_state
+                d_act = d_gate.recipient_action
+                d_ball = d_gate.ball_in_court
+            else:
+                d_zone = UiZone.ACTION_QUEUE
+                d_wf = ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                d_act = RecipientAction.DECIDE_APPROVE
+                d_ball = BallInCourt.USER
+
             d_thr = thread_repo.upsert_thread(
                 external_thread_id=d_env.external_thread_id,
                 channel=d_env.channel,
-                dek_scope=DekScope.WORK,
-                ui_zone=UiZone.ACTION_QUEUE,
-                workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
-                recipient_action=RecipientAction.DECIDE_APPROVE,
-                urgency_tier=UrgencyTier.NORMAL,
+                dek_scope=d_gate.dek_scope,
+                ui_zone=d_zone,
+                workflow_state=d_wf,
+                recipient_action=d_act,
+                urgency_tier=d_gate.urgency_tier,
                 subject=d_env.subject or "(no subject)",
+                ball_in_court=d_ball,
+                is_bcc_recipient=d_gate.is_bcc_recipient,
+                allow_one_tap_approve=False,
                 overlay_meta={
                     "external_thread_id": d_env.external_thread_id,
                     "sender_handle": d_sender_canon,
                     "sender_display_name": d_env.sender_display_name or d_sender_canon,
+                    "recipient_tier": d_tier.value,
                 },
                 now_utc=clk.now_utc(),
             )
@@ -843,7 +880,7 @@ async def run_bootstrap_job(
                 root_claim_hash=compute_root_claim_hash(d_clean, subject=d_env.subject),
                 direction=d_env.direction,
                 channel=d_env.channel,
-                dek_scope=DekScope.WORK,
+                dek_scope=d_gate.dek_scope,
                 occurred_at_utc=d_env.occurred_at_utc,
                 raw_body=d_env.body_text,
                 normalized_text=d_clean,
@@ -853,16 +890,37 @@ async def run_bootstrap_job(
     released_ids: list[str] = []
     for thr in thread_repo.list_threads_by_zone():
         if thr.workflow_state == ThreadWorkflowState.PENDING_BOOTSTRAP_GATE:
+            thr_evs = thread_repo.list_thread_events(thr.thread_id)
+            rel_last_outbound = bool(thr_evs and thr_evs[-1].direction == EventDirection.OUTBOUND)
             thread_repo.upsert_thread(
                 external_thread_id=thr.external_thread_id or f"ext:{thr.thread_id}",
                 thread_id=thr.thread_id,
                 channel=thr.channel,
                 dek_scope=thr.dek_scope,
-                ui_zone=UiZone.ACTION_QUEUE,
-                workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                ui_zone=UiZone.BRIEFING_WAITING if rel_last_outbound else UiZone.ACTION_QUEUE,
+                workflow_state=(
+                    ThreadWorkflowState.SENT_WAITING_THEM
+                    if rel_last_outbound
+                    else ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                ),
                 recipient_action=thr.recipient_action,
                 urgency_tier=thr.urgency_tier,
                 subject=thr.subject,
+                project_id=thr.project_id,
+                situation_id=thr.situation_id,
+                managerial_mode=thr.managerial_mode,
+                ball_in_court=BallInCourt.COUNTERPARTY if rel_last_outbound else thr.ball_in_court,
+                pre_t0_bucket=thr.pre_t0_bucket,
+                is_bcc_recipient=thr.is_bcc_recipient,
+                allow_one_tap_approve=thr.allow_one_tap_approve,
+                sla_due_utc=thr.sla_due_utc,
+                resurface_at_utc=thr.resurface_at_utc,
+                desktop_staged_slot_utc=thr.desktop_staged_slot_utc,
+                card_summary=thr.card_summary,
+                precomputed_diff=thr.precomputed_diff,
+                cnt_rev_rows=thr.cnt_rev_rows,
+                loss_aversion_banner=thr.loss_aversion_banner,
+                overlay_meta=thr.overlay_meta,
                 now_utc=clk.now_utc(),
             )
             released_ids.append(thr.thread_id)

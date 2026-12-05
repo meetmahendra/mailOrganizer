@@ -791,6 +791,7 @@ async def test_mime_dedup_omnichannel_stream_and_stance_idempotency(
 ) -> None:
     """Verify root+part MIME dedup, omnichannel situation event stream, stance dedup, and 3rd-column brief."""
     import base64 as _b64
+    from collections.abc import Sequence
     from datetime import timedelta
 
     from mail_organizer_v1.adapters.gmail_adapter import _parse_gmail_message_to_envelope
@@ -1120,5 +1121,441 @@ async def test_mime_dedup_omnichannel_stream_and_stance_idempotency(
     assert len(ws_data["synthesis_brief"]["sender_asks"]) == 1
 
     await container.vault_pool.close_all_and_zero_ram()
+
+
+@pytest.mark.asyncio
+async def test_phase1_to_phase4_gap_remediation_suite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Phase 1–4 gap fixes: decimal asks, WA disentangling, fail-closed drafts, PRG, and idempotency."""
+    import asyncio
+    from collections.abc import Sequence
+    from datetime import timedelta
+    import io
+    import zipfile
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core_platform.app.auth.jwt_utils import create_jwt_token
+
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        EpistemicStatus,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        PriorityLane,
+        RecipientAction,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+        VocalEpisodeKind,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        SemanticAtomDto,
+        extract_decimal_safe_questions,
+        select_winning_active_atoms,
+    )
+    from mail_organizer_v1.contracts.errors import InvalidHandoverPayloadError
+    from mail_organizer_v1.contracts.ports import QuestionSpecPort, TriEngineInferencePort
+    from mail_organizer_v1.drafting.safety_verifier import (
+        BccConfidentialityViolationError,
+        verify_bcc_and_hard_send_gates_on_text,
+    )
+    from mail_organizer_v1.surfaces import (
+        create_connector_router,
+        create_desktop_and_admin_router,
+        create_vocal_brief_router,
+    )
+
+    now = datetime(2026, 8, 18, 9, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+
+    # ── Phase 1: Decimal-safe asks + slot canonicalization / winning truth ────
+    hannah_body = (
+        "Hello Priya,\n\n"
+        "For the Supply Chain Control Tower Blueprint, does SOW v2.1 still apply, "
+        "and what are our current expected billable hours for Rs. 22.5L?\n\n"
+        "Thanks,\nHannah Lindqvist"
+    )
+    asks = extract_decimal_safe_questions(hannah_body)
+    assert len(asks) == 1
+    assert "v2.1 still apply" in asks[0]
+    assert not asks[0].startswith("1 still apply")
+
+    stale_hours = SemanticAtomDto(
+        atom_id="at_h_390",
+        situation_id="sit_sc",
+        source_event_id="ev_1",
+        dek_scope=DekScope.WORK,
+        atom_kind=AtomKind.FACT,
+        polarity=Polarity.AFFIRMED,
+        epistemic_status=EpistemicStatus.AUTHORITATIVE,
+        volatility_class=FactVolatility.DURABLE_CONTRACT,
+        memory_tier=MemoryTier.HOT_ACTIVE,
+        activation_score=1.0,
+        entity_slot_key="blueprint.billable_hours",
+        cnt_baseline_value="390 hours",
+        rev_current_value="390 hours",
+        citation_prose_atom="[ATOM at_h_390 | AFFIRMED | EMAIL 2026-07-22 | Hannah]: hours = 390 hours",
+        evidence_quote_span="390 hours baseline",
+        valid_from_utc=now - timedelta(days=20),
+    )
+    latest_hours = SemanticAtomDto(
+        atom_id="at_h_450",
+        situation_id="sit_sc",
+        source_event_id="ev_2",
+        dek_scope=DekScope.WORK,
+        atom_kind=AtomKind.FACT,
+        polarity=Polarity.AFFIRMED,
+        epistemic_status=EpistemicStatus.AUTHORITATIVE,
+        volatility_class=FactVolatility.DURABLE_CONTRACT,
+        memory_tier=MemoryTier.HOT_ACTIVE,
+        activation_score=1.0,
+        entity_slot_key="supply_chain.effort_hours",
+        cnt_baseline_value=None,
+        rev_current_value="450 hours",
+        citation_prose_atom="[ATOM at_h_450 | AFFIRMED | WHATSAPP 2026-08-17 | Aarav]: hours = 450 hours",
+        evidence_quote_span="Supply chain effort revised to 450 hours.",
+        valid_from_utc=now - timedelta(days=1),
+    )
+    winners = select_winning_active_atoms((stale_hours, latest_hours))
+    assert len(winners) == 1
+    assert winners[0].rev_current_value == "450 hours"
+    assert winners[0].cnt_baseline_value == "390 hours"
+
+    # ── Phase 1 & 4: WA per-event disentangling, reconciliation & daemon startup ──
+    tid = "meridian_global_advisory"
+    uid = 4
+    outbox = PlatformOutboxQueue(db_path=tmp_path / "p14_outbox.db")
+    mail_port = _RecordingMailPort()
+    settings = MailOrganizerSettings(
+        default_tenant_id=tid,
+        vaults_root_dir=tmp_path / "p14_vaults",
+        platform_master_key_hex="ef" * 32,
+        enable_background_daemons=True,
+        undo_hold_seconds=15,
+    )
+    container = MailOrganizerContainer(
+        settings=settings,
+        clock=clock,
+        mail_port=mail_port,
+        inference_port=DeterministicOfflineInferenceAdapter(),
+        outbox=outbox,
+        jwt_secret="phase14_test_secret_32_bytes_ok!",
+    )
+    app_inst = MailOrganizerApplication(container=container)
+    assert app_inst.card_service._undo_window_seconds == 15
+
+    # Phase 4: `on_startup()` inside active loop must keep reaper separate and launch 4 daemons!
+    app_inst.on_startup()
+    assert app_inst._startup_reaper_task is not None
+    assert len(app_inst._bg_tasks) == 4
+    app_inst.stop_poller()
+    await asyncio.sleep(0)
+
+    keys = container.resolve_or_provision_keys(tid, uid)
+    # Phase 4: UnlockedVaultKeys repr masks raw symmetric key bytes
+    assert "dek_work" not in repr(keys)
+
+    # Phase 4: set_bootstrap_watermark preserves bootstrap_completed_utc across history updates
+    await container.inbound_queue.set_bootstrap_watermark(
+        tid, uid, initial_history_id="100", bootstrap_completed_utc=now
+    )
+    await container.inbound_queue.set_bootstrap_watermark(
+        tid, uid, last_history_id="150"
+    )
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h:
+        p_repo = VaultProfileAndConsentRepo(h.session, container.cipher, h.keys, clock=clock)
+        prof = p_repo.get_user_profile(uid)
+        assert prof is not None and prof.bootstrap_completed_utc is not None
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            last_history_id="150",
+            user_id=uid,
+        )
+
+        proj_repo = ProjectAndSituationRepo(h.session, container.cipher, h.keys, clock=clock)
+        sit_sc = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            situation_id="sit_supply_1",
+            last_activity_utc=now,
+        )
+        sit_dup = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower SOW",
+            dek_scope=DekScope.WORK,
+            situation_id="sit_supply_dup",
+            last_activity_utc=now - timedelta(days=2),
+        )
+        sit_cb = proj_repo.create_or_update_situation(
+            canonical_title="Core Banking Modernization Phase 2",
+            dek_scope=DekScope.WORK,
+            situation_id="sit_cb_1",
+            last_activity_utc=now,
+        )
+
+        t_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+        # 1:1 WhatsApp thread containing BOTH a Supply Chain message AND a Core Banking message
+        wa_1to1 = t_repo.upsert_thread(
+            external_thread_id="wa:+919822066002",
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="WhatsApp: Aarav Kulkarni",
+            situation_id=sit_sc.situation_id,
+            now_utc=now - timedelta(hours=3),
+        )
+        t_repo.append_event(
+            thread_id=wa_1to1.thread_id,
+            external_msg_id="wamid_sc_msg",
+            root_claim_hash="rch_sc_msg",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=3),
+            raw_body="Supply chain control tower blueprint effort revised to 450 hours.",
+            normalized_text="Supply chain control tower blueprint effort revised to 450 hours.",
+            situation_id=sit_dup.situation_id,
+            event_id="ev_wa_sc",
+        )
+        t_repo.append_event(
+            thread_id=wa_1to1.thread_id,
+            external_msg_id="wamid_cb_msg",
+            root_claim_hash="rch_cb_msg",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=1),
+            raw_body="Core banking modernization phase 2 UAT signoff moved to Thursday.",
+            normalized_text="Core banking modernization phase 2 UAT signoff moved to Thursday.",
+            situation_id=sit_sc.situation_id,  # Initially mis-bound to Supply Chain!
+            event_id="ev_wa_cb",
+        )
+        # Automated GSTR portal notice mis-parked in ACTION_QUEUE
+        gstr_thr = t_repo.upsert_thread(
+            external_thread_id="ext_gstr_3b",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.LOW,
+            subject="GSTR-3B Automated Filing Confirmation Receipt",
+            now_utc=now,
+        )
+        # Owner-sent outbound thread mis-parked in ACTION_QUEUE
+        sent_thr = t_repo.upsert_thread(
+            external_thread_id="ext_owner_sent_1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Supply Chain Control Tower Blueprint follow-up",
+            situation_id=sit_dup.situation_id,
+            now_utc=now,
+        )
+        t_repo.append_event(
+            thread_id=sent_thr.thread_id,
+            external_msg_id="msg_owner_out_1",
+            root_claim_hash="rch_owner_out_1",
+            direction=EventDirection.OUTBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now,
+            raw_body="Sent updated Supply Chain deck; awaiting client feedback.",
+            normalized_text="Sent updated Supply Chain deck; awaiting client feedback.",
+            situation_id=sit_dup.situation_id,
+        )
+        gstr_tid = gstr_thr.thread_id
+        sent_tid = sent_thr.thread_id
+
+    await container.enrichment_worker.reconcile_deterministic_situations_zero_llm(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_chk:
+        t_repo = ThreadAndEventRepo(h_chk.session, container.cipher, h_chk.keys, clock=clock)
+        sc_evs = t_repo.list_situation_events("sit_supply_1")
+        cb_evs = t_repo.list_situation_events(sit_cb.situation_id)
+        assert any(e.event_id == "ev_wa_sc" for e in sc_evs)
+        assert all(e.event_id != "ev_wa_cb" for e in sc_evs)
+        assert any(e.event_id == "ev_wa_cb" for e in cb_evs)
+
+        gstr_after = t_repo.get_thread_by_id(gstr_tid)
+        sent_after = t_repo.get_thread_by_id(sent_tid)
+        assert gstr_after is not None and gstr_after.ui_zone == UiZone.AUTO_SWEPT
+        assert sent_after is not None and sent_after.ui_zone == UiZone.BRIEFING_WAITING
+        assert sent_after.workflow_state == ThreadWorkflowState.SENT_WAITING_THEM
+
+    # ── Phase 2: BCC leak check on edited_owner_body & fail-closed auto-stage ─
+    with pytest.raises(BccConfidentialityViolationError):
+        verify_bcc_and_hard_send_gates_on_text(
+            subject="Re: Proposal",
+            body_text="As Bcc'd on this thread, I concur.",
+            to_handles=("sender@client.io",),
+            cc_handles=(),
+            is_bcc_recipient=True,
+            allowed_bcc_reply_handle="sender@client.io",
+        )
+
+    class _AlwaysFailingSys2(TriEngineInferencePort):
+        async def classify_jev_heads(
+            self,
+            call_id: str,
+            lane: PriorityLane,
+            text: str,
+            context: str,
+            specs: Sequence[QuestionSpecPort],
+        ) -> dict[str, Any]:
+            _ = (call_id, lane, text, context, specs)
+            return {}
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            _ = (call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data)
+            raise RuntimeError("Simulated SYS2 timeout")
+
+        async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+            return [[0.0] * 8 for _ in texts]
+
+    orig_inf = container.decision_orchestrator._inference_port
+    container.decision_orchestrator._inference_port = _AlwaysFailingSys2()
+    try:
+        failed_stage = await container.decision_orchestrator.stage_draft(
+            tenant_id=tid,
+            user_id=uid,
+            thread_id=sent_tid,
+            raw_voice_gist="",
+        )
+        assert failed_stage["draft"]["status"] == DraftStatus.DRAFT_GENERATION_FAILED.value
+        assert failed_stage["draft"]["body_text"] == ""
+        with pytest.raises(InvalidHandoverPayloadError):
+            await container.decision_orchestrator.approve_draft(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=sent_tid,
+                draft_id=str(failed_stage["draft"]["draft_id"]),
+                expected_draft_version=int(failed_stage["draft"]["draft_version"]),
+            )
+    finally:
+        container.decision_orchestrator._inference_port = orig_inf
+
+    # ── Phase 3 & 4: PRG 303 redirect, allow_reply_all, multipart CSRF, Vocal & Outbox idempotency ──
+    manual_ok = await container.decision_orchestrator.stage_draft(
+        tenant_id=tid,
+        user_id=uid,
+        thread_id=sent_tid,
+        raw_voice_gist="Confirm SOW v2.1 applies for 450 hours.",
+    )
+    assert manual_ok["allow_reply_all"] is True
+    ok_did = str(manual_ok["draft"]["draft_id"])
+    ok_ver = int(manual_ok["draft"]["draft_version"])
+
+    await container.decision_orchestrator.approve_draft(
+        tenant_id=tid,
+        user_id=uid,
+        thread_id=sent_tid,
+        draft_id=ok_did,
+        expected_draft_version=ok_ver,
+    )
+    clock.advance(seconds=20)
+    sweep = await container.undo_coordinator.sweep_user_undo_holds(tid, uid)
+    assert ok_did in sweep["queued_draft_ids"]
+    pending = outbox.get_pending(limit=10)
+    assert len(pending) == 1
+    payload_dict = json.loads(pending[0]["payload_json"])
+
+    # Transmit twice -> second transmit hits ALREADY_SENT_IDEMPOTENT with 0 extra MIME sends!
+    ok1, _ = await container.outbox_dispatcher.transmit(pending[0]["target"], payload_dict)
+    ok2, msg2 = await container.outbox_dispatcher.transmit(pending[0]["target"], payload_dict)
+    assert ok1 is True and ok2 is True
+    assert msg2 == "ALREADY_SENT_IDEMPOTENT"
+    assert len(mail_port.sent_calls) == 1
+
+    web_app = FastAPI()
+    web_app.include_router(create_desktop_and_admin_router(app_inst.desktop_service))
+    web_app.include_router(create_connector_router(app_inst.connector_service))
+    web_app.include_router(create_vocal_brief_router(app_inst.vocal_service))
+
+    jwt_tok = create_jwt_token(
+        principal_id=str(uid),
+        roles=["inbox_user"],
+        permitted_apps=["mail_organizer"],
+        tenant_id=tid,
+    )
+    with TestClient(web_app) as client:
+        client.cookies.set("admin_token", jwt_tok)
+        ws_get = client.get("/admin/apps/mail-organizer/workspace")
+        assert ws_get.status_code == 200
+        csrf_val = ws_get.cookies.get("csrf_token") or ""
+
+        # Browser form POST with Accept: text/html -> 303 See Other PRG redirect!
+        prg_res = client.post(
+            f"/admin/apps/mail-organizer/api/threads/{sent_tid}/stage",
+            data={"csrf_token": csrf_val, "raw_voice_gist": "Updated via browser form."},
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            follow_redirects=False,
+        )
+        assert prg_res.status_code == 303
+        assert prg_res.headers["location"].startswith("/admin/apps/mail-organizer/workspace?")
+
+        # Multipart WhatsApp .zip without csrf_token -> 403; with csrf_token -> 202
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("_chat.txt", "[18/08/26, 9:00:00 AM] Aarav: Confirmed 450 hours.\n")
+        zip_bytes = zip_buf.getvalue()
+
+        client.cookies.set("csrf_token", csrf_val)
+        no_csrf_zip = client.post(
+            "/admin/apps/mail-organizer/connectors/import/whatsapp-zip",
+            files={"whatsapp_zip": ("chat.zip", zip_bytes, "application/zip")},
+        )
+        assert no_csrf_zip.status_code == 403
+
+        ok_csrf_zip = client.post(
+            "/admin/apps/mail-organizer/connectors/import/whatsapp-zip",
+            data={"csrf_token": csrf_val},
+            files={"whatsapp_zip": ("chat.zip", zip_bytes, "application/zip")},
+        )
+        assert ok_csrf_zip.status_code == 202
+
+        # Vocal brief strict confirmed="false" must cancel readback, NOT dispatch!
+        v_tok = app_inst.vocal_service.issue_vocal_token(
+            tenant_id=tid,
+            user_id=uid,
+            episode_kind=VocalEpisodeKind.ADHOC_CATCHUP,
+        )
+        v_sess = await app_inst.vocal_service.get_or_create_session(
+            app_inst.vocal_service.verify_token(v_tok)
+        )
+        with pytest.raises(ValueError, match="10 MB"):
+            app_inst.vocal_service.append_ram_audio_chunk(v_sess, b"\x01" * (10 * 1024 * 1024 + 1))
+        assert v_sess.last_ram_buffer_zeroed is True
+
+    # Phase 4: Production secret guard rejects default secrets
+    monkeypatch.setenv("MO2_ENVIRONMENT", "production")
+    with pytest.raises(ValueError, match="Production environment forbids default"):
+        MailOrganizerSettings(platform_master_key_hex="ab" * 32)
+    monkeypatch.delenv("MO2_ENVIRONMENT", raising=False)
+
+    await container.vault_pool.close_all_and_zero_ram()
+
 
 

@@ -159,8 +159,26 @@
 
     <section class="card" aria-label="{{ t('apps.mail_organizer.connectors.pat_form_heading') }}">
       <h2>{{ t('apps.mail_organizer.connectors.pat_form_heading') }}</h2>
-      <form method="post" action="{{ admin_app_prefix }}/connectors/jira" data-form="connector-config">
+      <form method="post" action="{{ admin_app_prefix }}/connectors/configure" data-form="connector-config">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="conn-provider">{{ t('apps.mail_organizer.connectors.provider_select_label') }}</label>
+        <select id="conn-provider" name="provider_key">
+          <option value="jira">{{ t('apps.mail_organizer.connectors.provider_jira') }}</option>
+          <option value="linear">{{ t('apps.mail_organizer.connectors.provider_linear') }}</option>
+          <option value="asana">{{ t('apps.mail_organizer.connectors.provider_asana') }}</option>
+          <option value="clickup">{{ t('apps.mail_organizer.connectors.provider_clickup') }}</option>
+          <option value="salesforce">{{ t('apps.mail_organizer.connectors.provider_salesforce') }}</option>
+          <option value="hubspot">{{ t('apps.mail_organizer.connectors.provider_hubspot') }}</option>
+          <option value="zoho_crm">{{ t('apps.mail_organizer.connectors.provider_zoho_crm') }}</option>
+          <option value="pipedrive">{{ t('apps.mail_organizer.connectors.provider_pipedrive') }}</option>
+          <option value="google_calendar">{{ t('apps.mail_organizer.connectors.provider_google_calendar') }}</option>
+          <option value="google_drive">{{ t('apps.mail_organizer.connectors.provider_google_drive') }}</option>
+          <option value="onedrive">{{ t('apps.mail_organizer.connectors.provider_onedrive') }}</option>
+          <option value="sharepoint">{{ t('apps.mail_organizer.connectors.provider_sharepoint') }}</option>
+          <option value="dropbox">{{ t('apps.mail_organizer.connectors.provider_dropbox') }}</option>
+          <option value="confluence">{{ t('apps.mail_organizer.connectors.provider_confluence') }}</option>
+          <option value="notion">{{ t('apps.mail_organizer.connectors.provider_notion') }}</option>
+        </select>
         <label for="conn-auth-mode">{{ t('apps.mail_organizer.connectors.auth_mode_label') }}</label>
         <select id="conn-auth-mode" name="auth_mode">
           <option value="USER_OAUTH">{{ t('apps.mail_organizer.connectors.mode_user_oauth') }}</option>

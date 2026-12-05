@@ -75,7 +75,7 @@ FORBIDDEN_AI_CLICHES: Final[tuple[str, ...]] = (
 )
 
 _BCC_BODY_LEAK_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:was\s+bcc['’]?d|on\s+bcc\b|blind[- ]copied|bcc['’]?ed\s+me|via\s+bcc)\b",
+    r"\b(?:was\s+bcc['’]?e?d|bcc['’]?e?d\s+(?:me|on|in|to)|as\s+bcc['’]?e?d|(?:on|in|via)\s+bcc\b|blind[- ]copied)\b",
     re.IGNORECASE,
 )
 
@@ -192,6 +192,48 @@ def extract_cloud_drive_urls(text: str) -> tuple[str, ...]:
     """Extract Google Drive / Docs / SharePoint / OneDrive / Dropbox URLs from `text`."""
     urls = [m.group(0).rstrip(".,;)") for m in _CLOUD_DRIVE_URL_RE.finditer(text or "")]
     return tuple(dict.fromkeys(urls))
+
+
+def verify_bcc_and_hard_send_gates_on_text(
+    *,
+    subject: str,
+    body_text: str,
+    to_handles: Sequence[str],
+    cc_handles: Sequence[str],
+    is_bcc_recipient: bool = False,
+    allowed_bcc_reply_handle: str | None = None,
+    bcc_handles: Sequence[str] = (),
+    reply_all_requested: bool = False,
+) -> None:
+    """Enforce `GATE-1` BCC confidentiality lock on any outbound or owner-edited draft text."""
+    bcc_norm = {canonicalize_handle(h) for h in bcc_handles if h.strip()}
+    visible_out = [canonicalize_handle(h) for h in (*to_handles, *cc_handles) if h.strip()]
+    subj_body_low = f"{subject}\n{body_text}".casefold()
+
+    if is_bcc_recipient:
+        if reply_all_requested or len(cc_handles) > 0 or len(to_handles) > 1:
+            raise BccConfidentialityViolationError(
+                "GATE-1 violation: Reply-All or multi-recipient expansion on BCC thread blocked."
+            )
+        if (
+            allowed_bcc_reply_handle
+            and to_handles
+            and canonicalize_handle(to_handles[0]) != canonicalize_handle(allowed_bcc_reply_handle)
+        ):
+            raise BccConfidentialityViolationError(
+                "GATE-1 violation: BCC reply addressed to someone other than original sender."
+            )
+
+    for bh in bcc_norm:
+        if bh in visible_out or (bh and bh in subj_body_low):
+            raise BccConfidentialityViolationError(
+                f"GATE-1 violation: BCC recipient handle '{bh}' leaked into outbound draft."
+            )
+
+    if _BCC_BODY_LEAK_RE.search(body_text or "") is not None:
+        raise BccConfidentialityViolationError(
+            "GATE-1 violation: Outbound draft prose discloses confidential BCC status."
+        )
 
 
 class SafetyVerificationReport(BaseModel):
@@ -625,6 +667,8 @@ async def verify_outbound_draft_safety(
             soft_gates_passed = bool(
                 eval_res["gate2_ok"] and eval_res["gate3_ok"] and eval_res["gate4_ok"]
             )
+        except (BccConfidentialityViolationError, PermissionError):
+            raise
         except Exception:
             soft_gates_passed = False
 
@@ -652,9 +696,15 @@ async def verify_outbound_draft_safety(
         if soft_gates_passed
         else DraftStatus.DRAFT_GENERATION_FAILED
     )
+    safe_body = (
+        ""
+        if final_status == DraftStatus.DRAFT_GENERATION_FAILED
+        else working_draft.body_text
+    )
     updated_draft = working_draft.model_copy(
         update={
             "status": final_status,
+            "body_text": safe_body,
             "mixed_domain_warning": mixed_dom,
             "unshared_cloud_link_warning": len(unshared_tuple) > 0,
             "unshared_drive_urls": unshared_tuple,
@@ -710,6 +760,7 @@ __all__ = [
     "FORBIDDEN_AI_CLICHES",
     "SafetyVerificationReport",
     "extract_cloud_drive_urls",
+    "verify_bcc_and_hard_send_gates_on_text",
     "verify_outbound_draft_safety",
     "proc_c07_verify_safety",
 ]

@@ -259,6 +259,7 @@ async def compose_voice_gist_draft(
     style_profiler: BayesianCohortStyleProfiler | None = None,
     inference_port: TriEngineInferencePort | None = None,
     trusted_context_xml: str = "",
+    inbound_body_context: str = "",
     require_sys2: bool = False,
     now_utc: datetime,
     speaker_tz: str = "Asia/Kolkata",
@@ -354,8 +355,13 @@ async def compose_voice_gist_draft(
     sys2_failed = False
     if not stepback_needed:
         if inference_port is not None:
+            clean_inbound_ctx = " ".join((inbound_body_context or "").strip().split())[:1400]
+            inbound_line = (
+                f"LatestInboundMessage: {clean_inbound_ctx}\n" if clean_inbound_ctx else ""
+            )
             untrusted_payload = (
                 f"Subject: {reply_subject}\n"
+                f"{inbound_line}"
                 f"EnabledOwnerClauses: {enabled_clauses}\n"
                 f"SenderAsks: {list(sender_asks)}\n"
                 f"TargetGreeting: {rendered_greeting or 'NONE'} | TargetSignoff: {rendered_signoff or 'NONE'}"
@@ -408,8 +414,12 @@ async def compose_voice_gist_draft(
             sender_asks=sender_asks,
             stepback_reason=stepback_reason or "SENSITIVE_TOPIC",
         )
-    elif require_sys2 and sys2_failed:
-        # Fail-closed per STEP_04C § 3.4: zero canned/echoed fallback prose on live paths!
+    elif (
+        (require_sys2 or inference_port is not None)
+        and sys2_failed
+        and (require_sys2 or (not bool(raw_voice_gist and raw_voice_gist.strip()) and pills is None))
+    ):
+        # Fail-closed per STEP_04C § 3.4: zero canned/echoed fallback prose when auto-stage SYS2 fails!
         draft_status = DraftStatus.DRAFT_GENERATION_FAILED
         draft_mode = DraftMode.FULL_PROSE_DRAFT
         dispatch_mode = DraftDispatchMode.STAGE_NATIVE_DRAFT

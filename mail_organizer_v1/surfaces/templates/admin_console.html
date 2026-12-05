@@ -214,11 +214,13 @@
         <textarea id="tier2-holiday-csv" name="holiday_csv" rows="3"></textarea>
         <label for="tier2-privacy-mode">{{ t('apps.mail_organizer.admin.policy_mode_select_label') }}</label>
         <select id="tier2-privacy-mode" name="privacy_mode">
+          <option value="">{{ t('apps.mail_organizer.admin.keep_current_policy') }}</option>
           <option value="MODE_A_STRICT_ZERO_KNOWLEDGE">{{ t('apps.mail_organizer.admin.mode_a_option') }}</option>
           <option value="MODE_B_AUDITED_CONTINUITY_ESCROW">{{ t('apps.mail_organizer.admin.mode_b_option') }}</option>
         </select>
         <label for="tier2-dpdp-mode">{{ t('apps.mail_organizer.admin.dpdp_mode_select_label') }}</label>
         <select id="tier2-dpdp-mode" name="dpdp_consent_mode">
+          <option value="">{{ t('apps.mail_organizer.admin.keep_current_policy') }}</option>
           <option value="ALL_PARTY_CONSENT">{{ t('apps.mail_organizer.admin.dpdp_all_party') }}</option>
           <option value="TWO_PARTY_EXPLICIT_NOTICE">{{ t('apps.mail_organizer.admin.dpdp_two_party') }}</option>
         </select>

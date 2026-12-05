@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 import hashlib
+import re
 from typing import Any, Final, Literal
 import uuid
 
@@ -68,7 +69,9 @@ from mail_organizer_v1.contracts.envelopes import (
     RevocationChecklistItem,
     StagedDraftDto,
     VoiceGistPill,
+    extract_decimal_safe_questions,
     format_trusted_atoms_xml,
+    select_winning_active_atoms,
 )
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
@@ -106,7 +109,10 @@ from mail_organizer_v1.domain.semantic_atom_graph import (
     mutate_slot_atoms,
 )
 from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
-from mail_organizer_v1.drafting.safety_verifier import verify_outbound_draft_safety
+from mail_organizer_v1.drafting.safety_verifier import (
+    verify_bcc_and_hard_send_gates_on_text,
+    verify_outbound_draft_safety,
+)
 from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
 from mail_organizer_v1.orchestrator.async_enrichment_worker import AsyncEnrichmentWorker
 from mail_organizer_v1.orchestrator.learning_flywheel import LearningFlywheel
@@ -128,7 +134,11 @@ from mail_organizer_v1.storage.repositories import (
     VaultProfileAndConsentRepo,
     canonicalize_handle,
 )
-from mail_organizer_v1.storage.vault_models import StaffChaseModel, StagedDraftModel
+from mail_organizer_v1.storage.vault_models import (
+    AttachmentVaultModel,
+    StaffChaseModel,
+    StagedDraftModel,
+)
 
 _CRM_PROVIDERS: Final[frozenset[ExternalProviderKey]] = frozenset(
     {
@@ -191,6 +201,7 @@ class UserDecisionOrchestrator:
         ) = None,
         cipher: VaultCipherPort | None = None,
         clock: ClockPort | None = None,
+        undo_window_seconds: int = UndoHoldSeconds,
     ) -> None:
         self._vault_pool = vault_pool
         self._tenant_service = tenant_service
@@ -209,6 +220,7 @@ class UserDecisionOrchestrator:
         self._sender_info_resolver = sender_info_resolver
         self._cipher: VaultCipherPort = cipher if cipher is not None else vault_pool
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
+        self._undo_window_seconds = max(1, int(undo_window_seconds))
 
     def _outbox_queue(self) -> PlatformOutboxQueue:
         return self._outbox if self._outbox is not None else get_platform_outbox()
@@ -360,9 +372,16 @@ class UserDecisionOrchestrator:
                 else (existing.attached_vault_ids if existing is not None else ())
             )
             active_atoms = (
-                atom_repo.list_situation_hot_atoms(thread.situation_id)
+                list(select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id)))
                 if thread.situation_id is not None
                 else []
+            )
+            thr_evs_draft = thr_repo.list_thread_events(thread.thread_id)
+            inb_evs_draft = [e for e in thr_evs_draft if e.direction.value == "INBOUND"]
+            latest_inbound_txt = (
+                inb_evs_draft[-1].normalized_text
+                if inb_evs_draft
+                else (thr_evs_draft[-1].normalized_text if thr_evs_draft else "")
             )
             existing_draft_id = existing.draft_id if existing is not None else None
 
@@ -408,9 +427,14 @@ class UserDecisionOrchestrator:
             if self._flywheel is not None
             else None
         )
-        ov_sender_asks = tuple(
-            str(x) for x in thread.overlay_meta.get("sender_asks", []) if str(x).strip()
+        raw_ov_asks = tuple(
+            str(x).strip() for x in thread.overlay_meta.get("sender_asks", []) if str(x).strip()
         )
+        ov_sender_asks = tuple(
+            q for q in dict.fromkeys(raw_ov_asks) if len(q) >= 8 and not re.match(r"^\d+\s+", q)
+        )
+        if not ov_sender_asks and latest_inbound_txt:
+            ov_sender_asks = extract_decimal_safe_questions(latest_inbound_txt, max_questions=5)
         ov_tone_flag = str(thread.overlay_meta.get("tone_flag") or "NEUTRAL")
         # Compose & run 7-Gate Safety Verifier OUTSIDE write_lock so CloudDriveResolver never self-deadlocks
         composed = await compose_voice_gist_draft(
@@ -432,7 +456,12 @@ class UserDecisionOrchestrator:
             attached_vault_ids=resolved_att,
             inference_port=self._inference_port,
             trusted_context_xml=atoms_ctx_xml,
-            require_sys2=(self._inference_port is not None),
+            inbound_body_context=latest_inbound_txt,
+            require_sys2=(
+                self._inference_port is not None
+                and not bool(raw_voice_gist and raw_voice_gist.strip())
+                and pills is None
+            ),
             now_utc=now_utc,
             draft_id=existing_draft_id,
             draft_version=curr_ver + 1,
@@ -499,7 +528,6 @@ class UserDecisionOrchestrator:
         if_match: str | None = None,
     ) -> dict[str, Any]:
         """Approve a staged draft (`STAGE_NATIVE_DRAFT` or `SEND_30S_UNDO` grace hold)."""
-        _ = (acknowledge_amount_mismatch, if_match)
         clean_tid = tenant_id.strip()
         now_utc = self._clock.now_utc()
         ext_tid = self._resolve_ext_tid(clean_tid, user_id, thread_id)
@@ -511,6 +539,7 @@ class UserDecisionOrchestrator:
             keys: UnlockedVaultKeys = getattr(handle, "keys")
             thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
             draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
+            att_repo = AttachmentAndExtLinkRepo(session, self._cipher, keys, clock=self._clock)
 
             thread = thr_repo.get_thread_by_id(thread_id)
             if thread is None:
@@ -521,13 +550,59 @@ class UserDecisionOrchestrator:
             draft = draft_repo.get_draft(draft_id)
             if draft is None or draft.thread_id != thread.thread_id:
                 raise StaleDraftVersionConflictError(f"Draft '{draft_id}' not found.")
+            if if_match is not None and if_match.strip():
+                expected_etag = _format_etag(thread_id, draft.draft_version)
+                if if_match.strip() != expected_etag:
+                    raise StaleDraftVersionConflictError(
+                        f"If-Match {if_match!r} conflicts with current ETag {expected_etag!r}."
+                    )
             if draft.draft_version != expected_draft_version:
                 raise StaleDraftVersionConflictError(
                     f"Expected version {expected_draft_version}, got {draft.draft_version}."
                 )
 
-            if thread.is_bcc_recipient and (reply_all or len(draft.cc_handles) > 0):
-                raise BccReplyLeakBlockedError("BCC confidentiality lock blocks Reply-All.")
+            chases_open = [
+                c
+                for c in session.scalars(
+                    select(StaffChaseModel).where(StaffChaseModel.thread_id == thread.thread_id)
+                ).all()
+                if c.status == StaffChaseStatus.AMOUNT_MISMATCH_HOLD.value
+            ]
+            has_att_mismatch = False
+            for ev_r in thr_repo.list_thread_events(thread.thread_id):
+                for vid_row in session.scalars(
+                    select(AttachmentVaultModel.vault_file_id).where(
+                        AttachmentVaultModel.source_event_id == ev_r.event_id
+                    )
+                ).all():
+                    att_dto = att_repo.get_attachment(vid_row)
+                    if att_dto is not None and not att_dto.arithmetic_verified:
+                        has_att_mismatch = True
+                        break
+                if has_att_mismatch:
+                    break
+            if (chases_open or has_att_mismatch) and not acknowledge_amount_mismatch:
+                raise InvalidHandoverPayloadError(
+                    "AMOUNT_MISMATCH_HOLD: explicit acknowledge_amount_mismatch=True required before approval."
+                )
+
+            ov_bcc = tuple(str(x) for x in thread.overlay_meta.get("bcc_handles", []) if str(x).strip())
+            ov_sh = str(thread.overlay_meta.get("sender_handle") or "").strip() or None
+            cand_body = (
+                edited_owner_body.strip()
+                if edited_owner_body is not None and edited_owner_body.strip()
+                else draft.body_text
+            )
+            verify_bcc_and_hard_send_gates_on_text(
+                subject=draft.subject,
+                body_text=cand_body,
+                to_handles=draft.to_handles,
+                cc_handles=draft.cc_handles,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allowed_bcc_reply_handle=ov_sh,
+                bcc_handles=ov_bcc,
+                reply_all_requested=reply_all,
+            )
 
             active_expected = expected_draft_version
             if edited_owner_body is not None and edited_owner_body.strip():
@@ -536,12 +611,17 @@ class UserDecisionOrchestrator:
                         update={
                             "body_text": edited_owner_body.strip(),
                             "draft_mode": DraftMode.FULL_PROSE_DRAFT,
+                            "status": DraftStatus.STAGED,
                         }
                     ),
                     is_user_edit=True,
                     now_utc=now_utc,
                 )
                 active_expected = draft.draft_version
+            elif draft.status == DraftStatus.DRAFT_GENERATION_FAILED:
+                raise InvalidHandoverPayloadError(
+                    "Cannot approve a DRAFT_GENERATION_FAILED draft without edited_owner_body or re-staging."
+                )
 
             if (
                 len(draft.attached_vault_ids) == 0
@@ -590,7 +670,7 @@ class UserDecisionOrchestrator:
                     "etag": etag,
                 }
 
-            send_after = now_utc + timedelta(seconds=UndoHoldSeconds)
+            send_after = now_utc + timedelta(seconds=self._undo_window_seconds)
             upd = draft_repo.compare_and_swap_draft_status(
                 draft.draft_id,
                 expected_version=active_expected,

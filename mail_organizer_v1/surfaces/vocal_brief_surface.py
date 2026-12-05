@@ -84,6 +84,8 @@ TEMPLATES_DIR: Final[Path] = Path(__file__).resolve().parent / "templates"
 VOCAL_JWT_PURPOSE: Final[str] = "mo2_vocal_brief"
 DEFAULT_VOCAL_TOKEN_TTL_SECONDS: Final[int] = 1_800
 MAX_VAD_BARGE_IN_ACK_MS: Final[float] = 500.0
+MAX_RAM_AUDIO_BUFFER_BYTES: Final[int] = 10 * 1024 * 1024
+MAX_CACHED_VOCAL_SESSIONS: Final[int] = 128
 
 
 class VocalFsmState(StrEnum):
@@ -561,9 +563,27 @@ class VocalBriefSurfaceService:
         self,
         claims: VerifiedVocalBriefClaims,
     ) -> VocalSessionState:
+        now_utc = self._clock.now_utc()
+        expired_jtis = [
+            jti_k
+            for jti_k, s_val in list(self._sessions.items())
+            if s_val.claims.expires_at_utc <= now_utc and jti_k != claims.jti
+        ]
+        for jti_k in expired_jtis:
+            popped = self._sessions.pop(jti_k, None)
+            if popped is not None:
+                zero_ram_audio_buffer(popped.ram_audio_buffer)
+                popped.ram_audio_buffer.clear()
+
         existing = self._sessions.get(claims.jti)
         if existing is not None:
             return existing
+        if len(self._sessions) >= MAX_CACHED_VOCAL_SESSIONS:
+            oldest_jti = next(iter(self._sessions))
+            evicted = self._sessions.pop(oldest_jti, None)
+            if evicted is not None:
+                zero_ram_audio_buffer(evicted.ram_audio_buffer)
+                evicted.ram_audio_buffer.clear()
         episode = await self.build_episode(claims)
         sess = VocalSessionState(claims=claims, episode=episode)
         self._sessions[claims.jti] = sess
@@ -599,6 +619,11 @@ class VocalBriefSurfaceService:
         """Append PCM/OGG/WebM bytes strictly to volatile in-RAM `bytearray` (`0` disk writes)."""
         if sess.fsm_state != VocalFsmState.BARGE_IN_CAPTURE:
             self.handle_vad_barge_in(sess)
+        if len(sess.ram_audio_buffer) + len(raw_chunk) > MAX_RAM_AUDIO_BUFFER_BYTES:
+            zero_ram_audio_buffer(sess.ram_audio_buffer)
+            sess.ram_audio_buffer.clear()
+            sess.last_ram_buffer_zeroed = True
+            raise ValueError("RAM audio buffer exceeded 10 MB safety limit.")
         sess.ram_audio_buffer.extend(raw_chunk)
         sess.last_ram_buffer_zeroed = False
         return len(sess.ram_audio_buffer)
@@ -1010,7 +1035,10 @@ def create_vocal_brief_router(
                 if not raw_text:
                     continue
 
-                frame_obj = json.loads(raw_text)
+                try:
+                    frame_obj = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    continue
                 if not isinstance(frame_obj, Mapping):
                     continue
                 msg_type = str(frame_obj.get("type") or "").strip().lower()
@@ -1092,9 +1120,17 @@ def create_vocal_brief_router(
                             frame_obj.get("dispatch_mode")
                             or DraftDispatchMode.SEND_30S_UNDO.value
                         )
+                        raw_conf = frame_obj.get("confirmed", False)
+                        strict_confirmed = (
+                            raw_conf is True
+                            or (
+                                isinstance(raw_conf, str)
+                                and raw_conf.strip().lower() in {"true", "1", "yes"}
+                            )
+                        )
                         commit_frame = await svc.confirm_readback_and_commit(
                             sess,
-                            confirmed=bool(frame_obj.get("confirmed", False)),
+                            confirmed=strict_confirmed,
                             readback_nonce=str(frame_obj.get("readback_nonce") or ""),
                             dispatch_mode=DraftDispatchMode(disp_raw),
                         )

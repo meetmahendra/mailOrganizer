@@ -1382,13 +1382,19 @@ def create_whatsapp_and_webhook_router(
                 or ""
             )
             if btn_id.startswith("mo2_btn:"):
-                tap_res = await svc.handle_wa_interactive_button_tap(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    owner_phone_e164=ev.envelope.sender_handle,
-                    button_id=btn_id,
-                    last_inbound_utc=ev.envelope.occurred_at_utc,
-                )
+                try:
+                    tap_res = await svc.handle_wa_interactive_button_tap(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        owner_phone_e164=ev.envelope.sender_handle,
+                        button_id=btn_id,
+                        last_inbound_utc=ev.envelope.occurred_at_utc,
+                    )
+                except MailOrganizerError as tap_exc:
+                    tap_res = {
+                        "outcome": "TAP_REJECTED",
+                        **tap_exc.to_error_payload(),
+                    }
                 interactive_outcomes.append(tap_res)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

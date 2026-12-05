@@ -248,6 +248,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             audit_engine=c._audit_engine,
             clock=c.clock,
             jwt_secret=c._jwt_secret,
+            undo_window_seconds=c.settings.undo_hold_seconds,
         )
         self.desktop_service: DesktopAndAdminSurfaceService = (
             DesktopAndAdminSurfaceService(
@@ -369,6 +370,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         self._ui_router: APIRouter | None = None
         self._wa_bridge = _MailOrganizerWhatsAppDispatchBridge(self._container)
         self._bg_tasks: list[asyncio.Task[Any]] = []
+        self._startup_reaper_task: asyncio.Task[Any] | None = None
         self._poller_active: bool = False
         self._manual_stop_requested: bool = False
         type(self)._active_instance = self
@@ -696,11 +698,9 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             loop = None
 
         if loop is not None:
-            self._bg_tasks.append(
-                loop.create_task(
-                    self._reap_all_expired_leases(),
-                    name="mo2_startup_lease_reaper",
-                )
+            self._startup_reaper_task = loop.create_task(
+                self._reap_all_expired_leases(),
+                name="mo2_startup_lease_reaper",
             )
         else:
             try:

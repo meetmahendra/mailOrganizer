@@ -74,6 +74,7 @@ from mail_organizer_v1.surfaces.desktop_and_admin_routes import (
     enforce_csrf_double_submit,
     mail_error_to_json_response,
     parse_json_or_form_payload,
+    prefers_html_redirect,
     require_mail_entitlement,
     resolve_effective_tenant_id,
     resolve_principal_user_id,
@@ -707,7 +708,15 @@ def create_connector_router(
         ctx: SecurityContext = Depends(require_mail_entitlement("mail:connectors:manage")),
     ) -> Response:
         try:
-            enforce_csrf_double_submit(request, {})
+            ctype = (request.headers.get("content-type") or "").lower()
+            if "multipart/form-data" in ctype:
+                form = await request.form()
+                enforce_csrf_double_submit(
+                    request,
+                    {"csrf_token": str(form.get("csrf_token") or "")},
+                )
+            else:
+                enforce_csrf_double_submit(request, {})
             raw_zip = await _extract_uploaded_bytes(request, "whatsapp_zip")
             tid = resolve_effective_tenant_id(request, ctx)
             uid = resolve_principal_user_id(ctx)
@@ -716,6 +725,11 @@ def create_connector_router(
                 user_id=uid,
                 raw_zip_bytes=raw_zip,
             )
+            if prefers_html_redirect(request):
+                return RedirectResponse(
+                    url=f"{ADMIN_APP_PREFIX}/connectors",
+                    status_code=303,
+                )
             return JSONResponse(status_code=202, content=out)
         except WhatsAppZipSafetyError as exc:
             return JSONResponse(
@@ -729,7 +743,7 @@ def create_connector_router(
         except MailOrganizerError as exc:
             return mail_error_to_json_response(exc)
 
-    # ── 3. Save `SERVICE_PAT` / `USER_OAUTH` Connector Config (`POST /connectors/{provider}`) ──
+    # ── 3. Save `SERVICE_PAT` / `USER_OAUTH` Connector Config (`POST /connectors/{provider}` or `/configure`) ──
     @router.post("/connectors/{provider}")
     @router.post(f"{ADMIN_APP_PREFIX}/connectors/{{provider}}")
     async def post_save_connector_config(
@@ -740,7 +754,12 @@ def create_connector_router(
         try:
             payload = await parse_json_or_form_payload(request)
             enforce_csrf_double_submit(request, payload)
-            prv = _parse_provider(provider)
+            eff_provider_raw = (
+                str(payload.get("provider_key") or payload.get("provider") or "jira")
+                if provider.strip().lower() == "configure"
+                else provider
+            )
+            prv = _parse_provider(eff_provider_raw)
             tid = resolve_effective_tenant_id(request, ctx)
             uid = resolve_principal_user_id(ctx)
 
@@ -781,6 +800,11 @@ def create_connector_router(
                 is_enabled=coerce_bool(payload.get("is_enabled"), True),
                 scopes=scopes_seq,
             )
+            if prefers_html_redirect(request):
+                return RedirectResponse(
+                    url=f"{ADMIN_APP_PREFIX}/connectors",
+                    status_code=303,
+                )
             return JSONResponse(status_code=200, content=out)
         except MailOrganizerError as exc:
             return mail_error_to_json_response(exc)

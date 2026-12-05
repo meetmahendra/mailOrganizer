@@ -171,8 +171,16 @@
       if (!root || typeof WebSocket === "undefined") return;
       const stateBadge = document.getElementById("fsm-state-badge");
       const readbackPanel = document.getElementById("mandatory-readback-panel");
+      const readbackSummary = document.getElementById("readback-summary-text");
+      const readbackChips = document.getElementById("readback-chips");
+      const activeHeadline = document.getElementById("active-item-headline");
+      const activeBrief = document.getElementById("active-item-brief");
+      const wsPath = root.dataset.wsPath || "";
       let ws = null;
       let latestNonce = "";
+      let mediaRecorder = null;
+      let activeStream = null;
+      let vadRafId = 0;
 
       function setState(nextState) {
         root.dataset.fsmState = nextState;
@@ -180,11 +188,146 @@
         if (readbackPanel) readbackPanel.hidden = (nextState !== "MANDATORY_READBACK");
       }
 
-      document.getElementById("btn-vad-barge-in")?.addEventListener("click", function () {
+      function speakChunk(text, chunkIndex) {
+        if (!window.speechSynthesis || !text) return;
+        window.speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.onend = function () {
+          if (ws && ws.readyState === WebSocket.OPEN && root.dataset.fsmState === "ITEM_READ_FIRST") {
+            ws.send(JSON.stringify({ type: "request_next_tts_chunk", chunk_index: (chunkIndex || 0) + 1 }));
+          }
+        };
+        window.speechSynthesis.speak(utt);
+      }
+
+      function stopMicCapture(finalize) {
+        if (vadRafId) {
+          cancelAnimationFrame(vadRafId);
+          vadRafId = 0;
+        }
+        if (mediaRecorder && mediaRecorder.state !== "inactive") {
+          mediaRecorder.stop();
+        }
+        mediaRecorder = null;
+        if (activeStream) {
+          activeStream.getTracks().forEach(function (tr) { tr.stop(); });
+          activeStream = null;
+        }
+        if (finalize && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "finalize_utterance", mime_type: "audio/webm" }));
+        }
+      }
+
+      async function startBargeInCapture() {
         if (window.speechSynthesis) window.speechSynthesis.cancel();
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "vad_barge_in" }));
         }
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          stopMicCapture(true);
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+          return;
+        }
+        try {
+          activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          mediaRecorder = new MediaRecorder(activeStream);
+          mediaRecorder.ondataavailable = function (ev) {
+            if (!ev.data || ev.data.size === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
+            const reader = new FileReader();
+            reader.onloadend = function () {
+              const resStr = typeof reader.result === "string" ? reader.result : "";
+              const b64 = resStr.includes(",") ? resStr.split(",")[1] : "";
+              if (b64 && ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "audio_chunk", audio_b64: b64 }));
+              }
+            };
+            reader.readAsDataURL(ev.data);
+          };
+          mediaRecorder.start(250);
+
+          if (typeof AudioContext !== "undefined") {
+            const audioCtx = new AudioContext();
+            const src = audioCtx.createMediaStreamSource(activeStream);
+            const analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 512;
+            src.connect(analyser);
+            const buf = new Uint8Array(analyser.fftSize);
+            let silentFrames = 0;
+            function pollSilence() {
+              if (!activeStream) {
+                void audioCtx.close();
+                return;
+              }
+              analyser.getByteTimeDomainData(buf);
+              let sumSq = 0;
+              for (let i = 0; i < buf.length; i++) {
+                const norm = (buf[i] - 128) / 128;
+                sumSq += norm * norm;
+              }
+              const rms = Math.sqrt(sumSq / buf.length);
+              silentFrames = rms < 0.015 ? silentFrames + 1 : 0;
+              if (silentFrames > 90) {
+                void audioCtx.close();
+                stopMicCapture(true);
+                return;
+              }
+              vadRafId = requestAnimationFrame(pollSilence);
+            }
+            vadRafId = requestAnimationFrame(pollSilence);
+          }
+        } catch (_err) {
+          stopMicCapture(false);
+        }
+      }
+
+      function connectWs() {
+        if (!wsPath) return;
+        const proto = location.protocol === "https:" ? "wss://" : "ws://";
+        try {
+          ws = new WebSocket(proto + location.host + wsPath);
+        } catch (_e) {
+          return;
+        }
+        ws.addEventListener("message", function (ev) {
+          let msg = null;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch (_e) {
+            return;
+          }
+          if (!msg || typeof msg !== "object") return;
+          if (msg.state) setState(msg.state);
+          if (msg.type === "tts_chunk" && msg.text) {
+            speakChunk(msg.text, msg.chunk_index || 0);
+          } else if (msg.type === "item_advanced" && msg.item) {
+            if (activeHeadline) activeHeadline.textContent = msg.item.headline || "";
+            if (activeBrief) activeBrief.textContent = msg.item.spoken_summary || "";
+            if (Array.isArray(msg.item.tts_chunks) && msg.item.tts_chunks[0]) {
+              speakChunk(msg.item.tts_chunks[0], 0);
+            }
+          } else if (msg.type === "mandatory_readback") {
+            latestNonce = msg.readback_nonce || "";
+            if (readbackSummary) readbackSummary.textContent = msg.readback_text || "";
+            if (readbackChips) {
+              readbackChips.textContent = "";
+              (msg.readback_chips || []).forEach(function (ch) {
+                const span = document.createElement("span");
+                span.className = "chip";
+                span.textContent = String(ch.canonical || ch.raw || "");
+                readbackChips.appendChild(span);
+              });
+            }
+            speakChunk(msg.readback_text || "", 0);
+          }
+        });
+      }
+
+      connectWs();
+
+      document.getElementById("btn-vad-barge-in")?.addEventListener("click", function () {
+        void startBargeInCapture();
       });
 
       document.getElementById("btn-skip-item")?.addEventListener("click", function () {

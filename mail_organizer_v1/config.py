@@ -10,10 +10,11 @@ to `SHARED_01` deterministic constants and `release100-core` `PlatformSettings`.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import threading
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core_platform.app.config import settings as platform_settings
@@ -280,6 +281,32 @@ class MailOrganizerSettings(BaseSettings):
         if not cleaned.startswith(("http://", "https://")):
             raise ValueError("URL setting must start with 'http://' or 'https://'.")
         return cleaned
+
+    @model_validator(mode="after")
+    def _enforce_production_secrets(self) -> MailOrganizerSettings:
+        env_mode = (
+            os.environ.get("MO2_ENVIRONMENT")
+            or str(getattr(platform_settings, "ENVIRONMENT", "development") or "development")
+        ).strip().lower()
+        if env_mode in {"prod", "production"}:
+            jwt_sec = (getattr(platform_settings, "JWT_SECRET_KEY", "") or "").strip()
+            if (
+                not self.platform_master_key_hex
+                and jwt_sec in {"", "release100_dev_secret_change_in_prod_32bytes"}
+            ):
+                raise ValueError(
+                    "Production environment forbids default JWT/master key fallback; "
+                    "set MO2_PLATFORM_MASTER_KEY_HEX or JWT_SECRET_KEY."
+                )
+            if self.meta_app_secret == "mo2_meta_app_secret":
+                raise ValueError("Production environment forbids default MO2_META_APP_SECRET.")
+            if self.transcript_webhook_secret == "mo2_transcript_hmac_secret":
+                raise ValueError(
+                    "Production environment forbids default MO2_TRANSCRIPT_WEBHOOK_SECRET."
+                )
+            if self.ext_webhook_secret == "mo2_ext_webhook_secret":
+                raise ValueError("Production environment forbids default MO2_EXT_WEBHOOK_SECRET.")
+        return self
 
     def resolve_master_key_bytes(self) -> bytes:
         """Resolve 32-byte (256-bit) platform master key for `VaultCipher` & `TenantVault`."""

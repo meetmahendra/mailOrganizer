@@ -513,6 +513,31 @@ _CITATION_ATOM_HEADER_RE = re.compile(
 )
 
 
+_SENTENCE_SPLIT_DECIMAL_SAFE_RE = re.compile(
+    r"(?:(?<=[!?])\s+|(?<!\bv\d)(?<!\d)(?<!\bRs)(?<!\bMr)(?<!\bMs)(?<!\bDr)\.(?!\d)\s+|\n+)"
+)
+
+
+def extract_decimal_safe_questions(text: str, *, max_questions: int = 5) -> tuple[str, ...]:
+    """Extract deduplicated `?` questions without splitting on decimals/versions (`v2.1`, `Rs. 22.5L`)."""
+    cleaned = dedup_repeated_text_block(text or "")
+    if "?" not in cleaned:
+        return ()
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for seg in _SENTENCE_SPLIT_DECIMAL_SAFE_RE.split(cleaned):
+        cand = " ".join(seg.strip().split())
+        if not cand.endswith("?") or len(cand) < 4:
+            continue
+        low = cand.casefold()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(cand)
+            if len(out) >= max_questions:
+                break
+    return tuple(out)
+
+
 def dedup_repeated_text_block(raw_text: str) -> str:
     """Collapse exact or prefix-truncated doubled message bodies (e.g. root+part MIME duplication)."""
     if not raw_text:
@@ -582,26 +607,104 @@ def parse_atom_citation_meta(citation_prose: str) -> dict[str, str]:
     }
 
 
+def canonicalize_slot_family_within_situation(slot_key: str) -> str:
+    """Normalize LLM-drifted dotted slot keys (`project_x.billable_hours` vs `proj.effort_hours`) within a single Situation."""
+    raw = (slot_key or "").strip()
+    if not raw or ":" in raw:
+        return raw.casefold()
+    # Preserve non-dotted domain/test slot keys verbatim (e.g. QTY, DELIVERY_DATE, tmt_contract_rate)
+    if "." not in raw:
+        return raw.casefold()
+    leaf = raw.rsplit(".", 1)[-1].strip().casefold()
+    if any(k in leaf for k in ("billable_hour", "effort_hour", "committed_hour")) or leaf == "hours":
+        return "canonical.billable_hours"
+    if any(
+        k in leaf
+        for k in (
+            "delivery_delay",
+            "milestone_delay",
+            "schedule_delay",
+            "delay_day",
+            "slip_day",
+        )
+    ):
+        return "canonical.delivery_delay_days"
+    if "sow_version" in leaf or "statement_of_work_version" in leaf or leaf == "version":
+        return "canonical.sow_version"
+    if any(k in leaf for k in ("milestone_fee", "po_amount", "contract_value", "milestone_amount")):
+        return "canonical.milestone_fee"
+    if "finalization_date" in leaf or "target_date" in leaf:
+        return "canonical.target_finalization_date"
+    return f"canonical.{leaf}"
+
+
+def select_winning_active_atoms(
+    atoms: Sequence[SemanticAtomDto],
+) -> tuple[SemanticAtomDto, ...]:
+    """Select at most 1 winning active `FACT` atom per canonical slot (`AUTHORITATIVE` > latest `valid_from_utc`)."""
+    status_rank = {
+        EpistemicStatus.AUTHORITATIVE: 3,
+        EpistemicStatus.PROPOSED: 2,
+        EpistemicStatus.DISPUTED: 1,
+        EpistemicStatus.UNAUTHORIZED_PENDING_RATIFICATION: 0,
+    }
+    candidates = [
+        a
+        for a in atoms
+        if a.valid_until_utc is None
+        and not a.entity_slot_key.startswith("cmt_slot:")
+        and not a.entity_slot_key.startswith("boot:")
+    ]
+    grouped: dict[str, list[SemanticAtomDto]] = {}
+    for atom in candidates:
+        fam = canonicalize_slot_family_within_situation(atom.entity_slot_key)
+        grouped.setdefault(fam, []).append(atom)
+
+    winners: list[SemanticAtomDto] = []
+    for fam_atoms in grouped.values():
+        fam_sorted_time = sorted(fam_atoms, key=lambda x: (x.valid_from_utc, x.atom_id))
+        earliest_baseline = (
+            fam_sorted_time[0].cnt_baseline_value or fam_sorted_time[0].rev_current_value
+        )
+        winner = max(
+            fam_atoms,
+            key=lambda x: (
+                status_rank.get(x.epistemic_status, -1),
+                x.valid_from_utc.timestamp(),
+                x.activation_score,
+                x.atom_id,
+            ),
+        )
+        if (
+            len(fam_atoms) > 1
+            and earliest_baseline
+            and earliest_baseline.strip().casefold() != winner.rev_current_value.strip().casefold()
+            and (
+                winner.cnt_baseline_value is None
+                or winner.cnt_baseline_value.strip().casefold()
+                == winner.rev_current_value.strip().casefold()
+            )
+        ):
+            winner = winner.model_copy(update={"cnt_baseline_value": earliest_baseline})
+        winners.append(winner)
+
+    winners.sort(
+        key=lambda a: (
+            -status_rank.get(a.epistemic_status, -1),
+            -a.valid_from_utc.timestamp(),
+            a.atom_id,
+        )
+    )
+    return tuple(winners)
+
+
 def format_trusted_atoms_xml(
     atoms: Sequence[SemanticAtomDto],
     *,
     external_recipient: bool = False,
 ) -> str:
-    """Render `<atom>` XML context with full epistemic provenance while redacting internal staff/channels for external drafts."""
-    status_rank = {
-        EpistemicStatus.AUTHORITATIVE: 0,
-        EpistemicStatus.PROPOSED: 1,
-        EpistemicStatus.DISPUTED: 2,
-        EpistemicStatus.UNAUTHORIZED_PENDING_RATIFICATION: 3,
-    }
-    ordered = sorted(
-        (a for a in atoms if a.valid_until_utc is None),
-        key=lambda a: (
-            status_rank.get(a.epistemic_status, 9),
-            -a.valid_from_utc.timestamp(),
-            a.atom_id,
-        ),
-    )
+    """Render `<atom>` XML context with 1 reconciled truth per slot while redacting internal staff/channels for external drafts."""
+    ordered = select_winning_active_atoms(atoms)
     lines: list[str] = []
     if external_recipient:
         lines.append(
@@ -662,7 +765,10 @@ __all__ = [
     "TelemetryCountersDto",
     "TranscriptResultDto",
     "dedup_repeated_text_block",
+    "extract_decimal_safe_questions",
     "humanize_slot_label",
     "parse_atom_citation_meta",
+    "canonicalize_slot_family_within_situation",
+    "select_winning_active_atoms",
     "format_trusted_atoms_xml",
 ]

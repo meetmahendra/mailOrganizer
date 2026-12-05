@@ -30,7 +30,7 @@ import uuid
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from core_platform.app.common.phone_validator import (
@@ -2549,11 +2549,21 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
             predicates.append(InteractionEventModel.situation_id == sid)
             sit_thread_ids = list(
                 self._session.scalars(
-                    select(ThreadModel.thread_id).where(ThreadModel.situation_id == sid)
+                    select(ThreadModel.thread_id).where(
+                        ThreadModel.situation_id == sid,
+                        ThreadModel.channel.notin_(
+                            [ChannelKind.WHATSAPP.value, ChannelKind.WHATSAPP_ZIP.value]
+                        ),
+                    )
                 ).all()
             )
             if sit_thread_ids:
-                predicates.append(InteractionEventModel.thread_id.in_(sit_thread_ids))
+                predicates.append(
+                    and_(
+                        InteractionEventModel.thread_id.in_(sit_thread_ids),
+                        InteractionEventModel.situation_id.is_(None),
+                    )
+                )
         if fallback_thread_id is not None and fallback_thread_id.strip():
             predicates.append(InteractionEventModel.thread_id == fallback_thread_id.strip())
         if not predicates:
@@ -3055,7 +3065,7 @@ class SemanticAtomAndFactRepo(_BaseEncryptedRepo):
         for row in self._session.scalars(stmt).all():
             anchor_dt = parse_utc_iso(row.recorded_at_utc)
             age_days = max(0.0, (now_utc - anchor_dt).total_seconds() / 86_400.0)
-            decayed = float(row.activation_score) * math.exp(-DecayLambdaPerDay * age_days)
+            decayed = math.exp(-DecayLambdaPerDay * age_days)
             if row.atom_id in ref_set:
                 decayed = min(1.0, decayed + DecayRefBoost)
 
@@ -3068,7 +3078,6 @@ class SemanticAtomAndFactRepo(_BaseEncryptedRepo):
             )
             row.activation_score = round(decayed, 6)
             row.memory_tier = new_tier.value
-            row.recorded_at_utc = format_utc_iso(now_utc)
             if new_tier == MemoryTier.CONDENSED_ARCHIVE and self._ram_index is not None:
                 self._ram_index.remove_document(row.atom_id)
             updated += 1

@@ -136,12 +136,17 @@
     textarea, select {
       width: 100%;
       padding: 0.65rem;
+      min-height: 3rem;
       border-radius: 0.5rem;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      font-family: inherit;
-      font-size: 0.95rem;
+      font: inherit;
+      font-size: max(1rem, 0.95rem);
+    }
+    button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
     }
     .crop-preview {
       max-width: 100%;
@@ -172,6 +177,13 @@
     data-csrf-token="{{ csrf_token }}"
     data-complexity-mode="{{ card.complexity_mode.value }}"
   >
+    {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
+    <section class="banner banner--danger" role="alert" data-ui-guard="draft-generation-failed">
+      <strong>{{ t('apps.mail_organizer.holds.draft_failed_heading') }}</strong>
+      <p>{{ t('apps.mail_organizer.holds.draft_failed_body') }}</p>
+    </section>
+    {% endif %}
+
     {% if card.staged_draft and card.staged_draft.status.value == "UNDO_HOLD" %}
     <section class="banner banner--ok" role="status" aria-live="assertive" data-ui-guard="undo-grace-banner">
       <strong>{{ t('apps.mail_organizer.holds.undo_grace_heading', seconds=undo_window_seconds) }}</strong>
@@ -322,7 +334,7 @@
     </section>
     {% endif %}
 
-    {% if card.staged_draft %}
+    {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
       <h2>{{ t('apps.mail_organizer.mobile_card.staged_draft_heading', version=card.staged_draft.draft_version, mode=card.staged_draft.draft_mode.value) }}</h2>
       <p><strong>{{ t('apps.mail_organizer.common.to_label') }}</strong> <span>{{ card.staged_draft.to_handles | join(", ") }}</span></p>
@@ -376,7 +388,7 @@
             value="SEND_30S_UNDO"
             class="btn-primary"
             data-action="one-tap-approve"
-            {% if not card.allow_one_tap_approve and not (has_amount_mismatch_hold or card.staged_draft.unshared_cloud_link_warning) %}disabled aria-disabled="true"{% endif %}
+            {% if not card.allow_one_tap_approve %}disabled aria-disabled="true"{% endif %}
           >
             {{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=undo_window_seconds) }}
           </button>
@@ -389,16 +401,47 @@
           >
             {{ t('apps.mail_organizer.mobile_card.stage_native_btn') }}
           </button>
+        </div>
+      </form>
 
+      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="btn-row">
           <button
-            type="button"
+            type="submit"
+            name="reply_all"
+            value="false"
             data-action="reply-sender-only"
           >
             {{ t('apps.mail_organizer.mobile_card.reply_btn') }}
           </button>
 
           <button
-            type="button"
+            type="submit"
+            name="reply_all"
+            value="true"
+            data-action="reply-all"
+            {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}
+          >
+            {{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}
+          </button>
+        </div>
+      </form>
+    </section>
+    {% else %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
+      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="mobile-voice-gist"><strong>{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</strong></label>
+        <textarea id="mobile-voice-gist" name="raw_voice_gist" rows="3"></textarea>
+        <div class="btn-row">
+          <button type="submit" name="reply_all" value="false" class="btn-primary" data-action="reply-sender-only">
+            {{ t('apps.mail_organizer.desktop.restage_btn') }}
+          </button>
+          <button
+            type="submit"
+            name="reply_all"
+            value="true"
             data-action="reply-all"
             {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}
           >
@@ -409,5 +452,23 @@
     </section>
     {% endif %}
   </main>
+  <script>
+    (function () {
+      const approveBtn = document.querySelector('[data-action="one-tap-approve"]');
+      const ackBox = document.querySelector('[data-input="acknowledge-amount-mismatch"]');
+      const linkSelect = document.getElementById("unshared-link-action");
+      function syncHoldOverrideState() {
+        if (!approveBtn) return;
+        const mismatchOk = !ackBox || ackBox.checked;
+        const linkOk = !linkSelect || linkSelect.value !== "BLOCK_AWAITING_CHOICE";
+        if ((ackBox || linkSelect) && mismatchOk && linkOk) {
+          approveBtn.disabled = false;
+          approveBtn.removeAttribute("aria-disabled");
+        }
+      }
+      ackBox?.addEventListener("change", syncHoldOverrideState);
+      linkSelect?.addEventListener("change", syncHoldOverrideState);
+    })();
+  </script>
 </body>
 </html>

@@ -30,17 +30,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+import dataclasses
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
 from typing import Any, Final
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 import uuid
 
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -92,11 +93,14 @@ from mail_organizer_v1.contracts.enums import (
 from mail_organizer_v1.contracts.envelopes import (
     CntRevDiffRow,
     KnowledgeChunkDto,
+    RevocationChecklistItem,
     TenantConnectorConfigDto,
     VoiceGistPill,
     dedup_repeated_text_block,
+    extract_decimal_safe_questions,
     humanize_slot_label,
     parse_atom_citation_meta,
+    select_winning_active_atoms,
 )
 from mail_organizer_v1.contracts.errors import (
     CrmExportPrivacyBlockedError,
@@ -149,6 +153,7 @@ from mail_organizer_v1.storage.repositories import (
 from mail_organizer_v1.storage.tenant_models import (
     TenantConnectorConfigModel,
     TenantEscrowAuditModel,
+    TenantOrgDirectoryModel,
     TenantSharedBase,
     TenantUserTelemetryModel,
 )
@@ -460,6 +465,38 @@ def coerce_bool(val: Any, default: bool = False) -> bool:
 def mail_error_to_json_response(exc: MailOrganizerError) -> JSONResponse:
     status_code = exc.http_status or 400
     return JSONResponse(status_code=status_code, content=exc.to_error_payload())
+
+
+def prefers_html_redirect(request: Request) -> bool:
+    """Return True for native browser form navigations (`Accept: text/html`) vs JSON API callers."""
+    accept = (request.headers.get("accept") or "").lower()
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in accept or request.headers.get("X-Requested-With"):
+        return False
+    return "text/html" in accept and (
+        "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype
+    )
+
+
+def _build_prg_redirect(
+    base_path: str,
+    *,
+    thread_id: str | None = None,
+    flash: str | None = None,
+    error_code: str | None = None,
+    error_msg: str | None = None,
+) -> RedirectResponse:
+    q: dict[str, str] = {}
+    if thread_id:
+        q["thread_id"] = thread_id
+    if flash:
+        q["flash"] = flash
+    if error_code:
+        q["error_code"] = error_code
+    if error_msg:
+        q["error_msg"] = error_msg[:200]
+    url = f"{base_path}?{urlencode(q)}" if q else base_path
+    return RedirectResponse(url=url, status_code=status.HTTP_303_SEE_OTHER)
 
 
 # ============================================================================
@@ -919,22 +956,9 @@ class DesktopAndAdminSurfaceService:
                             st_dict["concise_summary"] = _concise_stance_excerpt(st.stance_summary)
                             stances_list.append(st_dict)
 
-                        status_priority = {
-                            EpistemicStatus.AUTHORITATIVE: 0,
-                            EpistemicStatus.PROPOSED: 1,
-                            EpistemicStatus.DISPUTED: 2,
-                            EpistemicStatus.UNAUTHORIZED_PENDING_RATIFICATION: 3,
-                        }
-                        hot_atoms = [
-                            a
-                            for a in atom_repo.list_situation_hot_atoms(card_vm.situation_id)
-                            if a.valid_until_utc is None
-                            and not a.entity_slot_key.startswith("cmt_slot:")
-                        ]
-                        hot_atoms.sort(
-                            key=lambda a: (
-                                status_priority.get(a.epistemic_status, 9),
-                                -a.valid_from_utc.timestamp(),
+                        hot_atoms = list(
+                            select_winning_active_atoms(
+                                atom_repo.list_situation_hot_atoms(card_vm.situation_id)
                             )
                         )
                         for at in hot_atoms:
@@ -1010,19 +1034,23 @@ class DesktopAndAdminSurfaceService:
                     ),
                 ]
 
-                inferred_asks = list(overlay.sender_asks)
+                inferred_asks = [
+                    q
+                    for q in dict.fromkeys(str(x).strip() for x in overlay.sender_asks if str(x).strip())
+                    if len(q) >= 8 and not re.match(r"^\d+\s+", q)
+                ]
                 if not inferred_asks:
                     for ev_d in reversed(events_list):
-                        if ev_d.get("direction") == "INBOUND":
+                        if ev_d.get("direction") == "INBOUND" and ev_d.get("is_current_thread"):
                             q_sents = [
-                                s.strip()
-                                for s in re.split(
-                                    r"(?<=[.!?])\s+|\n+", str(ev_d.get("display_text", ""))
+                                q
+                                for q in extract_decimal_safe_questions(
+                                    str(ev_d.get("display_text", "")), max_questions=3
                                 )
-                                if s.strip().endswith("?") and len(s.strip()) >= 12
+                                if len(q) >= 8
                             ]
                             if q_sents:
-                                inferred_asks = q_sents[:3]
+                                inferred_asks = q_sents
                                 break
 
                 context_blob_for_k1 = " ".join(
@@ -1106,11 +1134,83 @@ class DesktopAndAdminSurfaceService:
             expected_draft_version=expected_draft_version,
             if_match=if_match,
         )
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        is_bcc = False
+        async with self._card_service.open_vault_session(tenant_id, user_id, write=False) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thr_rec = thr_repo.get_thread_by_id(thread_id)
+            if thr_rec is not None:
+                is_bcc = bool(thr_rec.is_bcc_recipient)
         return {
             "draft": staged.model_dump(mode="json"),
-            "allow_reply_all": not (len(staged.cc_handles) == 0 and reply_all),
+            "allow_reply_all": not is_bcc,
             "etag": etag,
         }, etag
+
+    async def update_revocation_choices(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+        keep_ids: frozenset[str],
+    ) -> dict[str, Any]:
+        """Persist owner revocation keep-open choices in `overlay_meta` for `thread_id`."""
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        now_utc = self._clock.now_utc()
+        overlay = self._card_service.get_thread_overlay(tenant_id, user_id, thread_id)
+        self.vault_session_open_count += 1
+        async with self._card_service.open_vault_session(tenant_id, user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thr_rec = thr_repo.get_thread_by_id(thread_id)
+            if thr_rec is None:
+                raise KeyError(f"Unknown thread_id: {thread_id}")
+            hydrated = self._card_service._hydrate_overlay_from_thread_record(
+                session, keys, user_id, thr_rec, overlay
+            )
+            updated_items = tuple(
+                RevocationChecklistItem(
+                    commitment_id=item.commitment_id,
+                    title_short=item.title_short,
+                    recommended_action=item.recommended_action,
+                    owner_selected_keep=(item.commitment_id in keep_ids),
+                )
+                for item in hydrated.revocation_checklist
+            )
+            new_ov = dataclasses.replace(hydrated, revocation_checklist=updated_items)
+            self._card_service.set_thread_overlay(tenant_id, user_id, thread_id, new_ov)
+            thr_repo.upsert_thread(
+                external_thread_id=new_ov.external_thread_id,
+                channel=thr_rec.channel,
+                dek_scope=thr_rec.dek_scope,
+                ui_zone=thr_rec.ui_zone,
+                workflow_state=thr_rec.workflow_state,
+                recipient_action=thr_rec.recipient_action,
+                urgency_tier=thr_rec.urgency_tier,
+                subject=thr_rec.subject,
+                project_id=thr_rec.project_id,
+                situation_id=thr_rec.situation_id,
+                managerial_mode=thr_rec.managerial_mode,
+                ball_in_court=thr_rec.ball_in_court,
+                pre_t0_bucket=thr_rec.pre_t0_bucket,
+                is_bcc_recipient=thr_rec.is_bcc_recipient,
+                allow_one_tap_approve=thr_rec.allow_one_tap_approve,
+                sla_due_utc=thr_rec.sla_due_utc,
+                resurface_at_utc=thr_rec.resurface_at_utc,
+                desktop_staged_slot_utc=thr_rec.desktop_staged_slot_utc,
+                card_summary=thr_rec.card_summary,
+                precomputed_diff=thr_rec.precomputed_diff,
+                cnt_rev_rows=thr_rec.cnt_rev_rows,
+                loss_aversion_banner=thr_rec.loss_aversion_banner,
+                overlay_meta=self._card_service._overlay_to_meta_dict(new_ov),
+                thread_id=thr_rec.thread_id,
+                now_utc=now_utc,
+            )
+        return {
+            "status": "REVOCATIONS_UPDATED",
+            "thread_id": thread_id,
+            "kept_commitment_ids": sorted(keep_ids),
+        }
 
     async def approve_thread_draft(
         self,
@@ -2015,52 +2115,52 @@ class DesktopAndAdminSurfaceService:
         assert unlocked_work_keys.dek_personal is None
         assert unlocked_work_keys.is_break_glass_handover is True
 
-        # Step 4: Immediate Email + WhatsApp transparency notice to target_user (`employee_notified_utc`)
+        # Step 4: Resolve target employee email/phone from tenant org directory or vault profile
         target_member = await self._tenant_service.lookup_org_member(
             clean_tid, f"user_{target_user_id}@acme.com"
         )
-        notice_email = (
-            target_member.email_norm if target_member is not None else f"user{target_user_id}@tenant.local"
-        )
-        notice_subject = f"[Security Transparency Notice] Continuity Handover Ticket {req.ticket_reference}"
-        notice_body = (
-            f"An audited Mode B WORK-only continuity handover (Ticket: {req.ticket_reference}, "
-            f"Reason: {req.reason_code}) was initiated by operator {admin_user_id} to "
-            f"{req.backup_assignee_email}. Your PERSONAL compartment remains cryptographically sealed."
-        )
-        if self._mail_port is not None:
-            await self._mail_port.send_mime_message(
-                clean_tid,
-                target_user_id,
-                f"break_glass_notice:{req.ticket_reference}",
-                (notice_email,),
-                (),
-                notice_subject,
-                notice_body,
-            )
-        if self._whatsapp_port is not None and target_member and target_member.phone_e164:
-            await self._whatsapp_port.send_session_or_template_msg(
-                clean_tid,
-                target_user_id,
-                target_member.phone_e164,
-                notice_body,
-                None,
-                now_utc,
-            )
-        self.transparency_notices_log.append(
-            {
-                "tenant_id": clean_tid,
-                "target_user_id": target_user_id,
-                "ticket_reference": req.ticket_reference,
-                "employee_notified_utc": format_utc_iso(now_utc),
-            }
-        )
+        if target_member is None:
+            with sync_tenant_scope(clean_tid), self._tenant_session_factory(clean_tid) as t_sess:
+                self._ensure_tenant_tables(t_sess)
+                by_backup = t_sess.scalar(
+                    select(TenantOrgDirectoryModel)
+                    .where(
+                        TenantOrgDirectoryModel.tenant_id == clean_tid,
+                        TenantOrgDirectoryModel.backup_email == req.backup_assignee_email.lower(),
+                    )
+                    .limit(1)
+                )
+                if by_backup is not None:
+                    target_member = await self._tenant_service.lookup_org_member(
+                        clean_tid, by_backup.email_norm
+                    )
+                if target_member is None:
+                    prefix_row = t_sess.scalar(
+                        select(TenantOrgDirectoryModel)
+                        .where(
+                            TenantOrgDirectoryModel.tenant_id == clean_tid,
+                            TenantOrgDirectoryModel.email_norm.like(f"user%{target_user_id}@%"),
+                        )
+                        .limit(1)
+                    )
+                    if prefix_row is not None:
+                        target_member = await self._tenant_service.lookup_org_member(
+                            clean_tid, prefix_row.email_norm
+                        )
 
         # Step 5: Open target vault with `unlocked_work_keys` (`dek_personal = None`) -> WORK-only!
         self.vault_session_open_count += 1
+        vault_self_email: str | None = None
         async with self._card_service.open_vault_session(
             clean_tid, target_user_id, write=True
         ) as session:
+            prof_repo = VaultProfileAndConsentRepo(
+                session, self._cipher, unlocked_work_keys, clock=self._clock
+            )
+            for alias_h in prof_repo.get_self_aliases():
+                if "@" in alias_h:
+                    vault_self_email = alias_h
+                    break
             thr_repo = ThreadAndEventRepo(
                 session, self._cipher, unlocked_work_keys, clock=self._clock
             )
@@ -2097,6 +2197,49 @@ class DesktopAndAdminSurfaceService:
                 c.model_dump(mode="json")
                 for c in cmt_repo.list_commitments_by_filter(dek_scope=DekScope.WORK)
             ]
+
+        if target_member is None and vault_self_email:
+            target_member = await self._tenant_service.lookup_org_member(
+                clean_tid, vault_self_email
+            )
+        notice_email = (
+            target_member.email_norm
+            if target_member is not None
+            else (vault_self_email or f"user{target_user_id}@tenant.local")
+        )
+        notice_subject = f"[Security Transparency Notice] Continuity Handover Ticket {req.ticket_reference}"
+        notice_body = (
+            f"An audited Mode B WORK-only continuity handover (Ticket: {req.ticket_reference}, "
+            f"Reason: {req.reason_code}) was initiated by operator {admin_user_id} to "
+            f"{req.backup_assignee_email}. Your PERSONAL compartment remains cryptographically sealed."
+        )
+        if self._mail_port is not None:
+            await self._mail_port.send_mime_message(
+                clean_tid,
+                target_user_id,
+                f"break_glass_notice:{req.ticket_reference}",
+                (notice_email,),
+                (),
+                notice_subject,
+                notice_body,
+            )
+        if self._whatsapp_port is not None and target_member and target_member.phone_e164:
+            await self._whatsapp_port.send_session_or_template_msg(
+                clean_tid,
+                target_user_id,
+                target_member.phone_e164,
+                notice_body,
+                None,
+                now_utc,
+            )
+        self.transparency_notices_log.append(
+            {
+                "tenant_id": clean_tid,
+                "target_user_id": target_user_id,
+                "ticket_reference": req.ticket_reference,
+                "employee_notified_utc": format_utc_iso(now_utc),
+            }
+        )
 
         escrow_records = await self._tenant_service.list_escrow_audit_records(
             clean_tid, target_user_id=target_user_id
@@ -2199,11 +2342,60 @@ def create_desktop_and_admin_router(
                 **ws_state,
                 "csrf_token": csrf_tok,
                 "admin_app_prefix": ADMIN_APP_PREFIX,
+                "flash_message": request.query_params.get("flash") or "",
+                "error_code": request.query_params.get("error_code") or "",
+                "error_message": request.query_params.get("error_msg") or "",
             },
             headers={"ETag": etag},
         )
         html_resp.set_cookie("csrf_token", csrf_tok, httponly=False, samesite="lax")
         return html_resp
+
+    # ── 1b. Revocation Choices Update (`/api/threads/{thread_id}/revocations` + prefixed) ──
+    @router.post("/api/threads/{thread_id}/revocations")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/revocations")
+    async def post_update_revocations(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            keep_ids = frozenset(
+                k.removeprefix("revocation_keep_")
+                for k, v in payload.items()
+                if k.startswith("revocation_keep_") and coerce_bool(v, False)
+            )
+            res = await svc.update_revocation_choices(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+                keep_ids=keep_ids,
+            )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash="REVOCATIONS_UPDATED",
+                )
+            return JSONResponse(status_code=200, content=res)
+        except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
+            return mail_error_to_json_response(exc)
+        except KeyError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={"error_code": "THREAD_NOT_FOUND", "message": str(exc)},
+            )
 
     # ── 2. Thread Stage API (`/api/threads/{thread_id}/stage` + prefixed) ──
     @router.post("/api/threads/{thread_id}/stage")
@@ -2263,8 +2455,22 @@ def create_desktop_and_admin_router(
                 expected_draft_version=exp_ver,
                 if_match=request.headers.get("If-Match"),
             )
+            if prefers_html_redirect(request):
+                st_val = str(out.get("draft", {}).get("status") or "STAGED")
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash=st_val,
+                )
             return JSONResponse(status_code=200, content=out, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
             return mail_error_to_json_response(exc)
         except KeyError as exc:
             return JSONResponse(
@@ -2324,8 +2530,21 @@ def create_desktop_and_admin_router(
                 if_match=if_match,
             )
             http_code = int(outcome.get("http_status", 200))
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash=str(outcome.get("status") or "APPROVED"),
+                )
             return JSONResponse(status_code=http_code, content=outcome, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
             return mail_error_to_json_response(exc)
         except KeyError as exc:
             return JSONResponse(
@@ -2370,8 +2589,21 @@ def create_desktop_and_admin_router(
                 draft_id=draft_id,
                 expected_draft_version=exp_ver,
             )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash="UNDO_RESTORED",
+                )
             return JSONResponse(status_code=200, content=out, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
             return mail_error_to_json_response(exc)
 
     # ── 5. Thread 1-Tap Export API (`/api/threads/{thread_id}/export` + prefixed) ──
@@ -2412,8 +2644,21 @@ def create_desktop_and_admin_router(
                 ),
                 relationship_tier=rel_tier,
             )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash=str(res.get("status") or "EXPORTED"),
+                )
             return JSONResponse(status_code=200, content=res)
         except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
             return mail_error_to_json_response(exc)
         except KeyError as exc:
             return JSONResponse(
@@ -2454,8 +2699,21 @@ def create_desktop_and_admin_router(
                 entity_slot_key=str(payload.get("entity_slot_key") or "manual_context_note"),
                 if_match=request.headers.get("If-Match"),
             )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash=str(res.get("mode") or "CLUE_INJECTED"),
+                )
             return JSONResponse(status_code=200, content=res, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
             return mail_error_to_json_response(exc)
         except KeyError as exc:
             return JSONResponse(
@@ -2463,6 +2721,13 @@ def create_desktop_and_admin_router(
                 content={"error_code": "THREAD_NOT_FOUND", "message": str(exc)},
             )
         except ValueError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code="VALIDATION_ERROR",
+                    error_msg=str(exc),
+                )
             return JSONResponse(
                 status_code=422,
                 content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
@@ -2662,5 +2927,6 @@ __all__ = [
     "enforce_csrf_double_submit",
     "coerce_bool",
     "mail_error_to_json_response",
+    "prefers_html_redirect",
     "create_desktop_and_admin_router",
 ]

@@ -66,6 +66,7 @@ from mail_organizer_v1.contracts.enums import (
     DraftDispatchMode,
     DraftMode,
     DraftStatus,
+    EventDirection,
     ManagerialMode,
     PrivacyMode,
     RecipientAction,
@@ -87,7 +88,9 @@ from mail_organizer_v1.contracts.envelopes import (
     SemanticAtomDto,
     StagedDraftDto,
     VoiceGistPill,
+    extract_decimal_safe_questions,
     format_trusted_atoms_xml,
+    select_winning_active_atoms,
 )
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
@@ -114,6 +117,7 @@ from mail_organizer_v1.domain.pacing_and_breaker import evaluate_complexity_circ
 from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import (
     extract_cloud_drive_urls,
+    verify_bcc_and_hard_send_gates_on_text,
     verify_outbound_draft_safety,
 )
 from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
@@ -419,6 +423,7 @@ class MobileCardSurfaceService:
         audit_engine: AuditEngine | None = None,
         clock: ClockPort | None = None,
         jwt_secret: str | None = None,
+        undo_window_seconds: int = UndoHoldSeconds,
     ) -> None:
         self._vault_port = vault_port
         default_mk = hashlib.sha256(_jwt_secret(jwt_secret).encode("utf-8")).digest()
@@ -434,6 +439,7 @@ class MobileCardSurfaceService:
         self._audit_engine = audit_engine
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
         self._jwt_secret = jwt_secret
+        self._undo_window_seconds = max(1, int(undo_window_seconds))
 
         # Standalone encrypted in-memory SQLite fallback when vault_port is not injected
         self._mem_engines: dict[tuple[str, int], sessionmaker[Session]] = {}
@@ -1223,7 +1229,7 @@ class MobileCardSurfaceService:
                 "missing_promised_attachment": missing_att,
                 "superseded_by_external_send": superseded_external,
                 "reverify_resolved_slots": reverify_resolved,
-                "undo_window_seconds": UndoSendWindowSeconds,
+                "undo_window_seconds": self._undo_window_seconds,
             }
 
     async def stage_draft_update(
@@ -1324,10 +1330,26 @@ class MobileCardSurfaceService:
                 else (existing.attached_vault_ids if existing is not None else ())
             )
             active_atoms = (
-                atom_repo.list_situation_hot_atoms(thread.situation_id)
+                list(select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id)))
                 if thread.situation_id is not None
                 else []
             )
+            thr_evs_for_draft = thr_repo.list_thread_events(thread.thread_id)
+            inbound_evs_for_draft = [
+                e for e in thr_evs_for_draft if e.direction == EventDirection.INBOUND
+            ]
+            latest_inbound_txt = (
+                inbound_evs_for_draft[-1].normalized_text
+                if inbound_evs_for_draft
+                else (thr_evs_for_draft[-1].normalized_text if thr_evs_for_draft else "")
+            )
+            clean_asks = tuple(
+                q
+                for q in dict.fromkeys(str(x).strip() for x in overlay.sender_asks if str(x).strip())
+                if len(q) >= 8 and not re.match(r"^\d+\s+", q)
+            )
+            if not clean_asks and latest_inbound_txt:
+                clean_asks = extract_decimal_safe_questions(latest_inbound_txt, max_questions=5)
             explicit_owner_name = ""
             try:
                 from core_platform.app.identity.service import get_user_identity_service
@@ -1364,7 +1386,7 @@ class MobileCardSurfaceService:
                 owner_display_name=owner_display_name,
                 raw_voice_gist=raw_voice_gist,
                 pills=pills,
-                sender_asks=overlay.sender_asks,
+                sender_asks=clean_asks,
                 tone_flag=overlay.tone_flag,
                 is_bcc_recipient=thread.is_bcc_recipient,
                 reply_all_requested=reply_all,
@@ -1372,6 +1394,7 @@ class MobileCardSurfaceService:
                 attached_vault_ids=resolved_att,
                 inference_port=self._inference_port,
                 trusted_context_xml=atoms_ctx_xml,
+                inbound_body_context=latest_inbound_txt,
                 require_sys2=(self._inference_port is not None),
                 now_utc=now_utc,
                 draft_id=existing.draft_id if existing is not None else None,
@@ -1386,7 +1409,7 @@ class MobileCardSurfaceService:
                 allowed_bcc_reply_handle=overlay.sender_handle,
                 bcc_handles=overlay.bcc_handles,
                 reply_all_requested=reply_all,
-                sender_asks=overlay.sender_asks,
+                sender_asks=clean_asks,
                 explicit_covered_ask_indices=composed.covered_ask_indices or None,
                 recipient_tier=overlay.recipient_tier,
                 target_dek_scope=thread.dek_scope,
@@ -1536,10 +1559,34 @@ class MobileCardSurfaceService:
                     format_card_etag(thread.thread_id, draft.draft_version),
                 )
 
-            # 4. OWNER_WORDS_TALKING_POINTS one-tap-approve lock (`HTTP 422` if unedited send)
+            # 4. OWNER_WORDS_TALKING_POINTS & DRAFT_GENERATION_FAILED + GATE-1 BCC check
             effective_body = draft.body_text
             if edited_owner_body is not None and edited_owner_body.strip():
                 effective_body = edited_owner_body.strip()
+
+            verify_bcc_and_hard_send_gates_on_text(
+                subject=draft.subject,
+                body_text=effective_body,
+                to_handles=draft.to_handles,
+                cc_handles=draft.cc_handles,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allowed_bcc_reply_handle=overlay.sender_handle,
+                bcc_handles=overlay.bcc_handles,
+                reply_all_requested=reply_all,
+            )
+
+            if draft.status == DraftStatus.DRAFT_GENERATION_FAILED and not (
+                edited_owner_body is not None and edited_owner_body.strip()
+            ):
+                return (
+                    {
+                        "error_code": "DRAFT_GENERATION_FAILED",
+                        "http_status": 422,
+                        "message": "Draft generation failed safety verification; edit in your own words or re-stage before approving.",
+                        "details": {"draft_id": draft.draft_id},
+                    },
+                    format_card_etag(thread.thread_id, draft.draft_version),
+                )
 
             if (
                 draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS
@@ -1729,7 +1776,7 @@ class MobileCardSurfaceService:
                     etag,
                 )
 
-            send_after = now_utc + timedelta(seconds=UndoSendWindowSeconds)
+            send_after = now_utc + timedelta(seconds=self._undo_window_seconds)
             updated_draft = draft_repo.compare_and_swap_draft_status(
                 draft.draft_id,
                 expected_version=active_expected_ver,
@@ -1742,7 +1789,7 @@ class MobileCardSurfaceService:
                 {
                     "status": updated_draft.status.value,
                     "send_after_utc": send_after.isoformat(),
-                    "undo_window_seconds": UndoSendWindowSeconds,
+                    "undo_window_seconds": self._undo_window_seconds,
                     "draft": updated_draft.model_dump(mode="json"),
                 },
                 etag,

@@ -68,7 +68,11 @@
         "owner_words_heading": "Sensitive Topic — Owner's Own Words Required:",
         "owner_words_body": "One-tap AI prose approval is locked. Edit in your own words or stage to native drafts.",
         "mixed_domain_heading": "Multi-Organization Blast-Radius Warning:",
-        "mixed_domain_body": "Outbound recipients span multiple external domains. Verify every To/Cc address before sending."
+        "mixed_domain_body": "Outbound recipients span multiple external domains. Verify every To/Cc address before sending.",
+        "draft_failed_heading": "AI Draft Synthesis Paused — Retry or Draft Manually:",
+        "draft_failed_body": "Grounded AI synthesis timed out or failed verification. Stale fallback text is suppressed; click Stage / Re-Synthesize AI Draft below to retry.",
+        "action_completed_banner": "Workspace action applied: {flash}",
+        "action_error_banner": "Action blocked ({code}): {message}"
       },
       "mobile_card": {
         "page_title": "ResQ Decision Card — {subject}",
@@ -150,6 +154,9 @@
         "readback_chips_subheading": "Canonical Quantity & Date Readback Chips",
         "voice_gist_label": "Dictate or Type Guided Reply Gist",
         "restage_btn": "Stage / Re-Synthesize AI Draft",
+        "stage_reply_btn": "Stage Reply",
+        "stage_reply_all_btn": "Stage Reply-All",
+        "revocation_apply_btn": "Update Revocation Choices",
         "no_draft_staged_hint": "No draft generated yet (0 background credits used). Click Stage / Re-Synthesize AI Draft below to generate a grounded reply.",
         "clue_injection_heading": "Clue Injection & Archive Relook",
         "clue_mode_label": "Clue Path",
@@ -180,6 +187,7 @@
         "zero_content_badge": "ZERO-PLAINTEXT TELEMETRY ENFORCED (0 Vault Opens)",
         "privacy_mode_label": "Active Tenant Privacy Policy:",
         "totals_strip": "Monitored Users: {users} | Action Queue: {action_q} | Overdue: {overdue} | Triaged (7d): {triaged} | 7d LLM Cost USD: {cost}",
+        "keep_current_policy": "Keep Current Active Policy",
         "mode_a_option": "MODE_A_STRICT_ZERO_KNOWLEDGE",
         "mode_b_option": "MODE_B_AUDITED_CONTINUITY_ESCROW",
         "dpdp_all_party": "ALL_PARTY_CONSENT",
@@ -229,6 +237,7 @@
         "col_webhook_path": "Inbound Webhook Endpoint (< 100ms ACK)",
         "oauth_connect_btn": "Connect via PKCE OAuth",
         "pat_form_heading": "Configure Workspace Connector (USER_OAUTH / TenantVault SERVICE_PAT)",
+        "provider_select_label": "Target Ecosystem Provider",
         "auth_mode_label": "Credential Mode",
         "base_url_label": "Custom / Enterprise Base URL",
         "client_id_label": "OAuth Client ID",
@@ -254,7 +263,15 @@
         "provider_clickup": "ClickUp",
         "provider_salesforce": "Salesforce",
         "provider_hubspot": "HubSpot",
-        "provider_google_calendar": "Google Calendar"
+        "provider_zoho_crm": "Zoho CRM",
+        "provider_pipedrive": "Pipedrive",
+        "provider_google_calendar": "Google Calendar",
+        "provider_google_drive": "Google Drive",
+        "provider_onedrive": "OneDrive",
+        "provider_sharepoint": "SharePoint",
+        "provider_dropbox": "Dropbox",
+        "provider_confluence": "Confluence",
+        "provider_notion": "Notion"
       },
       "errors": {
         "thread_not_found": "Requested thread was not found in your encrypted vault.",

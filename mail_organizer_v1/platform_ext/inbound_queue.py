@@ -236,7 +236,7 @@ class DurableInboundQueue:
                         UPDATE mo2_user_profiles
                         SET initial_history_id = COALESCE(:init_hist, initial_history_id),
                             last_history_id = COALESCE(:last_hist, last_history_id),
-                            bootstrap_completed_utc = :boot_utc
+                            bootstrap_completed_utc = COALESCE(:boot_utc, bootstrap_completed_utc)
                         WHERE user_id = :uid
                         """
                     ),
@@ -462,12 +462,17 @@ class DurableInboundQueue:
                     """
                     UPDATE mo2_enrichment_queue
                     SET status = :done,
-                            lease_expires_utc = NULL,
-                            error_code = NULL
+                        lease_expires_utc = NULL,
+                        error_code = NULL
                     WHERE job_id = :job_id
+                      AND status = :running
                     """
                 ),
-                {"done": QueueJobStatus.DONE.value, "job_id": job_id},
+                {
+                    "done": QueueJobStatus.DONE.value,
+                    "job_id": job_id,
+                    "running": QueueJobStatus.RUNNING.value,
+                },
             )
 
     async def mark_failed_or_retry(
@@ -508,6 +513,7 @@ class DurableInboundQueue:
                             lease_expires_utc = NULL,
                             error_code = :error_code
                         WHERE job_id = :job_id
+                          AND status = :running
                         """
                     ),
                     {
@@ -515,6 +521,7 @@ class DurableInboundQueue:
                         "attempts": attempts,
                         "error_code": clean_err,
                         "job_id": job_id,
+                        "running": QueueJobStatus.RUNNING.value,
                     },
                 )
                 return target_status
@@ -532,6 +539,7 @@ class DurableInboundQueue:
                         lease_expires_utc = NULL,
                         error_code = :error_code
                     WHERE job_id = :job_id
+                      AND status = :running
                     """
                 ),
                 {
@@ -540,6 +548,7 @@ class DurableInboundQueue:
                     "next_run_utc": next_run_iso,
                     "error_code": clean_err,
                     "job_id": job_id,
+                    "running": QueueJobStatus.RUNNING.value,
                 },
             )
             return target_status
@@ -662,39 +671,49 @@ class DurableInboundQueue:
             isinstance(self._vault_pool, SovereignVaultPool)
             and self._vault_pool.get_registered_keys(tenant_id, user_id) is None
         ):
-            vault_path = self._vault_pool.resolve_vault_path(tenant_id, user_id)
-            conn = sqlite3.connect(str(vault_path))
-            try:
-                rows = conn.execute(
-                    "SELECT job_id, attempt_count FROM mo2_enrichment_queue "
-                    "WHERE status = ? AND lease_expires_utc IS NOT NULL AND lease_expires_utc <= ?",
-                    (QueueJobStatus.RUNNING.value, now_iso),
-                ).fetchall()
-                for r_job_id, r_attempts in rows:
-                    attempts = max(1, int(r_attempts))
-                    if attempts >= self._max_attempts:
-                        conn.execute(
-                            "UPDATE mo2_enrichment_queue "
-                            "SET status = ?, lease_expires_utc = NULL, "
-                            "error_code = COALESCE(error_code, 'LEASE_EXPIRED') "
-                            "WHERE job_id = ?",
-                            (QueueJobStatus.DEAD_LETTER.value, str(r_job_id)),
-                        )
-                    else:
-                        next_iso = format_utc_iso(
-                            now_utc + timedelta(seconds=_compute_backoff_seconds(attempts))
-                        )
-                        conn.execute(
-                            "UPDATE mo2_enrichment_queue "
-                            "SET status = ?, next_run_utc = ?, lease_expires_utc = NULL, "
-                            "error_code = COALESCE(error_code, 'LEASE_EXPIRED') "
-                            "WHERE job_id = ?",
-                            (QueueJobStatus.RETRY_BACKOFF.value, next_iso, str(r_job_id)),
-                        )
-                conn.commit()
-                return len(rows)
-            finally:
-                conn.close()
+            async with self._vault_pool._pool_lock:
+                vault_path = self._vault_pool.resolve_vault_path(tenant_id, user_id)
+                conn = sqlite3.connect(str(vault_path), timeout=5.0)
+                try:
+                    rows = conn.execute(
+                        "SELECT job_id, attempt_count FROM mo2_enrichment_queue "
+                        "WHERE status = ? AND lease_expires_utc IS NOT NULL AND lease_expires_utc <= ?",
+                        (QueueJobStatus.RUNNING.value, now_iso),
+                    ).fetchall()
+                    for r_job_id, r_attempts in rows:
+                        attempts = max(1, int(r_attempts))
+                        if attempts >= self._max_attempts:
+                            conn.execute(
+                                "UPDATE mo2_enrichment_queue "
+                                "SET status = ?, lease_expires_utc = NULL, "
+                                "error_code = COALESCE(error_code, 'LEASE_EXPIRED') "
+                                "WHERE job_id = ? AND status = ?",
+                                (
+                                    QueueJobStatus.DEAD_LETTER.value,
+                                    str(r_job_id),
+                                    QueueJobStatus.RUNNING.value,
+                                ),
+                            )
+                        else:
+                            next_iso = format_utc_iso(
+                                now_utc + timedelta(seconds=_compute_backoff_seconds(attempts))
+                            )
+                            conn.execute(
+                                "UPDATE mo2_enrichment_queue "
+                                "SET status = ?, next_run_utc = ?, lease_expires_utc = NULL, "
+                                "error_code = COALESCE(error_code, 'LEASE_EXPIRED') "
+                                "WHERE job_id = ? AND status = ?",
+                                (
+                                    QueueJobStatus.RETRY_BACKOFF.value,
+                                    next_iso,
+                                    str(r_job_id),
+                                    QueueJobStatus.RUNNING.value,
+                                ),
+                            )
+                    conn.commit()
+                    return len(rows)
+                finally:
+                    conn.close()
 
         async with self._vault_pool.acquire_user_session(
             tenant_id, user_id, write=True
