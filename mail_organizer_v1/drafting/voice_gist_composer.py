@@ -93,6 +93,27 @@ class VoiceGistComposeOutcome(BaseModel):
     covered_ask_indices: tuple[int, ...] = ()
 
 
+_META_CRITIQUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:"
+    r"you\s+(?:considered|used|wrote|missed|ignored|took|picked)"
+    r"|re-?check\b"
+    r"|re-?synthesize\b"
+    r"|re-?generate\b"
+    r"|whereas\s+i\s+see\b"
+    r"|look\s+at\s+what\s+[a-z0-9_]+\s+(?:mentioned|said|wrote)"
+    r"|check\s+(?:again|what)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_meta_critique_or_recheck_directive(text: str) -> bool:
+    """Return True when owner input critiques a prior draft or asks the AI to recheck vault evidence."""
+    if not text or not text.strip():
+        return False
+    return _META_CRITIQUE_RE.search(text) is not None
+
+
 def requires_owner_words_talking_points(
     *,
     tone_flag: str = "NEUTRAL",
@@ -375,8 +396,35 @@ async def compose_voice_gist_draft(
         if is_external_cohort
         else ""
     )
+    is_critique_mode = is_meta_critique_or_recheck_directive(raw_voice_gist)
+    dictation_clauses = [
+        cl for cl in enabled_clauses if not is_meta_critique_or_recheck_directive(cl)
+    ]
+    if is_critique_mode:
+        dictation_clauses = []
+
+    prior_draft_xml = (
+        f"\n<previous_draft_to_revise>\n{previous_body_text.strip()[:1200]}\n</previous_draft_to_revise>"
+        if previous_body_text.strip()
+        else ""
+    )
+    owner_dir_xml = ""
+    if raw_voice_gist.strip() or enabled_clauses:
+        mode_tag = "CRITIQUE_RECHECK" if is_critique_mode else "DIRECT_DICTATION"
+        clean_gist_xml = " ".join(raw_voice_gist.strip().split())[:900]
+        owner_dir_xml = (
+            f"\n<owner_directives priority='HIGHEST' mode='{mode_tag}'>\n"
+            f"RawOwnerDirective: {clean_gist_xml}\n"
+            f"ParsedClauses: {enabled_clauses}\n"
+            "Rule: Owner directives OVERRIDE any older or conflicting <atom> values. "
+            "If mode='CRITIQUE_RECHECK', inspect <corroborating_timeline> and <atom> entries to verify the "
+            "updated figure referenced by the owner, and rewrite body_text stating that verified updated figure "
+            "directly as our team's position (NEVER copy meta-instructions like 'recheck'/'resynthesize' or "
+            "internal colleague/WhatsApp attributions into body_text).\n"
+            "</owner_directives>"
+        )
     eff_trusted_ctx = (
-        f"Cohort={style.target_cohort.value}{redaction_rule}\n{trusted_context_xml}".strip()
+        f"Cohort={style.target_cohort.value}{redaction_rule}\n{trusted_context_xml}{prior_draft_xml}{owner_dir_xml}".strip()
     )
 
     body_text = ""
@@ -390,7 +438,7 @@ async def compose_voice_gist_draft(
             untrusted_payload = (
                 f"Subject: {reply_subject}\n"
                 f"{inbound_line}"
-                f"EnabledOwnerClauses: {enabled_clauses}\n"
+                f"EnabledOwnerClauses: {dictation_clauses}\n"
                 f"SenderAsks: {list(sender_asks)}\n"
                 f"TargetGreeting: {rendered_greeting or 'NONE'} | TargetSignoff: {rendered_signoff or 'NONE'}"
             )
@@ -462,7 +510,7 @@ async def compose_voice_gist_draft(
         )
         if not body_text:
             body_text = _render_polished_prose(
-                enabled_clauses,
+                dictation_clauses,
                 style=style,
                 recipient_display_name=recipient_display_name,
                 owner_display_name=owner_display_name,
@@ -526,6 +574,7 @@ __all__ = [
     "FULL_POLISHED_DRAFT",
     "VoiceGistComposeOutcome",
     "compute_word_diff_tokens",
+    "is_meta_critique_or_recheck_directive",
     "requires_owner_words_talking_points",
     "build_pills_from_spoken_gist",
     "compose_voice_gist_draft",

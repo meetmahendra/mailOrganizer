@@ -4143,6 +4143,410 @@ async def test_define_aligned_corroboration_folding_and_action_queue_supersessio
     await container.vault_pool.close_all_and_zero_ram()
 
 
+@pytest.mark.asyncio
+async def test_unified_four_leg_synthesis_and_interactive_critique_resynthesis(
+    tmp_path: Path,
+) -> None:
+    """Verify Layer 1-4 unified synthesis: newer STAFF WA atom backfill, 0-repeat-SYS2, critique resynthesis, and default-slot clue override."""
+    from datetime import timedelta
+    from typing import Any
+
+    from mail_organizer_v1.cognition.llm_schema_adapter import (
+        DeterministicOfflineInferenceAdapter,
+        ExtractedFactAtom,
+        Sys2SituationStanceSchema,
+    )
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        ChannelKind,
+        DekScope,
+        DraftMode,
+        DraftStatus,
+        DraftDispatchMode,
+        EpistemicMode,
+        EpistemicStatus,
+        EventDirection,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        RecipientAction,
+        RelationshipTier,
+        SituationMutationType,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        SemanticAtomDto,
+        StagedDraftDto,
+    )
+    from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+    from mail_organizer_v1.plugin import MailOrganizerApplication
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        DraftAndChaseRepo,
+        ProjectAndSituationRepo,
+        SemanticAtomAndFactRepo,
+        ThreadAndEventRepo,
+        VaultProfileAndConsentRepo,
+        load_four_leg_drafting_bundle,
+    )
+
+    class _CoreBankingInferenceAdapter(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sys2_calls: int = 0
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            self.sys2_calls += 1
+            if schema_cls is Sys2SituationStanceSchema and "38 days" in (untrusted_data or ""):
+                return Sys2SituationStanceSchema(
+                    mutation_type=SituationMutationType.PARAMETER_REVISION,
+                    epistemic_mode=EpistemicMode.OPINION_PROPOSAL,
+                    extracted_facts=(
+                        ExtractedFactAtom(
+                            # Intentionally use a drifted slot name (`core_banking_delivery_delay` vs `core_banking_milestone_schedule_delay`)
+                            # to verify canonical slot-family supersession!
+                            entity_slot_key="core_banking_delivery_delay",
+                            atom_kind=AtomKind.FACT,
+                            polarity=Polarity.AFFIRMED,
+                            epistemic_status=EpistemicStatus.PROPOSED,
+                            volatility_class=FactVolatility.DURABLE_CONTRACT,
+                            rev_current_value="38 days",
+                            evidence_quote_span="core banking delivery me abhi 38 days ka delay expected hai",
+                        ),
+                    ),
+                )
+            return await super().run_structured_sys2(
+                call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data
+            )
+
+    cb_inf = _CoreBankingInferenceAdapter()
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        tmp_path / "vaults_unified_synthesis",
+        clock=clock,
+        inference_port=cb_inf,
+        mail_port=_RecordingMailPort(),
+    )
+    app = MailOrganizerApplication(container=container)
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    jul3_utc = datetime(2026, 7, 3, 10, 26, tzinfo=timezone.utc)
+    jul31_wa_utc = datetime(2026, 7, 31, 5, 23, tzinfo=timezone.utc)
+    jul31_em_utc = datetime(2026, 7, 31, 6, 23, tzinfo=timezone.utc)
+    aug9_sib_utc = datetime(2026, 8, 9, 4, 0, tzinfo=timezone.utc)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+        s = h_seed.session
+        k = h_seed.keys
+        p_repo = VaultProfileAndConsentRepo(s, container.cipher, k, clock=clock)
+        c_repo = ContactAndIdentityRepo(s, container.cipher, k, clock=clock)
+        proj_repo = ProjectAndSituationRepo(s, container.cipher, k, clock=clock)
+        t_repo = ThreadAndEventRepo(s, container.cipher, k, clock=clock)
+        a_repo = SemanticAtomAndFactRepo(s, container.cipher, k, clock=clock)
+        d_repo = DraftAndChaseRepo(s, container.cipher, k, clock=clock)
+
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner & Founder",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        suresh = c_repo.upsert_contact(
+            handle="suresh.verma@finbridgebank.com",
+            display_name="Suresh Verma",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        aarav = c_repo.upsert_contact(
+            handle="+919822066006",
+            display_name="Aarav Rao",
+            relationship_tier=RelationshipTier.STAFF,
+            now_utc=now,
+        )
+        assert suresh is not None and aarav is not None
+
+        proj = proj_repo.upsert_project(
+            project_name="Core Banking GenAI Triage Transformation",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit_sched = proj_repo.create_or_update_situation(
+            canonical_title="Review: Core Banking GenAI Triage Transformation — Delivery Schedule",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            anchor_entities=("delivery_delay_days",),
+            sources_badge=(ChannelKind.EMAIL.value, ChannelKind.WHATSAPP.value, ChannelKind.MEETING_AUDIO.value),
+            last_activity_utc=now,
+        )
+
+        # 1. Seed July 3 MEETING_AUDIO atom ("15 days")
+        thr_mtg = t_repo.upsert_thread(
+            external_thread_id="mtg:cb_jul3",
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Review: Core Banking GenAI Triage Transformation",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            now_utc=jul3_utc,
+        )
+        ev_mtg = t_repo.append_event(
+            thread_id=thr_mtg.thread_id,
+            external_msg_id="m_cb_jul3",
+            root_claim_hash="rch_cb_jul3",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=jul3_utc,
+            raw_body="Priya Kulkarni: current core banking milestone schedule delay is 15 days.",
+            normalized_text="Priya Kulkarni: current core banking milestone schedule delay is 15 days.",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+        a_repo.insert_atom(
+            SemanticAtomDto(
+                atom_id="atom_cb_15d",
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+                source_event_id=ev_mtg.event_id,
+                dek_scope=DekScope.WORK,
+                atom_kind=AtomKind.FACT,
+                polarity=Polarity.AFFIRMED,
+                epistemic_status=EpistemicStatus.AUTHORITATIVE,
+                volatility_class=FactVolatility.DURABLE_CONTRACT,
+                memory_tier=MemoryTier.HOT_ACTIVE,
+                activation_score=1.0,
+                entity_slot_key="core_banking_milestone_schedule_delay",
+                cnt_baseline_value="15 days",
+                rev_current_value="15 days",
+                citation_prose_atom="[ATOM atom_cb_15d | AFFIRMED | MEETING_AUDIO 2026-07-03 | Priya Kulkarni]: core_banking_milestone_schedule_delay = 15 days",
+                evidence_quote_span="schedule delay is 15 days",
+                valid_from_utc=jul3_utc,
+            ),
+            recorded_at_utc=jul3_utc,
+        )
+
+        # 2. Seed July 31 Day-0 bootstrapped STAFF WhatsApp ("38 days", 0 atoms!) + August 9 unconfirmed CLIENT sibling question ("10 days?")
+        thr_wa = t_repo.upsert_thread(
+            external_thread_id="wa:+919822066006",
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="WhatsApp: Aarav Rao",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            now_utc=jul31_wa_utc,
+        )
+        t_repo.append_event(
+            thread_id=thr_wa.thread_id,
+            external_msg_id="m_wa_7aabab99",
+            root_claim_hash="rch_wa_7aa",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=jul31_wa_utc,
+            raw_body="core banking delivery me abhi 38 days ka delay expected hai as per client update",
+            normalized_text="core banking delivery me abhi 38 days ka delay expected hai as per client update",
+            sender_contact_id=aarav.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        thr_client_sib = t_repo.upsert_thread(
+            external_thread_id="ext_cb_sib_10d",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Re: Core Banking GenAI triage timeline",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            now_utc=aug9_sib_utc,
+        )
+        t_repo.append_event(
+            thread_id=thr_client_sib.thread_id,
+            external_msg_id="m_cb_sib_10d",
+            root_claim_hash="rch_cb_sib_10d",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=aug9_sib_utc,
+            raw_body="Could we pull the Core Banking delay down to 10 days?",
+            normalized_text="Could we pull the Core Banking delay down to 10 days?",
+            sender_contact_id=suresh.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        # 3. Seed open target thread `thr_target` ("Core Banking GenAI triage timeline") with a stale v1 "15 days" draft
+        thr_target = t_repo.upsert_thread(
+            external_thread_id="ac220feea1871568",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Core Banking GenAI triage timeline",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            overlay_meta={
+                "external_thread_id": "ac220feea1871568",
+                "sender_handle": "suresh.verma@finbridgebank.com",
+                "sender_display_name": "Suresh Verma",
+                "recipient_tier": "CLIENT",
+                "sender_asks": ["Are we still delayed by 32 days?"],
+            },
+            now_utc=jul31_em_utc,
+        )
+        t_repo.append_event(
+            thread_id=thr_target.thread_id,
+            external_msg_id="m_cb_target_in",
+            root_claim_hash="rch_cb_target_in",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=jul31_em_utc,
+            raw_body="Hi Priya,\n\nAre we still delayed by 32 days?\n\n-- Suresh",
+            normalized_text="Hi Priya,\n\nAre we still delayed by 32 days?\n\n-- Suresh",
+            sender_contact_id=suresh.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+        d_repo.stage_or_bump_draft(
+            StagedDraftDto(
+                draft_id="draft_cb_stale_v1",
+                thread_id=thr_target.thread_id,
+                draft_version=1,
+                status=DraftStatus.STAGED,
+                draft_mode=DraftMode.FULL_PROSE_DRAFT,
+                dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                to_handles=("suresh.verma@finbridgebank.com",),
+                cc_handles=(),
+                subject="Re: Core Banking GenAI triage timeline",
+                body_text=(
+                    "Hello Suresh,\n\n"
+                    "Our current schedule delay for the core banking milestone is 15 days.\n\n"
+                    "Best regards,\nPriya Kulkarni"
+                ),
+                voice_gist_pills=(),
+                track_changes_html_tokens=(),
+                readback_chips=(),
+                attached_vault_ids=(),
+                mixed_domain_warning=False,
+                unshared_cloud_link_warning=False,
+                unshared_drive_urls=(),
+                send_after_utc=None,
+            ),
+            now_utc=jul31_em_utc,
+        )
+
+    # A) Verify 4-leg bundle provenance tags INTERNAL_TEAM_FACT vs EXTERNAL_COUNTERPARTY_CONTEXT before backfill
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_b:
+        bundle_pre = load_four_leg_drafting_bundle(
+            h_b.session,
+            container.cipher,
+            h_b.keys,
+            thread_id=thr_target.thread_id,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            external_recipient=True,
+            clock=clock,
+            now_utc=now,
+        )
+        assert "role='INTERNAL_TEAM_FACT'" in bundle_pre.trusted_context_xml
+        assert "38 days" in bundle_pre.trusted_context_xml
+        assert "role='EXTERNAL_COUNTERPARTY_CONTEXT'" in bundle_pre.trusted_context_xml
+        assert all("10 days" not in gt for gt in bundle_pre.corroborating_grounding_texts)
+
+    # B) First `render_card_state` backfills Aarav's July 31 "38 days" atom ONCE (superseding July 3 "15 days"),
+    #    leaves `thr_wa` untouched in `RESOLVED`, and spends `0` SYS2 calls on second `render_card_state`!
+    tok_cb = app.card_service.issue_card_token(tenant_id=tid, user_id=uid, thread_id=thr_target.thread_id)
+    claims_cb = app.card_service.verify_token(tok_cb)
+    await app.card_service.render_card_state(claims_cb)
+    calls_after_first = cb_inf.sys2_calls
+    assert calls_after_first == 1
+
+    await app.card_service.render_card_state(claims_cb)
+    assert cb_inf.sys2_calls == calls_after_first  # 0 repeat SYS2 calls!
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_chk1:
+        a_chk1 = SemanticAtomAndFactRepo(h_chk1.session, container.cipher, h_chk1.keys, clock=clock)
+        t_chk1 = ThreadAndEventRepo(h_chk1.session, container.cipher, h_chk1.keys, clock=clock)
+        hot_now = [
+            a
+            for a in a_chk1.list_situation_hot_atoms(sit_sched.situation_id)
+            if not a.entity_slot_key.startswith("cmt_slot:")
+        ]
+        assert len(hot_now) == 1
+        assert hot_now[0].entity_slot_key == "core_banking_milestone_schedule_delay"
+        assert hot_now[0].cnt_baseline_value == "15 days"
+        assert hot_now[0].rev_current_value == "38 days"
+        wa_after = t_chk1.get_thread_by_id(thr_wa.thread_id)
+        assert wa_after is not None
+        assert wa_after.ui_zone == UiZone.BRIEFING_WAITING
+        assert wa_after.workflow_state == ThreadWorkflowState.RESOLVED
+        assert wa_after.updated_at_utc == jul31_wa_utc
+
+    # C) Interactive owner meta-critique in Re-stage box rewrites stale "15 days" draft -> "38 days",
+    #    computes `<del>15</del> <ins>38</ins>` track-changes diff, and leaks `0` meta-instructions / internal names!
+    staged_v2, _ = await app.desktop_service.stage_thread_draft(
+        tenant_id=tid,
+        user_id=uid,
+        thread_id=thr_target.thread_id,
+        raw_voice_gist=(
+            "you considered Priya Kulkarni's 15 days delay of 3rd July whereas I see "
+            "Aarav Rao mentioned 38 days delay on 31 July can you recheck and resynthesize the email"
+        ),
+    )
+    body_v2 = str(staged_v2["draft"]["body_text"])
+    assert "38 days" in body_v2
+    assert "15 days" not in body_v2
+    assert "recheck" not in body_v2.lower()
+    assert "resynthesize" not in body_v2.lower()
+    assert "whatsapp" not in body_v2.lower()
+    diff_v2 = staged_v2["draft"]["track_changes_html_tokens"]
+    assert any(tok["op"] == "del" and "15" in tok["text"] for tok in diff_v2)
+    assert any(tok["op"] == "ins" and "38" in tok["text"] for tok in diff_v2)
+
+    # D) Clue Injection with default `"manual_context_note"` auto-binds to `core_banking_milestone_schedule_delay`
+    clue_out, _ = await app.desktop_service.relook_or_inject_clue(
+        tenant_id=tid,
+        user_id=uid,
+        thread_id=thr_target.thread_id,
+        mode="AUTHORITATIVE_MANUAL_NOTE",
+        entity_slot_key="manual_context_note",
+        query_or_note="41 days confirmed with executive steering committee",
+    )
+    assert clue_out["inserted_atom"]["entity_slot_key"] == "core_banking_milestone_schedule_delay"
+    assert len(clue_out["superseded_atom_ids"]) >= 1
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+
+
 
 
 

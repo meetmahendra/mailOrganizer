@@ -101,12 +101,15 @@ from mail_organizer_v1.contracts.envelopes import (
     RevocationChecklistItem,
     TenantConnectorConfigDto,
     VoiceGistPill,
+    canonicalize_slot_family_within_situation,
     dedup_repeated_text_block,
     extract_decimal_safe_questions,
     extract_topic_slot_facets,
     humanize_slot_label,
     parse_atom_citation_meta,
     select_winning_active_atoms,
+    slot_matches_facets,
+    transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
     CrmExportPrivacyBlockedError,
@@ -1784,6 +1787,31 @@ class DesktopAndAdminSurfaceService:
                 )
                 sit_id = sit.situation_id
 
+            if clean_slot == "manual_context_note":
+                note_facet = extract_topic_slot_facets("", clean_text)[0]
+                if note_facet == "general_alignment":
+                    for cand_f in (
+                        "sow_version",
+                        "billable_hours",
+                        "delivery_delay_days",
+                        "milestone_fee",
+                    ):
+                        if transcript_has_facet_parameter(clean_text, cand_f):
+                            note_facet = cand_f
+                            break
+                if note_facet != "general_alignment":
+                    fam_matches = [
+                        a
+                        for a in atom_repo.list_situation_hot_atoms(sit_id)
+                        if not a.entity_slot_key.startswith("cmt_slot:")
+                        and slot_matches_facets(
+                            a.entity_slot_key,
+                            (note_facet,),
+                            evidence_quote=a.evidence_quote_span,
+                        )
+                    ]
+                    if fam_matches:
+                        clean_slot = fam_matches[0].entity_slot_key
             existing_active = atom_repo.get_active_atoms_for_slot(
                 clean_slot,
                 situation_id=sit_id,

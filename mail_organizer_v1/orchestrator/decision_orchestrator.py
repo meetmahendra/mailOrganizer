@@ -69,9 +69,13 @@ from mail_organizer_v1.contracts.envelopes import (
     RevocationChecklistItem,
     StagedDraftDto,
     VoiceGistPill,
+    canonicalize_slot_family_within_situation,
     extract_decimal_safe_questions,
+    extract_topic_slot_facets,
     format_trusted_atoms_xml,
     select_winning_active_atoms,
+    slot_matches_facets,
+    transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
@@ -134,6 +138,7 @@ from mail_organizer_v1.storage.repositories import (
     VaultProfileAndConsentRepo,
     assemble_four_leg_thread_evidence,
     canonicalize_handle,
+    load_four_leg_drafting_bundle,
 )
 from mail_organizer_v1.storage.vault_models import (
     AttachmentVaultModel,
@@ -372,25 +377,28 @@ class UserDecisionOrchestrator:
                 if attached_vault_ids is not None
                 else (existing.attached_vault_ids if existing is not None else ())
             )
-            four_leg_ev = assemble_four_leg_thread_evidence(
+            is_ext_rcpt = rcpt_tier in {
+                RelationshipTier.CLIENT,
+                RelationshipTier.VIP,
+                RelationshipTier.VENDOR,
+                RelationshipTier.OFFICIAL,
+                RelationshipTier.UNSCREENED,
+            }
+            four_leg_bundle = load_four_leg_drafting_bundle(
                 r_session,
                 self._cipher,
                 r_keys,
                 thread_id=thread.thread_id,
-                ram_index=getattr(r_handle, "ram_index", None),
                 self_aliases=self_aliases,
+                owned_domains=owned_domains,
+                external_recipient=is_ext_rcpt,
+                ram_index=getattr(r_handle, "ram_index", None),
                 clock=self._clock,
                 now_utc=now_utc,
             )
-            active_atoms = list(
-                four_leg_ev.primary_atoms
-                if four_leg_ev.primary_atoms
-                else (
-                    select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id))
-                    if thread.situation_id is not None
-                    else ()
-                )
-            )
+            active_atoms = list(four_leg_bundle.active_atoms)
+            atoms_ctx_xml = four_leg_bundle.trusted_context_xml
+            corrob_grounding_texts = four_leg_bundle.corroborating_grounding_texts
             thr_evs_draft = thr_repo.list_thread_events(thread.thread_id)
             inb_evs_draft = [e for e in thr_evs_draft if e.direction.value == "INBOUND"]
             latest_inbound_txt = (
@@ -425,17 +433,6 @@ class UserDecisionOrchestrator:
             explicit_full_name=explicit_owner_name,
             self_aliases=self_aliases,
             current_title=profile.current_title if profile is not None else "",
-        )
-        is_ext_rcpt = rcpt_tier in {
-            RelationshipTier.CLIENT,
-            RelationshipTier.VIP,
-            RelationshipTier.VENDOR,
-            RelationshipTier.OFFICIAL,
-            RelationshipTier.UNSCREENED,
-        }
-        atoms_ctx_xml = format_trusted_atoms_xml(
-            active_atoms,
-            external_recipient=is_ext_rcpt,
         )
 
         style_prof = (
@@ -492,9 +489,17 @@ class UserDecisionOrchestrator:
             recipient_tier=rcpt_tier,
             target_dek_scope=thread.dek_scope,
             active_atoms=active_atoms,
-            source_grounding_texts=(raw_voice_gist, thread.subject),
+            source_grounding_texts=(
+                latest_inbound_txt,
+                raw_voice_gist,
+                thread.subject,
+                *corrob_grounding_texts,
+            ),
             owned_domains=owned_domains,
             cloud_drive_port=self._cloud_drive_port,
+            inference_port=self._inference_port,
+            trusted_context_xml=atoms_ctx_xml,
+            owner_override_text=raw_voice_gist,
             now_utc=now_utc,
         )
 
@@ -1105,6 +1110,31 @@ class UserDecisionOrchestrator:
                 )
                 sit_id = sit.situation_id
 
+            if clean_slot == "manual_context_note":
+                note_facet = extract_topic_slot_facets("", clean_text)[0]
+                if note_facet == "general_alignment":
+                    for cand_f in (
+                        "sow_version",
+                        "billable_hours",
+                        "delivery_delay_days",
+                        "milestone_fee",
+                    ):
+                        if transcript_has_facet_parameter(clean_text, cand_f):
+                            note_facet = cand_f
+                            break
+                if note_facet != "general_alignment":
+                    fam_matches = [
+                        a
+                        for a in atom_repo.list_situation_hot_atoms(sit_id)
+                        if not a.entity_slot_key.startswith("cmt_slot:")
+                        and slot_matches_facets(
+                            a.entity_slot_key,
+                            (note_facet,),
+                            evidence_quote=a.evidence_quote_span,
+                        )
+                    ]
+                    if fam_matches:
+                        clean_slot = fam_matches[0].entity_slot_key
             existing_active = atom_repo.get_active_atoms_for_slot(
                 clean_slot, situation_id=sit_id
             )

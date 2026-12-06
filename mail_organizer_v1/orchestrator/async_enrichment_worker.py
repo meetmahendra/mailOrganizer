@@ -51,6 +51,7 @@ from mail_organizer_v1.cognition.jev_question_specs import (
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
     GatewayTriEngineInferenceAdapter,
+    Sys2SituationStanceSchema,
 )
 from mail_organizer_v1.cognition.tri_engine_router import (
     TriEngineRouteResult,
@@ -117,6 +118,8 @@ from mail_organizer_v1.contracts.envelopes import (
     extract_topic_slot_facets,
     format_faceted_situation_title,
     format_trusted_atoms_xml,
+    has_explicit_parameter_token,
+    slot_matches_facets,
 )
 from mail_organizer_v1.contracts.errors import ConnectorCircuitOpenError
 from mail_organizer_v1.contracts.ports import (
@@ -243,6 +246,7 @@ from mail_organizer_v1.storage.repositories import (
     VaultProfileAndConsentRepo,
     assemble_four_leg_thread_evidence,
     canonicalize_handle,
+    load_four_leg_drafting_bundle,
 )
 from mail_organizer_v1.storage.vault_models import StaffChaseModel
 
@@ -5151,6 +5155,328 @@ class AsyncEnrichmentWorker:
 
         return await self._resynthesize_event_from_vault(clean_tid, uid, target_ev_id)
 
+    async def _backfill_unsynthesized_internal_corroboration_atoms(
+        self,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> bool:
+        """Backfill `SemanticAtom` rows once from newer unsynthesized `INTERNAL` (`STAFF`/`OWNER`) WA/Call/Meeting events.
+
+        Strictly atoms-only: never mutates the source WhatsApp/Call `ThreadModel` (`ui_zone`, `workflow_state`, or `updated_at_utc`),
+        closes older co-active atoms across `canonicalize_slot_family_within_situation`, and records a durable
+        `internal_corrob_backfilled_upto_utc` marker so subsequent opens spend `0` `SYS2` calls.
+        """
+        from mail_organizer_v1.contracts.privacy import is_public_webmail_domain
+        from mail_organizer_v1.storage.vault_models import (
+            InteractionEventModel,
+            SemanticAtomModel,
+        )
+
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        now_utc = self._clock.now_utc()
+
+        candidates: list[tuple[Any, str, str | None]] = []
+        sit_id: str | None = None
+        proj_id: str | None = None
+        thr_scope = DekScope.WORK
+        sit_atoms: list[SemanticAtomDto] = []
+
+        async with self._vault_pool.acquire_user_session(
+            clean_tid, uid, write=False
+        ) as r_h:
+            r_sess: Session = r_h.session
+            r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
+            t_repo = ThreadAndEventRepo(r_sess, self._cipher, r_keys, clock=self._clock)
+            a_repo = SemanticAtomAndFactRepo(
+                r_sess, self._cipher, r_keys, clock=self._clock
+            )
+            c_repo = ContactAndIdentityRepo(
+                r_sess, self._cipher, r_keys, clock=self._clock
+            )
+            p_repo = VaultProfileAndConsentRepo(
+                r_sess, self._cipher, r_keys, clock=self._clock
+            )
+            thr = t_repo.get_thread_by_id(thread_id)
+            if thr is None or not thr.situation_id:
+                return False
+            sit_id = thr.situation_id
+            proj_id = thr.project_id
+            thr_scope = thr.dek_scope
+
+            prof = p_repo.get_user_profile(uid)
+            self_aliases = prof.self_aliases if prof is not None else ()
+            owned_domains = prof.owned_domains if prof is not None else ()
+            self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+            corp_doms = {
+                d.strip().lower()
+                for d in owned_domains
+                if d.strip() and "." in d.strip() and " " not in d.strip()
+            }
+            for h_s in self_set:
+                if "@" in h_s:
+                    s_dom = h_s.rsplit("@", 1)[1].lower()
+                    if s_dom and not is_public_webmail_domain(s_dom):
+                        corp_doms.add(s_dom)
+
+            sit_atoms = [
+                a
+                for a in a_repo.list_situation_hot_atoms(sit_id)
+                if not a.entity_slot_key.startswith("cmt_slot:")
+            ]
+            latest_atom_utc = max((a.valid_from_utc for a in sit_atoms), default=None)
+            prior_marker_raw = str(
+                thr.overlay_meta.get("internal_corrob_backfilled_upto_utc") or ""
+            ).strip()
+            prior_marker_utc = (
+                parse_utc_iso(prior_marker_raw) if prior_marker_raw else None
+            )
+
+            ev_rows = r_sess.scalars(
+                select(InteractionEventModel)
+                .where(
+                    InteractionEventModel.situation_id == sit_id,
+                    InteractionEventModel.channel.in_(
+                        [
+                            ChannelKind.WHATSAPP.value,
+                            ChannelKind.VOICE_CALL.value,
+                            ChannelKind.MEETING_AUDIO.value,
+                        ]
+                    ),
+                )
+                .order_by(InteractionEventModel.occurred_at_utc.asc())
+            ).all()
+
+            for ev_row in ev_rows:
+                if thr_scope == DekScope.WORK and ev_row.dek_scope == DekScope.PERSONAL.value:
+                    continue
+                if ev_row.dek_scope == DekScope.PERSONAL.value and r_keys.dek_personal is None:
+                    continue
+                ev_dto = t_repo._decode_event(ev_row)
+                if latest_atom_utc is not None and ev_dto.occurred_at_utc <= latest_atom_utc:
+                    continue
+                if prior_marker_utc is not None and ev_dto.occurred_at_utc <= prior_marker_utc:
+                    continue
+                txt = (ev_dto.normalized_text or "").strip()
+                if not txt or txt.endswith("?") or not has_explicit_parameter_token(txt):
+                    continue
+
+                is_internal = ev_dto.direction == EventDirection.OUTBOUND
+                spk_name = "Owner / Team"
+                if not is_internal and ev_dto.sender_contact_id:
+                    c_rec = c_repo.get_by_id(ev_dto.sender_contact_id)
+                    if c_rec is not None:
+                        ch_p = canonicalize_handle(c_rec.primary_handle)
+                        p_dom = ch_p.rsplit("@", 1)[1].lower() if "@" in ch_p else ""
+                        is_internal = (
+                            c_rec.relationship_tier == RelationshipTier.STAFF
+                            or ch_p in self_set
+                            or (bool(p_dom) and p_dom in corp_doms)
+                        )
+                        spk_name = c_rec.display_name or c_rec.primary_handle or spk_name
+                if not is_internal:
+                    continue
+
+                has_atom = (
+                    r_sess.scalar(
+                        select(SemanticAtomModel.atom_id)
+                        .where(SemanticAtomModel.source_event_id == ev_dto.event_id)
+                        .limit(1)
+                    )
+                    is not None
+                )
+                if has_atom:
+                    continue
+                candidates.append((ev_dto, spk_name, ev_dto.sender_contact_id))
+
+        if not candidates or sit_id is None:
+            return False
+
+        bounded_candidates = candidates[-2:]
+        extracted_batches: list[tuple[Any, str, str | None, tuple[Any, ...]]] = []
+        trusted_atoms_xml = format_trusted_atoms_xml(sit_atoms, external_recipient=False)
+
+        for ev_dto, spk_name, spk_cid in bounded_candidates:
+            spoken_res = normalize_spoken_transcript(
+                [ev_dto.normalized_text],
+                anchor_utc=ev_dto.occurred_at_utc,
+            )
+            spoken_clean = (
+                "\n".join(spoken_res.retracted_clean_utterances).strip()
+                or ev_dto.normalized_text
+            )
+            untrusted_ev = (
+                f"Channel: {ev_dto.channel.value}\n"
+                f"Speaker: {spk_name} (INTERNAL_STAFF)\n"
+                f"Date: {ev_dto.occurred_at_utc.date().isoformat()}\n"
+                f"AuthoredBody: {spoken_clean}"
+            )
+            try:
+                sys2_ev = await self._inference_port.run_structured_sys2(
+                    call_id=f"sys2_corrob_bf_{ev_dto.event_id[:8]}",
+                    schema_cls=Sys2SituationStanceSchema,
+                    temp=0.0,
+                    max_in_tokens=2_500,
+                    trusted_ctx=trusted_atoms_xml,
+                    untrusted_data=untrusted_ev,
+                )
+            except PermissionError:
+                raise
+            except Exception:
+                # Leave marker unstamped on transient timeout so a future call can retry
+                return False
+            extracted_batches.append(
+                (ev_dto, spk_name, spk_cid, tuple(sys2_ev.extracted_facts))
+            )
+
+        max_checked_utc = max(item[0].occurred_at_utc for item in bounded_candidates)
+        inserted_any = False
+        async with self._vault_pool.acquire_user_session(
+            clean_tid, uid, write=True
+        ) as w_h:
+            w_sess: Session = w_h.session
+            w_keys: UnlockedVaultKeys = getattr(w_h, "keys")
+            w_a_repo = SemanticAtomAndFactRepo(
+                w_sess, self._cipher, w_keys, clock=self._clock
+            )
+            w_t_repo = ThreadAndEventRepo(
+                w_sess, self._cipher, w_keys, clock=self._clock
+            )
+            for ev_dto, spk_name, spk_cid, facts_seq in extracted_batches:
+                for idx_f, fact_spec in enumerate(facts_seq, start=1):
+                    val_str = (fact_spec.rev_current_value or "").strip()
+                    if not val_str:
+                        continue
+                    raw_slot = (fact_spec.entity_slot_key or "").strip()
+                    slot_facet = extract_topic_slot_facets(
+                        raw_slot.replace("_", " ").replace(".", " "),
+                        val_str,
+                    )[0]
+                    if not raw_slot or raw_slot == "primary_statement":
+                        raw_slot = (
+                            slot_facet
+                            if slot_facet != "general_alignment"
+                            else "project_update"
+                        )
+                    exact_priors = w_a_repo.get_active_atoms_for_slot(
+                        raw_slot, situation_id=sit_id
+                    )
+                    if exact_priors:
+                        slot_priors = exact_priors
+                        eff_slot_key = raw_slot
+                    else:
+                        active_sit_now = [
+                            a
+                            for a in w_a_repo.list_situation_hot_atoms(sit_id)
+                            if not a.entity_slot_key.startswith("cmt_slot:")
+                        ]
+                        fam_new = canonicalize_slot_family_within_situation(raw_slot)
+                        fam_priors = [
+                            a
+                            for a in active_sit_now
+                            if canonicalize_slot_family_within_situation(a.entity_slot_key)
+                            == fam_new
+                            or (
+                                slot_facet != "general_alignment"
+                                and slot_matches_facets(
+                                    a.entity_slot_key,
+                                    (slot_facet,),
+                                    evidence_quote=a.evidence_quote_span,
+                                )
+                            )
+                        ]
+                        if fam_priors:
+                            eff_slot_key = fam_priors[0].entity_slot_key
+                            slot_priors = fam_priors
+                        else:
+                            eff_slot_key = raw_slot
+                            slot_priors = []
+
+                    # Verified INTERNAL_STAFF / OWNER declarative updates establish authoritative team truth
+                    eff_status = (
+                        EpistemicStatus.AUTHORITATIVE
+                        if fact_spec.epistemic_status
+                        in {EpistemicStatus.AUTHORITATIVE, EpistemicStatus.PROPOSED}
+                        else fact_spec.epistemic_status
+                    )
+                    mut = mutate_slot_atoms(
+                        slot_priors,
+                        CandidateAtomInput(
+                            atom_id=f"atom_{ev_dto.event_id[:8]}_{idx_f}",
+                            source_event_id=ev_dto.event_id,
+                            entity_slot_key=eff_slot_key,
+                            value=val_str,
+                            valid_from_utc=ev_dto.occurred_at_utc,
+                            channel=ev_dto.channel,
+                            speaker_contact_id=spk_cid,
+                            speaker_label=spk_name,
+                            project_id=proj_id,
+                            situation_id=sit_id,
+                            dek_scope=thr_scope,
+                            atom_kind=fact_spec.atom_kind,
+                            polarity=fact_spec.polarity,
+                            epistemic_status=eff_status,
+                            volatility_class=fact_spec.volatility_class,
+                            evidence_quote_span=(fact_spec.evidence_quote_span or val_str)[:240],
+                        ),
+                    )
+                    w_a_repo.insert_atom(mut.inserted_atom, recorded_at_utc=now_utc)
+                    for edge in mut.emitted_edges:
+                        w_a_repo.link_atom_relation(
+                            edge.source_atom_id,
+                            edge.target_atom_id,
+                            edge.relation_kind,
+                            now_utc=now_utc,
+                        )
+                    inserted_any = True
+
+            all_sit_atom_rows = w_sess.scalars(
+                select(SemanticAtomModel).where(SemanticAtomModel.situation_id == sit_id)
+            ).all()
+            decoded_all_sit = [
+                w_a_repo._decode_atom(ar)
+                for ar in all_sit_atom_rows
+                if not (ar.dek_scope == DekScope.PERSONAL.value and w_keys.dek_personal is None)
+            ]
+            new_cnt_rev = extract_cnt_rev_diff_rows(
+                SemanticAtomGraph.from_atoms(decoded_all_sit)
+            )
+            cur_thr = w_t_repo.get_thread_by_id(thread_id)
+            if cur_thr is not None:
+                merged_ov = dict(cur_thr.overlay_meta)
+                merged_ov["internal_corrob_backfilled_upto_utc"] = format_utc_iso(
+                    max_checked_utc
+                )
+                w_t_repo.upsert_thread(
+                    external_thread_id=cur_thr.external_thread_id or "",
+                    channel=cur_thr.channel,
+                    dek_scope=cur_thr.dek_scope,
+                    ui_zone=cur_thr.ui_zone,
+                    workflow_state=cur_thr.workflow_state,
+                    recipient_action=cur_thr.recipient_action,
+                    urgency_tier=cur_thr.urgency_tier,
+                    subject=cur_thr.subject,
+                    project_id=cur_thr.project_id,
+                    situation_id=cur_thr.situation_id,
+                    managerial_mode=cur_thr.managerial_mode,
+                    ball_in_court=cur_thr.ball_in_court,
+                    pre_t0_bucket=cur_thr.pre_t0_bucket,
+                    is_bcc_recipient=cur_thr.is_bcc_recipient,
+                    allow_one_tap_approve=cur_thr.allow_one_tap_approve,
+                    sla_due_utc=cur_thr.sla_due_utc,
+                    resurface_at_utc=cur_thr.resurface_at_utc,
+                    desktop_staged_slot_utc=cur_thr.desktop_staged_slot_utc,
+                    card_summary=cur_thr.card_summary,
+                    precomputed_diff=cur_thr.precomputed_diff,
+                    cnt_rev_rows=new_cnt_rev if inserted_any else cur_thr.cnt_rev_rows,
+                    loss_aversion_banner=cur_thr.loss_aversion_banner,
+                    overlay_meta=merged_ov,
+                    thread_id=cur_thr.thread_id,
+                    now_utc=cur_thr.updated_at_utc,
+                )
+        return inserted_any
+
     async def synthesize_thread_with_omnichannel_context(
         self,
         tenant_id: str,
@@ -5166,6 +5492,10 @@ class AsyncEnrichmentWorker:
         async with lock:
             if (clean_tid, uid) not in self._reconciled_users:
                 await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
+
+            backfilled_corrob = await self._backfill_unsynthesized_internal_corroboration_atoms(
+                clean_tid, uid, thread_id
+            )
 
             need_target = False
             async with self._vault_pool.acquire_user_session(
@@ -5188,14 +5518,14 @@ class AsyncEnrichmentWorker:
                 )
 
             if not need_target:
-                return False
+                return backfilled_corrob
 
             ok = await self._resynthesize_single_thread_from_vault(
                 clean_tid, uid, thread_id
             )
             if ok:
                 await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
-            return ok
+            return ok or backfilled_corrob
 
     async def sweep_capped_pending_synthesis_for_user(
         self,

@@ -58,6 +58,8 @@ from core_platform.app.ui.templating import build_templates, translate as core_t
 
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
+    AtomKind,
+    AtomRelationKind,
     AttachmentSourceKind,
     BallInCourt,
     ChannelKind,
@@ -66,8 +68,12 @@ from mail_organizer_v1.contracts.enums import (
     DraftDispatchMode,
     DraftMode,
     DraftStatus,
+    EpistemicStatus,
     EventDirection,
+    FactVolatility,
     ManagerialMode,
+    MemoryTier,
+    Polarity,
     PrivacyMode,
     RecipientAction,
     RelationshipTier,
@@ -88,9 +94,14 @@ from mail_organizer_v1.contracts.envelopes import (
     SemanticAtomDto,
     StagedDraftDto,
     VoiceGistPill,
+    canonicalize_slot_family_within_situation,
     extract_decimal_safe_questions,
+    extract_topic_slot_facets,
     format_trusted_atoms_xml,
+    has_explicit_parameter_token,
     select_winning_active_atoms,
+    slot_matches_facets,
+    transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
@@ -114,13 +125,22 @@ from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
 from mail_organizer_v1.domain.gap_one_tap_chase import format_internal_email_o1_subject
 from mail_organizer_v1.domain.multi_actor_stance import reverify_on_open
 from mail_organizer_v1.domain.pacing_and_breaker import evaluate_complexity_circuit_breaker
+from mail_organizer_v1.domain.semantic_atom_graph import (
+    CandidateAtomInput,
+    SemanticAtomGraph,
+    extract_cnt_rev_diff_rows,
+    mutate_slot_atoms,
+)
 from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import (
     extract_cloud_drive_urls,
     verify_bcc_and_hard_send_gates_on_text,
     verify_outbound_draft_safety,
 )
-from mail_organizer_v1.drafting.voice_gist_composer import compose_voice_gist_draft
+from mail_organizer_v1.drafting.voice_gist_composer import (
+    compose_voice_gist_draft,
+    is_meta_critique_or_recheck_directive,
+)
 from mail_organizer_v1.platform_ext.vault_cipher import VaultCipher
 from mail_organizer_v1.platform_ext.vault_pool import (
     SovereignVaultPool,
@@ -138,10 +158,12 @@ from mail_organizer_v1.storage.repositories import (
     ThreadRecord,
     VaultProfileAndConsentRepo,
     canonicalize_handle,
+    load_four_leg_drafting_bundle,
 )
 from mail_organizer_v1.storage.vault_models import (
     AttachmentVaultModel,
     InteractionEventModel,
+    SemanticAtomModel,
     StaffChaseModel,
     StagedDraftModel,
     UserVaultBase,
@@ -1252,17 +1274,25 @@ class MobileCardSurfaceService:
         if_match: str | None = None,
     ) -> tuple[StagedDraftDto, str]:
         """Execute `POST /mail/triage/{card_token}/stage` (`PROC-C06` + `PROC-C07` + bump `draft_version`)."""
+        if self._on_demand_synthesizer is not None:
+            try:
+                await self._on_demand_synthesizer(
+                    claims.tenant_id, claims.user_id, claims.thread_id
+                )
+            except Exception:
+                pass
+
         now_utc = self._clock.now_utc()
         keys = self.resolve_keys(claims.tenant_id, claims.user_id)
         overlay = self.get_thread_overlay(claims.tenant_id, claims.user_id, claims.thread_id)
 
-        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+        # 1. Read vault context (`write=False`) so LLM composition & Drive ACL checks never hold the SQLite write lock
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=False) as session:
             prof_repo = VaultProfileAndConsentRepo(
                 session, self._cipher, keys, clock=self._clock
             )
             thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
             draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
-            atom_repo = SemanticAtomAndFactRepo(session, self._cipher, keys, clock=self._clock)
             contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
             cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
 
@@ -1270,12 +1300,18 @@ class MobileCardSurfaceService:
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
             overlay = self._hydrate_overlay_from_thread_record(
-                session, keys, claims.user_id, thread, self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id))
+                session,
+                keys,
+                claims.user_id,
+                thread,
+                self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id)),
             )
             self._overlays[(claims.tenant_id, claims.user_id, claims.thread_id)] = overlay
 
             existing = self._get_latest_thread_draft(session, draft_repo, thread.thread_id)
             curr_ver = existing.draft_version if existing is not None else 0
+            existing_draft_id = existing.draft_id if existing is not None else None
+            prior_body_text = existing.body_text if existing is not None else ""
 
             header_ver = parse_if_match_version(if_match, thread.thread_id)
             if header_ver is not None and header_ver != curr_ver:
@@ -1330,45 +1366,11 @@ class MobileCardSurfaceService:
             profile = prof_repo.get_user_profile(claims.user_id)
             owned_domains = profile.owned_domains if profile is not None else ()
             self_aliases = profile.self_aliases if profile is not None else ()
+            current_owner_title = profile.current_title if profile is not None else ""
             resolved_att = (
                 tuple(attached_vault_ids)
                 if attached_vault_ids is not None
                 else (existing.attached_vault_ids if existing is not None else ())
-            )
-            active_atoms = (
-                list(select_winning_active_atoms(atom_repo.list_situation_hot_atoms(thread.situation_id)))
-                if thread.situation_id is not None
-                else []
-            )
-            thr_evs_for_draft = thr_repo.list_thread_events(thread.thread_id)
-            inbound_evs_for_draft = [
-                e for e in thr_evs_for_draft if e.direction == EventDirection.INBOUND
-            ]
-            latest_inbound_txt = (
-                inbound_evs_for_draft[-1].normalized_text
-                if inbound_evs_for_draft
-                else (thr_evs_for_draft[-1].normalized_text if thr_evs_for_draft else "")
-            )
-            clean_asks = tuple(
-                q
-                for q in dict.fromkeys(str(x).strip() for x in overlay.sender_asks if str(x).strip())
-                if len(q) >= 8 and not re.match(r"^\d+\s+", q)
-            )
-            if not clean_asks and latest_inbound_txt:
-                clean_asks = extract_decimal_safe_questions(latest_inbound_txt, max_questions=5)
-            explicit_owner_name = ""
-            try:
-                from core_platform.app.identity.service import get_user_identity_service
-
-                p_user = get_user_identity_service().get_user_by_id(str(claims.user_id))
-                if p_user is not None and getattr(p_user, "full_name", None):
-                    explicit_owner_name = str(p_user.full_name)
-            except Exception:
-                pass
-            owner_display_name = resolve_owner_display_name(
-                explicit_full_name=explicit_owner_name,
-                self_aliases=self_aliases,
-                current_title=profile.current_title if profile is not None else "",
             )
             is_ext_rcpt = overlay.recipient_tier in {
                 RelationshipTier.CLIENT,
@@ -1377,59 +1379,263 @@ class MobileCardSurfaceService:
                 RelationshipTier.OFFICIAL,
                 RelationshipTier.UNSCREENED,
             }
-            atoms_ctx_xml = format_trusted_atoms_xml(
-                active_atoms,
-                external_recipient=is_ext_rcpt,
-            )
-
-            composed = await compose_voice_gist_draft(
+            four_leg_bundle = load_four_leg_drafting_bundle(
+                session,
+                self._cipher,
+                keys,
                 thread_id=thread.thread_id,
-                parent_subject=thread.subject,
-                to_handles=resolved_to,
-                cc_handles=resolved_cc,
-                recipient_tiers=(overlay.recipient_tier,),
-                recipient_display_name=overlay.sender_display_name,
-                owner_display_name=owner_display_name,
-                raw_voice_gist=raw_voice_gist,
-                pills=pills,
-                sender_asks=clean_asks,
-                tone_flag=overlay.tone_flag,
-                is_bcc_recipient=thread.is_bcc_recipient,
-                reply_all_requested=reply_all,
-                channel=thread.channel,
-                attached_vault_ids=resolved_att,
-                inference_port=self._inference_port,
-                trusted_context_xml=atoms_ctx_xml,
-                inbound_body_context=latest_inbound_txt,
-                require_sys2=(self._inference_port is not None),
-                now_utc=now_utc,
-                draft_id=existing.draft_id if existing is not None else None,
-                draft_version=curr_ver + 1,
-            )
-
-            safety_rep = await verify_outbound_draft_safety(
-                composed.staged_draft,
-                tenant_id=claims.tenant_id,
-                user_id=claims.user_id,
-                is_bcc_recipient=thread.is_bcc_recipient,
-                allowed_bcc_reply_handle=overlay.sender_handle,
-                bcc_handles=overlay.bcc_handles,
-                reply_all_requested=reply_all,
-                sender_asks=clean_asks,
-                explicit_covered_ask_indices=composed.covered_ask_indices or None,
-                recipient_tier=overlay.recipient_tier,
-                target_dek_scope=thread.dek_scope,
-                active_atoms=active_atoms,
-                enforce_hallucination_clamp=False,
+                self_aliases=self_aliases,
                 owned_domains=owned_domains,
-                cloud_drive_port=self._cloud_drive_port,
-                prechecked_cloud_url_acls=overlay.prechecked_cloud_url_acls or None,
-                is_dispatch_attempt=False,
-                inference_port=self._inference_port,
+                external_recipient=is_ext_rcpt,
+                clock=self._clock,
                 now_utc=now_utc,
             )
+            active_atoms = list(four_leg_bundle.active_atoms)
+            atoms_ctx_xml = four_leg_bundle.trusted_context_xml
+            corrob_grounding_texts = four_leg_bundle.corroborating_grounding_texts
+            corrob_items = four_leg_bundle.corroborating_items
 
-            saved = draft_repo.stage_or_bump_draft(safety_rep.verified_draft, now_utc=now_utc)
+            thr_evs_for_draft = thr_repo.list_thread_events(thread.thread_id)
+            inbound_evs_for_draft = [
+                e for e in thr_evs_for_draft if e.direction == EventDirection.INBOUND
+            ]
+            latest_inbound_ev = (
+                inbound_evs_for_draft[-1]
+                if inbound_evs_for_draft
+                else (thr_evs_for_draft[-1] if thr_evs_for_draft else None)
+            )
+            latest_inbound_txt = (
+                latest_inbound_ev.normalized_text if latest_inbound_ev is not None else ""
+            )
+            fallback_src_eid = (
+                latest_inbound_ev.event_id
+                if latest_inbound_ev is not None
+                else f"stage_override:{thread.thread_id}"
+            )
+            clean_asks = tuple(
+                q
+                for q in dict.fromkeys(str(x).strip() for x in overlay.sender_asks if str(x).strip())
+                if len(q) >= 8 and not re.match(r"^\d+\s+", q)
+            )
+            if not clean_asks and latest_inbound_txt:
+                clean_asks = extract_decimal_safe_questions(latest_inbound_txt, max_questions=5)
+
+        explicit_owner_name = ""
+        try:
+            from core_platform.app.identity.service import get_user_identity_service
+
+            p_user = get_user_identity_service().get_user_by_id(str(claims.user_id))
+            if p_user is not None and getattr(p_user, "full_name", None):
+                explicit_owner_name = str(p_user.full_name)
+        except Exception:
+            pass
+        owner_display_name = resolve_owner_display_name(
+            explicit_full_name=explicit_owner_name,
+            self_aliases=self_aliases,
+            current_title=current_owner_title,
+        )
+
+        # 2. Compose & verify OUTSIDE `write=True` lock
+        composed = await compose_voice_gist_draft(
+            thread_id=thread.thread_id,
+            parent_subject=thread.subject,
+            to_handles=resolved_to,
+            cc_handles=resolved_cc,
+            recipient_tiers=(overlay.recipient_tier,),
+            recipient_display_name=overlay.sender_display_name,
+            owner_display_name=owner_display_name,
+            raw_voice_gist=raw_voice_gist,
+            pills=pills,
+            sender_asks=clean_asks,
+            tone_flag=overlay.tone_flag,
+            is_bcc_recipient=thread.is_bcc_recipient,
+            reply_all_requested=reply_all,
+            channel=thread.channel,
+            attached_vault_ids=resolved_att,
+            inference_port=self._inference_port,
+            trusted_context_xml=atoms_ctx_xml,
+            inbound_body_context=latest_inbound_txt,
+            previous_body_text=prior_body_text,
+            require_sys2=(self._inference_port is not None),
+            now_utc=now_utc,
+            draft_id=existing_draft_id,
+            draft_version=curr_ver + 1,
+        )
+
+        safety_rep = await verify_outbound_draft_safety(
+            composed.staged_draft,
+            tenant_id=claims.tenant_id,
+            user_id=claims.user_id,
+            is_bcc_recipient=thread.is_bcc_recipient,
+            allowed_bcc_reply_handle=overlay.sender_handle,
+            bcc_handles=overlay.bcc_handles,
+            reply_all_requested=reply_all,
+            sender_asks=clean_asks,
+            explicit_covered_ask_indices=composed.covered_ask_indices or None,
+            recipient_tier=overlay.recipient_tier,
+            target_dek_scope=thread.dek_scope,
+            active_atoms=active_atoms,
+            source_grounding_texts=(
+                latest_inbound_txt,
+                raw_voice_gist,
+                thread.subject,
+                *corrob_grounding_texts,
+            ),
+            enforce_hallucination_clamp=False,
+            owned_domains=owned_domains,
+            cloud_drive_port=self._cloud_drive_port,
+            prechecked_cloud_url_acls=overlay.prechecked_cloud_url_acls or None,
+            is_dispatch_attempt=False,
+            inference_port=self._inference_port,
+            trusted_context_xml=atoms_ctx_xml,
+            owner_override_text=raw_voice_gist,
+            now_utc=now_utc,
+        )
+
+        # 3. Persist verified draft & supersede stale Situation slot atom if owner critique confirmed a newer value
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as w_sess:
+            w_draft_repo = DraftAndChaseRepo(w_sess, self._cipher, keys, clock=self._clock)
+            w_atom_repo = SemanticAtomAndFactRepo(w_sess, self._cipher, keys, clock=self._clock)
+            w_thr_repo = ThreadAndEventRepo(w_sess, self._cipher, keys, clock=self._clock)
+
+            saved = w_draft_repo.stage_or_bump_draft(safety_rep.verified_draft, now_utc=now_utc)
+            if (
+                thread.situation_id is not None
+                and raw_voice_gist.strip()
+                and is_meta_critique_or_recheck_directive(raw_voice_gist)
+                and has_explicit_parameter_token(saved.body_text)
+            ):
+                param_m = re.search(
+                    r"\b(?:\d[\d,]*(?:\.\d+)?\s*(?:days?|weeks?|hours?|hrs?|usd|inr|eur|gbp|lakhs?|crores?)|v\d+(?:\.\d+)+)\b",
+                    saved.body_text,
+                    re.IGNORECASE,
+                )
+                if param_m is not None:
+                    new_param_val = " ".join(param_m.group(0).split())
+                    param_facet = extract_topic_slot_facets("", new_param_val)[0]
+                    if param_facet == "general_alignment":
+                        for cand_f in (
+                            "sow_version",
+                            "billable_hours",
+                            "delivery_delay_days",
+                            "milestone_fee",
+                        ):
+                            if transcript_has_facet_parameter(new_param_val, cand_f):
+                                param_facet = cand_f
+                                break
+                    if param_facet != "general_alignment":
+                        sit_hot = [
+                            a
+                            for a in w_atom_repo.list_situation_hot_atoms(thread.situation_id)
+                            if not a.entity_slot_key.startswith("cmt_slot:")
+                        ]
+                        matching_stale = [
+                            a
+                            for a in sit_hot
+                            if slot_matches_facets(
+                                a.entity_slot_key,
+                                (param_facet,),
+                                evidence_quote=a.evidence_quote_span,
+                            )
+                            and a.rev_current_value.strip().casefold()
+                            != new_param_val.casefold()
+                        ]
+                        if matching_stale:
+                            target_slot = matching_stale[0].entity_slot_key
+                            corrob_match_ev = next(
+                                (
+                                    ci
+                                    for ci in reversed(corrob_items)
+                                    if ci.is_internal_speaker
+                                    and new_param_val.casefold() in ci.text_excerpt.casefold()
+                                ),
+                                None,
+                            )
+                            src_eid = (
+                                corrob_match_ev.event_id
+                                if corrob_match_ev is not None
+                                else fallback_src_eid
+                            )
+                            mut_ov = mutate_slot_atoms(
+                                matching_stale,
+                                CandidateAtomInput(
+                                    atom_id=f"atom_ov_{saved.draft_id[-8:]}_{saved.draft_version}",
+                                    source_event_id=src_eid,
+                                    entity_slot_key=target_slot,
+                                    value=new_param_val,
+                                    valid_from_utc=(
+                                        corrob_match_ev.occurred_at_utc
+                                        if corrob_match_ev is not None
+                                        else now_utc
+                                    ),
+                                    channel=thread.channel,
+                                    speaker_label="OWNER_VERIFIED_SYNTHESIS",
+                                    project_id=thread.project_id,
+                                    situation_id=thread.situation_id,
+                                    dek_scope=thread.dek_scope,
+                                    atom_kind=AtomKind.MANUAL_NOTE,
+                                    polarity=Polarity.AFFIRMED,
+                                    epistemic_status=EpistemicStatus.AUTHORITATIVE,
+                                    volatility_class=FactVolatility.DURABLE_CONTRACT,
+                                    memory_tier=MemoryTier.HOT_ACTIVE,
+                                    activation_score=1.0,
+                                    evidence_quote_span=raw_voice_gist.strip()[:240],
+                                ),
+                            )
+                            w_atom_repo.insert_atom(mut_ov.inserted_atom, recorded_at_utc=now_utc)
+                            for edge in mut_ov.emitted_edges:
+                                w_atom_repo.link_atom_relation(
+                                    edge.source_atom_id,
+                                    edge.target_atom_id,
+                                    edge.relation_kind,
+                                    now_utc=now_utc,
+                                )
+                            all_sit_rows = w_sess.scalars(
+                                select(SemanticAtomModel).where(
+                                    SemanticAtomModel.situation_id == thread.situation_id
+                                )
+                            ).all()
+                            dec_sit = [
+                                w_atom_repo._decode_atom(r)
+                                for r in all_sit_rows
+                                if not (
+                                    r.dek_scope == DekScope.PERSONAL.value
+                                    and keys.dek_personal is None
+                                )
+                            ]
+                            refreshed_diffs = extract_cnt_rev_diff_rows(
+                                SemanticAtomGraph.from_atoms(dec_sit)
+                            )
+                            cur_t = w_thr_repo.get_thread_by_id(thread.thread_id)
+                            if cur_t is not None:
+                                w_thr_repo.upsert_thread(
+                                    external_thread_id=cur_t.external_thread_id or "",
+                                    channel=cur_t.channel,
+                                    dek_scope=cur_t.dek_scope,
+                                    ui_zone=cur_t.ui_zone,
+                                    workflow_state=cur_t.workflow_state,
+                                    recipient_action=cur_t.recipient_action,
+                                    urgency_tier=cur_t.urgency_tier,
+                                    subject=cur_t.subject,
+                                    project_id=cur_t.project_id,
+                                    situation_id=cur_t.situation_id,
+                                    managerial_mode=cur_t.managerial_mode,
+                                    ball_in_court=cur_t.ball_in_court,
+                                    pre_t0_bucket=cur_t.pre_t0_bucket,
+                                    is_bcc_recipient=cur_t.is_bcc_recipient,
+                                    allow_one_tap_approve=cur_t.allow_one_tap_approve,
+                                    sla_due_utc=cur_t.sla_due_utc,
+                                    resurface_at_utc=cur_t.resurface_at_utc,
+                                    desktop_staged_slot_utc=cur_t.desktop_staged_slot_utc,
+                                    card_summary=cur_t.card_summary,
+                                    precomputed_diff=cur_t.precomputed_diff,
+                                    cnt_rev_rows=refreshed_diffs,
+                                    loss_aversion_banner=cur_t.loss_aversion_banner,
+                                    overlay_meta=cur_t.overlay_meta,
+                                    thread_id=cur_t.thread_id,
+                                    now_utc=cur_t.updated_at_utc,
+                                )
+
             etag = format_card_etag(thread.thread_id, saved.draft_version)
             return saved, etag
 

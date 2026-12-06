@@ -35,7 +35,13 @@ from mail_organizer_v1.contracts.enums import (
     RelationshipTier,
     UnsharedLinkAction,
 )
-from mail_organizer_v1.contracts.envelopes import SemanticAtomDto, StagedDraftDto
+from mail_organizer_v1.contracts.envelopes import (
+    SemanticAtomDto,
+    StagedDraftDto,
+    extract_topic_slot_facets,
+    has_explicit_parameter_token,
+    slot_matches_facets,
+)
 from mail_organizer_v1.contracts.errors import (
     BccReplyLeakBlockedError,
     MissingPromisedAttachmentError,
@@ -288,6 +294,7 @@ def _evaluate_seven_gates_pure(
     has_stale_volatile_or_wiki: bool,
     unshared_urls: Sequence[str],
     owned_domains: Collection[str],
+    owner_override_text: str = "",
 ) -> dict[str, object]:
     body = draft.body_text or ""
     subj_and_body = f"{draft.subject}\n{body}"
@@ -445,8 +452,25 @@ def _evaluate_seven_gates_pure(
     # ── GATE-4: DQ5 Bi-Temporal REV Grounding (0 Superseded CNT) & Completeness
     superseded_cnt_leaks: list[str] = []
     missing_rev_values: list[str] = []
+    override_has_param = bool(
+        owner_override_text.strip() and has_explicit_parameter_token(owner_override_text)
+    )
+    override_facets = (
+        set(extract_topic_slot_facets("", owner_override_text)) - {"general_alignment"}
+        if override_has_param
+        else set()
+    )
     for atom in active_atoms:
         if atom.valid_until_utc is not None:
+            continue
+        if override_has_param and (
+            not override_facets
+            or slot_matches_facets(
+                atom.entity_slot_key,
+                tuple(override_facets),
+                evidence_quote=atom.evidence_quote_span,
+            )
+        ):
             continue
         cnt_val = (atom.cnt_baseline_value or "").strip()
         rev_val = atom.rev_current_value.strip()
@@ -541,6 +565,7 @@ async def verify_outbound_draft_safety(
     confidence_score: float = 0.95,
     inference_port: TriEngineInferencePort | None = None,
     trusted_context_xml: str = "",
+    owner_override_text: str = "",
     now_utc: datetime | None = None,
 ) -> SafetyVerificationReport:
     """Execute 7-Gate post-LLM safety verification (`PROC-C07`) with `<= 1` `SYS2_SAFETY_REPAIR` retry."""
@@ -602,6 +627,7 @@ async def verify_outbound_draft_safety(
         has_stale_volatile_or_wiki=has_stale_volatile_or_wiki,
         unshared_urls=unshared_urls,
         owned_domains=owned_domains,
+        owner_override_text=owner_override_text,
     )
 
     repair_calls = 0
@@ -663,6 +689,7 @@ async def verify_outbound_draft_safety(
                 has_stale_volatile_or_wiki=has_stale_volatile_or_wiki,
                 unshared_urls=unshared_urls,
                 owned_domains=owned_domains,
+                owner_override_text=owner_override_text,
             )
             soft_gates_passed = bool(
                 eval_res["gate2_ok"] and eval_res["gate3_ok"] and eval_res["gate4_ok"]

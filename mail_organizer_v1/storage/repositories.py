@@ -92,6 +92,7 @@ from mail_organizer_v1.contracts.envelopes import (
     AttachmentMetaDto,
     CntRevDiffRow,
     CommitmentDto,
+    CorroboratingTimelineItemDto,
     HybridSearchHit,
     KnowledgeChunkDto,
     RedactedStaffAskSpec,
@@ -100,6 +101,7 @@ from mail_organizer_v1.contracts.envelopes import (
     VoiceGistPill,
     dedup_repeated_text_block,
     extract_topic_slot_facets,
+    format_unified_drafting_context_xml,
     is_automated_system_notice_text,
     is_trivial_chat_ack_noise,
     select_winning_active_atoms,
@@ -4992,6 +4994,139 @@ def assemble_four_leg_thread_evidence(
     )
 
 
+class FourLegDraftingBundle(BaseModel):
+    """Unified 4-leg evidence bundle (`<atom>` + `<corroborating_timeline>`) shared by all drafting paths."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    active_atoms: tuple[SemanticAtomDto, ...]
+    trusted_context_xml: str
+    corroborating_grounding_texts: tuple[str, ...]
+    corroborating_items: tuple[CorroboratingTimelineItemDto, ...]
+
+
+def load_four_leg_drafting_bundle(
+    session: Session,
+    cipher: VaultCipherPort,
+    keys: UnlockedVaultKeys,
+    *,
+    thread_id: str,
+    self_aliases: Collection[str] = (),
+    owned_domains: Collection[str] = (),
+    external_recipient: bool = False,
+    ram_index: RamHybridSearchIndex | None = None,
+    clock: ClockPort | None = None,
+    now_utc: datetime | None = None,
+) -> FourLegDraftingBundle:
+    """Assemble unified 4-leg atoms + provenance-tagged Leg-2 corroborating timeline for any drafting path."""
+    clk = clock if clock is not None else SystemUtcClock()
+    thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    atom_repo = SemanticAtomAndFactRepo(session, cipher, keys, clock=clk)
+    contact_repo = ContactAndIdentityRepo(session, cipher, keys, clock=clk)
+
+    thread = thr_repo.get_thread_by_id(thread_id)
+    if thread is None:
+        return FourLegDraftingBundle(
+            active_atoms=(),
+            trusted_context_xml="",
+            corroborating_grounding_texts=(),
+            corroborating_items=(),
+        )
+
+    ev4 = assemble_four_leg_thread_evidence(
+        session,
+        cipher,
+        keys,
+        thread_id=thread_id,
+        ram_index=ram_index,
+        self_aliases=self_aliases,
+        clock=clk,
+        now_utc=now_utc,
+    )
+    merged_atom_map: dict[str, SemanticAtomDto] = {}
+    for a_prim in ev4.primary_atoms:
+        if thread.dek_scope == DekScope.WORK and a_prim.dek_scope == DekScope.PERSONAL:
+            continue
+        merged_atom_map[a_prim.atom_id] = a_prim
+
+    if thread.situation_id is not None:
+        is_gen_f = ev4.target_facets == ("general_alignment",)
+        for s_atom in atom_repo.list_situation_hot_atoms(thread.situation_id):
+            if thread.dek_scope == DekScope.WORK and s_atom.dek_scope == DekScope.PERSONAL:
+                continue
+            if (
+                not merged_atom_map
+                or is_gen_f
+                or s_atom.entity_slot_key.startswith("cmt_slot:")
+                or slot_matches_facets(
+                    s_atom.entity_slot_key,
+                    ev4.target_facets,
+                    evidence_quote=s_atom.evidence_quote_span,
+                )
+            ):
+                merged_atom_map[s_atom.atom_id] = s_atom
+
+    winning_atoms = tuple(select_winning_active_atoms(tuple(merged_atom_map.values())))
+
+    self_set = {canonicalize_handle(h) for h in self_aliases if str(h).strip()}
+    corp_doms = {
+        d.strip().lower()
+        for d in owned_domains
+        if d.strip() and "." in d.strip() and " " not in d.strip()
+    }
+    for h_self in self_set:
+        if "@" in h_self:
+            s_dom = h_self.rsplit("@", 1)[1].lower()
+            if s_dom and not is_public_webmail_domain(s_dom):
+                corp_doms.add(s_dom)
+
+    timeline_items: list[CorroboratingTimelineItemDto] = []
+    internal_grounding: list[str] = []
+    for c_ev in ev4.corroborating_events:
+        if thread.dek_scope == DekScope.WORK and c_ev.dek_scope == DekScope.PERSONAL:
+            continue
+        txt_clean = (c_ev.normalized_text or "").strip()
+        if not txt_clean:
+            continue
+        is_internal = c_ev.direction == EventDirection.OUTBOUND
+        spk_label = "Owner / Team" if is_internal else "Counterparty"
+        if not is_internal and c_ev.sender_contact_id:
+            c_rec = contact_repo.get_by_id(c_ev.sender_contact_id)
+            if c_rec is not None:
+                ch_p = canonicalize_handle(c_rec.primary_handle)
+                p_dom = ch_p.rsplit("@", 1)[1].lower() if "@" in ch_p else ""
+                is_internal = (
+                    c_rec.relationship_tier == RelationshipTier.STAFF
+                    or ch_p in self_set
+                    or (bool(p_dom) and p_dom in corp_doms)
+                )
+                spk_label = c_rec.display_name or c_rec.primary_handle or spk_label
+        timeline_items.append(
+            CorroboratingTimelineItemDto(
+                event_id=c_ev.event_id,
+                occurred_at_utc=c_ev.occurred_at_utc,
+                channel=c_ev.channel.value,
+                speaker_name=spk_label,
+                is_internal_speaker=is_internal,
+                text_excerpt=txt_clean[:320],
+            )
+        )
+        if is_internal:
+            internal_grounding.append(txt_clean[:600])
+
+    ctx_xml = format_unified_drafting_context_xml(
+        winning_atoms,
+        corroborating_items=timeline_items,
+        external_recipient=external_recipient,
+    )
+    return FourLegDraftingBundle(
+        active_atoms=winning_atoms,
+        trusted_context_xml=ctx_xml,
+        corroborating_grounding_texts=tuple(internal_grounding),
+        corroborating_items=tuple(timeline_items),
+    )
+
+
 __all__ = [
     "StaleCardVersionError",
     "canonicalize_handle",
@@ -5023,5 +5158,7 @@ __all__ = [
     "AttachmentAndExtLinkRepo",
     "DraftAndChaseRepo",
     "FourLegThreadEvidence",
+    "FourLegDraftingBundle",
     "assemble_four_leg_thread_evidence",
+    "load_four_leg_drafting_bundle",
 ]

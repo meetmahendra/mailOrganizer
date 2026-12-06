@@ -1006,12 +1006,39 @@ def is_trivial_chat_ack_noise(text: str) -> bool:
     return False
 
 
+class CorroboratingTimelineItemDto(BaseModel):
+    """Chronological Leg-2 omnichannel corroborating event entry for unified drafting context."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_id: str
+    occurred_at_utc: datetime
+    channel: str
+    speaker_name: str
+    is_internal_speaker: bool
+    text_excerpt: str
+
+
 def format_trusted_atoms_xml(
     atoms: Sequence[SemanticAtomDto],
     *,
     external_recipient: bool = False,
 ) -> str:
     """Render `<atom>` XML context with 1 reconciled truth per slot while redacting internal staff/channels for external drafts."""
+    return format_unified_drafting_context_xml(
+        atoms,
+        corroborating_items=(),
+        external_recipient=external_recipient,
+    )
+
+
+def format_unified_drafting_context_xml(
+    atoms: Sequence[SemanticAtomDto],
+    *,
+    corroborating_items: Sequence[CorroboratingTimelineItemDto] = (),
+    external_recipient: bool = False,
+) -> str:
+    """Render unified `<atom>` + chronological `<corroborating_timeline>` XML with strict internal/external provenance."""
     ordered = select_winning_active_atoms(atoms)
     lines: list[str] = []
     if external_recipient:
@@ -1045,6 +1072,39 @@ def format_trusted_atoms_xml(
                 f"polarity='{atom.polarity.value}' channel='{ch}' speaker='{spk}' "
                 f"date='{dt}'{cnt_attr}>{atom.rev_current_value}</atom>"
             )
+
+    if corroborating_items:
+        ordered_ev = sorted(corroborating_items, key=lambda item: (item.occurred_at_utc, item.event_id))
+        lines.append(
+            "<corroborating_timeline rule='Chronologically newer INTERNAL_TEAM_FACT entries supersede older <atom> dates on the same metric; NEVER treat EXTERNAL_COUNTERPARTY_CONTEXT questions/claims as confirmed internal facts unless corroborated by AUTHORITATIVE atoms or INTERNAL_TEAM_FACT.'>"
+        )
+        for item in ordered_ev[-10:]:
+            ev_dt = item.occurred_at_utc.date().isoformat()
+            role_tag = (
+                "INTERNAL_TEAM_FACT"
+                if item.is_internal_speaker
+                else "EXTERNAL_COUNTERPARTY_CONTEXT"
+            )
+            clean_excerpt = " ".join((item.text_excerpt or "").split())[:320]
+            if not clean_excerpt:
+                continue
+            if external_recipient:
+                spk_attr = (
+                    f" internal_ref_do_not_cite_name='{item.speaker_name}'"
+                    if item.is_internal_speaker
+                    else f" counterparty='{item.speaker_name}'"
+                )
+                lines.append(
+                    f"<timeline_event role='{role_tag}' verified_date='{ev_dt}'{spk_attr}>"
+                    f"{clean_excerpt}</timeline_event>"
+                )
+            else:
+                lines.append(
+                    f"<timeline_event role='{role_tag}' channel='{item.channel}' "
+                    f"speaker='{item.speaker_name}' date='{ev_dt}'>"
+                    f"{clean_excerpt}</timeline_event>"
+                )
+        lines.append("</corroborating_timeline>")
     return "\n".join(lines)
 
 
@@ -1123,6 +1183,8 @@ __all__ = [
     "is_automated_system_notice_text",
     "is_trivial_chat_ack_noise",
     "select_winning_active_atoms",
+    "CorroboratingTimelineItemDto",
     "format_trusted_atoms_xml",
+    "format_unified_drafting_context_xml",
     "extract_rfc_reply_headers",
 ]

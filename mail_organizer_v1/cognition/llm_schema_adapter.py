@@ -337,8 +337,10 @@ class SchemaPromptAdapter:
             )
         elif schema_cls.__name__ in {"Sys2VoiceComposerSchema", "VoiceComposerLlmSchema"}:
             schema_rules = (
-                " STRICT RULE: Answer all `SenderAsks` accurately using `AUTHORITATIVE` `<atom>` values in `<owner_trusted_context>` "
-                "plus `EnabledOwnerClauses`. Never echo the sender's question back. If `<outbound_redaction_policy>` is present, "
+                " STRICT RULE: Answer all `SenderAsks` accurately using strict factual precedence: "
+                "(1) `<owner_directives priority='HIGHEST'>` in `<owner_trusted_context>` (if `mode='CRITIQUE_RECHECK'`, verify the updated figure referenced by the owner in `<corroborating_timeline>` or `<atom>` and rewrite `body_text` with that figure; NEVER copy meta-instructions like 'recheck'/'resynthesize' into `body_text`), "
+                "(2) chronologically newest `INTERNAL_TEAM_FACT` in `<corroborating_timeline>` or `AUTHORITATIVE` `<atom>` in `<owner_trusted_context>` (newer `INTERNAL_TEAM_FACT` dates supersede older `<atom>` dates on the same metric; NEVER treat `EXTERNAL_COUNTERPARTY_CONTEXT` questions/claims as confirmed facts), "
+                "(3) `EnabledOwnerClauses`. Never echo the sender's question back. If `<outbound_redaction_policy>` is present, "
                 "state facts as our unified team position and NEVER cite internal colleagues, WhatsApp updates, or internal calls."
             )
         directive = (
@@ -860,6 +862,45 @@ class DeterministicOfflineInferenceAdapter:
                         ]
                         if parts:
                             body_out = "\n\n".join(parts)
+                    elif "mode='CRITIQUE_RECHECK'" in (trusted_ctx or ""):
+                        # Deterministic offline resolution for owner critique + INTERNAL_TEAM_FACT / atom lookup
+                        internal_tl = re.findall(
+                            r"<timeline_event role='INTERNAL_TEAM_FACT'[^>]*>(.*?)</timeline_event>",
+                            trusted_ctx or "",
+                        )
+                        atom_vals = re.findall(
+                            r"<atom\s+[^>]*>(.*?)</atom>",
+                            trusted_ctx or "",
+                        )
+                        param_pat = re.compile(
+                            r"\b(?:\d[\d,]*(?:\.\d+)?\s*(?:days?|weeks?|hours?|hrs?|usd|inr|eur|gbp|lakhs?|crores?)|v\d+(?:\.\d+)+)\b",
+                            re.IGNORECASE,
+                        )
+                        resolved_param = ""
+                        if internal_tl:
+                            m_tl = param_pat.search(internal_tl[-1])
+                            if m_tl:
+                                resolved_param = m_tl.group(0)
+                        if not resolved_param and atom_vals:
+                            for av in atom_vals:
+                                m_av = param_pat.search(av)
+                                if m_av:
+                                    resolved_param = m_av.group(0)
+                                    break
+                        if resolved_param:
+                            g_txt = tgt_match.group(1).strip() if tgt_match else ""
+                            s_txt = tgt_match.group(2).strip() if tgt_match else ""
+                            core_line = f"Our current confirmed position on this item is {resolved_param}."
+                            parts_cr = [
+                                p
+                                for p in (
+                                    "" if g_txt == "NONE" else g_txt,
+                                    core_line,
+                                    "" if s_txt == "NONE" else s_txt,
+                                )
+                                if p
+                            ]
+                            body_out = "\n\n".join(parts_cr)
                 except Exception:
                     pass
             if asks_match:
