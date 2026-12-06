@@ -157,6 +157,9 @@ async def test_jrn_54_webhook_ack_pacing_marathon_preemption_and_dossier(
     await h.seed_owner_profile(user_id=uid)
 
     # 1. 10:00–11:00 (Board Meeting): Burst of 8 signed webhooks ACKs in < 100ms p99
+    # Warm TestClient portal & inbound queue SQLite file once before timing the burst
+    await h.container.inbound_queue.reap_expired_leases(t_1015)
+    h.client.get("/webhooks/omnichannel/whatsapp-coex")
     ingress_latencies_ms: list[float] = []
     for idx in range(1, 9):
         wa_payload = {

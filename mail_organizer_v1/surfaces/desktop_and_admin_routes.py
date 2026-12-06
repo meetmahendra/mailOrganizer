@@ -68,8 +68,11 @@ from mail_organizer_v1.contracts.enums import (
     AdminOpsAction,
     AtomKind,
     AtomRelationKind,
+    BallInCourt,
     BreakGlassAuditEventType,
     ChannelKind,
+    CommitmentDirection,
+    CommitmentStatus,
     ConnectorAuthMode,
     DekScope,
     DpdpConsentMode,
@@ -86,7 +89,9 @@ from mail_organizer_v1.contracts.enums import (
     PrivacyMode,
     QueueJobKind,
     RelationshipTier,
+    ResolutionChannelTag,
     SovereigntyMode,
+    ThreadWorkflowState,
     UiZone,
     UnsharedLinkAction,
 )
@@ -127,9 +132,14 @@ from mail_organizer_v1.contracts.privacy import (
     ContinuityHandoverRequest,
     UnlockedVaultKeys,
 )
+from mail_organizer_v1.domain.commitment_machine import fulfill_commitment_cross_channel
 from mail_organizer_v1.domain.semantic_atom_graph import (
     CandidateAtomInput,
     mutate_slot_atoms,
+)
+from mail_organizer_v1.domain.thread_state_machine import (
+    ThreadFsmSignal,
+    advance_thread_workflow_state,
 )
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import CLOUD_DRIVE_PROVIDERS
 from mail_organizer_v1.platform_ext.tenant_ref_service import TenantOrgAndKnowledgeService
@@ -777,6 +787,8 @@ class DesktopAndAdminSurfaceService:
         """Assemble the 4-Pane Desktop Triage Workspace context (`STEP_05B` § 1 `GET /workspace`)."""
         keys = self._card_service.resolve_keys(tenant_id, user_id)
         zones_map: dict[str, list[dict[str, Any]]] = {z.value: [] for z in UiZone}
+        waiting_threads: list[dict[str, Any]] = []
+        resolved_threads: list[dict[str, Any]] = []
         rescued_forgotten: list[dict[str, Any]] = []
 
         self.vault_session_open_count += 1
@@ -798,6 +810,11 @@ class DesktopAndAdminSurfaceService:
                 "pre_t0_bucket": thr.pre_t0_bucket.value if thr.pre_t0_bucket else None,
             }
             zones_map[thr.ui_zone.value].append(item_summary)
+            if thr.ui_zone == UiZone.BRIEFING_WAITING:
+                if thr.workflow_state == ThreadWorkflowState.RESOLVED:
+                    resolved_threads.append(item_summary)
+                else:
+                    waiting_threads.append(item_summary)
             if thr.pre_t0_bucket == PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D:
                 rescued_forgotten.append(item_summary)
 
@@ -1144,6 +1161,8 @@ class DesktopAndAdminSurfaceService:
 
         return {
             "zones": zones_map,
+            "waiting_threads": waiting_threads,
+            "resolved_threads": resolved_threads,
             "rescued_forgotten": rescued_forgotten,
             "selected_zone": (selected_zone or UiZone.ACTION_QUEUE).value,
             "selected_thread_id": active_tid,
@@ -1323,6 +1342,85 @@ class DesktopAndAdminSurfaceService:
             "draft": reverted.model_dump(mode="json"),
             "etag": etag,
         }, etag
+
+    async def resolve_thread_manually(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        """Transition thread to `ThreadWorkflowState.RESOLVED` (`MANUAL_RESOLVE`) & close open commitments."""
+        now_utc = self._clock.now_utc()
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        self.vault_session_open_count += 1
+        async with self._card_service.open_vault_session(tenant_id, user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
+            draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
+
+            thread = thr_repo.get_thread_by_id(thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {thread_id}")
+
+            fsm_res = advance_thread_workflow_state(
+                thread.workflow_state,
+                ThreadFsmSignal(
+                    trigger="MANUAL_RESOLVE",
+                    channel=thread.channel,
+                ),
+            )
+            draft_repo.invalidate_if_external_sent(thread.thread_id, now_utc=now_utc)
+            updated = thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=fsm_res.ui_zone,
+                workflow_state=fsm_res.next_state,
+                recipient_action=thread.recipient_action,
+                urgency_tier=thread.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=thread.situation_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=BallInCourt.NONE,
+                pre_t0_bucket=thread.pre_t0_bucket,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allow_one_tap_approve=False,
+                sla_due_utc=thread.sla_due_utc,
+                resurface_at_utc=thread.resurface_at_utc,
+                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                card_summary=thread.card_summary,
+                precomputed_diff=thread.precomputed_diff,
+                cnt_rev_rows=thread.cnt_rev_rows,
+                loss_aversion_banner=thread.loss_aversion_banner,
+                overlay_meta=thread.overlay_meta,
+                thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+            for cmt in cmt_repo.list_commitments_by_filter(thread_id=thread.thread_id):
+                if cmt.status in {
+                    CommitmentStatus.COMMITTED,
+                    CommitmentStatus.REQUESTED,
+                    CommitmentStatus.PARTIAL_OPEN,
+                    CommitmentStatus.PENDING_BOOT_CONFIRM,
+                }:
+                    if cmt.direction == CommitmentDirection.OWED_BY_ME:
+                        cmt_repo.upsert_commitment(
+                            fulfill_commitment_cross_channel(
+                                cmt, channel=ResolutionChannelTag.EMAIL
+                            )
+                        )
+                    else:
+                        cmt_repo.upsert_commitment(
+                            cmt.model_copy(update={"status": CommitmentStatus.FULFILLED})
+                        )
+        return {
+            "status": "RESOLVED",
+            "thread_id": updated.thread_id,
+            "ui_zone": updated.ui_zone.value,
+            "workflow_state": updated.workflow_state.value,
+        }
 
     async def export_thread_work_item(
         self,
@@ -2662,6 +2760,46 @@ def create_desktop_and_admin_router(
                     error_msg=str(exc),
                 )
             return mail_error_to_json_response(exc)
+
+    # ── 4b. Thread Manual Resolve / Close API (`/api/threads/{thread_id}/resolve` + prefixed) ──
+    @router.post("/api/threads/{thread_id}/resolve")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/resolve")
+    async def post_resolve_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:send")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            out = await svc.resolve_thread_manually(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+            )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    flash="RESOLVED",
+                )
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(
+                    f"{ADMIN_APP_PREFIX}/workspace",
+                    thread_id=thread_id,
+                    error_code=exc.error_code,
+                    error_msg=str(exc),
+                )
+            return mail_error_to_json_response(exc)
+        except KeyError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={"error_code": "THREAD_NOT_FOUND", "message": str(exc)},
+            )
 
     # ── 5. Thread 1-Tap Export API (`/api/threads/{thread_id}/export` + prefixed) ──
     @router.post("/api/threads/{thread_id}/export")

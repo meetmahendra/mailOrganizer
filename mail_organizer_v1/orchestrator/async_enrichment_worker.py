@@ -46,6 +46,7 @@ from mail_organizer_v1.cognition.header_gate import is_automated_system_notice
 from mail_organizer_v1.cognition.jev_question_specs import (
     Jev04WaChaseDecision,
     build_jev04_wa_and_chase_guard_specs,
+    outbound_expects_counterparty_reply,
     parse_jev04_wa_chase_result,
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
@@ -112,6 +113,7 @@ from mail_organizer_v1.contracts.envelopes import (
     canonicalize_slot_family_within_situation,
     FACET_LABELS,
     extract_decimal_safe_questions,
+    extract_rfc_reply_headers,
     extract_topic_slot_facets,
     format_faceted_situation_title,
     format_trusted_atoms_xml,
@@ -3624,6 +3626,25 @@ class AsyncEnrichmentWorker:
                 )
                 else eff_wf_state
             )
+            prior_refs_raw = (
+                existing_thr.overlay_meta.get("rfc_references_ids")
+                if existing_thr is not None
+                else None
+            )
+            prior_refs_seq = (
+                [str(r) for r in prior_refs_raw if str(r).strip()]
+                if isinstance(prior_refs_raw, list)
+                else ()
+            )
+            inb_rfc_mid, merged_rfc_refs = (
+                extract_rfc_reply_headers(
+                    env.headers_map,
+                    in_reply_to_msg_id=env.in_reply_to_msg_id,
+                    prior_references=prior_refs_seq,
+                )
+                if env.channel == ChannelKind.EMAIL
+                else (None, ())
+            )
             durable_overlay_meta: dict[str, Any] = {
                 "external_thread_id": env.external_thread_id,
                 "sender_handle": sender_canon or env.sender_handle,
@@ -3644,6 +3665,16 @@ class AsyncEnrichmentWorker:
                 "sender_asks": list(sender_asks),
                 "tone_flag": tone_flag,
                 "event_occurred_at_utc": env.occurred_at_utc.isoformat(),
+                **(
+                    {"last_inbound_rfc_message_id": inb_rfc_mid}
+                    if inb_rfc_mid
+                    else {}
+                ),
+                **(
+                    {"rfc_references_ids": list(merged_rfc_refs)}
+                    if merged_rfc_refs
+                    else {}
+                ),
                 **(
                     {
                         "sys2_synthesized_event_id": ev_rec.event_id,
@@ -4159,12 +4190,18 @@ class AsyncEnrichmentWorker:
                         thr_row.project_id = None
                     continue
 
-                # Hygiene 2: Owner-last-sent EMAIL threads without active staged draft -> BRIEFING_WAITING
-                if (
+                # Hygiene 2: Owner-last-sent EMAIL threads & superseded siblings -> RESOLVED or SENT_WAITING_THEM
+                if thr.channel == ChannelKind.EMAIL and (
+                    thr.overlay_meta.get("superseded_by_thread_id")
+                    or thr.overlay_meta.get("resolved_by_sibling_thread_id")
+                ):
+                    thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
+                    thr_row.workflow_state = ThreadWorkflowState.RESOLVED.value
+                    thr_row.ball_in_court = BallInCourt.NONE.value
+                elif (
                     thr.channel == ChannelKind.EMAIL
-                    and thr_row.ui_zone == UiZone.ACTION_QUEUE.value
                     and evs
-                    and evs[-1].direction == EventDirection.OUTBOUND
+                    and evs[-1].direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
                 ):
                     has_active_draft = (
                         session.scalar(
@@ -4180,14 +4217,53 @@ class AsyncEnrichmentWorker:
                         is not None
                     )
                     if not has_active_draft:
+                        has_waiting_cmt = (
+                            session.scalar(
+                                select(CommitmentModel.commitment_id)
+                                .where(
+                                    CommitmentModel.thread_id == thr.thread_id,
+                                    CommitmentModel.direction.in_(
+                                        (
+                                            CommitmentDirection.OWED_TO_ME.value,
+                                            CommitmentDirection.DELEGATED_WATCHING.value,
+                                        )
+                                    ),
+                                    CommitmentModel.status.in_(
+                                        (
+                                            CommitmentStatus.COMMITTED.value,
+                                            CommitmentStatus.REQUESTED.value,
+                                            CommitmentStatus.PARTIAL_OPEN.value,
+                                        )
+                                    ),
+                                )
+                                .limit(1)
+                            )
+                            is not None
+                        )
+                        expects_rep = has_waiting_cmt or outbound_expects_counterparty_reply(
+                            evs[-1].normalized_text
+                        )
                         thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
-                        thr_row.workflow_state = ThreadWorkflowState.SENT_WAITING_THEM.value
-                        thr_row.ball_in_court = BallInCourt.COUNTERPARTY.value
+                        thr_row.workflow_state = (
+                            ThreadWorkflowState.SENT_WAITING_THEM.value
+                            if expects_rep
+                            else ThreadWorkflowState.RESOLVED.value
+                        )
+                        thr_row.ball_in_court = (
+                            BallInCourt.COUNTERPARTY.value
+                            if expects_rep
+                            else BallInCourt.NONE.value
+                        )
 
-                # Hygiene 3: Standalone Call / Meeting / WA transcripts without open staff chase -> BRIEFING_WAITING
+                # Hygiene 3: Standalone Call / Meeting / WA transcripts without open staff chase -> RESOLVED in BRIEFING_WAITING
                 if (
-                    thr.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO, ChannelKind.WHATSAPP, ChannelKind.WHATSAPP_ZIP}
-                    and thr_row.ui_zone == UiZone.ACTION_QUEUE.value
+                    thr.channel
+                    in {
+                        ChannelKind.VOICE_CALL,
+                        ChannelKind.MEETING_AUDIO,
+                        ChannelKind.WHATSAPP,
+                        ChannelKind.WHATSAPP_ZIP,
+                    }
                     and thr.pre_t0_bucket is None
                 ):
                     has_open_chase = (
@@ -4210,6 +4286,7 @@ class AsyncEnrichmentWorker:
                     )
                     if not has_open_chase:
                         thr_row.ui_zone = UiZone.BRIEFING_WAITING.value
+                        thr_row.workflow_state = ThreadWorkflowState.RESOLVED.value
                         thr_row.ball_in_court = BallInCourt.NONE.value
 
                 if thr.channel == ChannelKind.EMAIL and evs:
@@ -4623,6 +4700,76 @@ class AsyncEnrichmentWorker:
             )
             linked_count += len(folded_nudges)
 
+            # 7. Close historical SENT_WAITING_THEM threads superseded by later (> +1d) omnichannel updates
+            latest_sit_ev_utc: dict[str, datetime] = {}
+            for ev_s in session.scalars(
+                select(InteractionEventModel).where(InteractionEventModel.situation_id.is_not(None))
+            ).all():
+                assert ev_s.situation_id is not None
+                ev_dt = parse_utc_iso(ev_s.occurred_at_utc)
+                prev_max = latest_sit_ev_utc.get(ev_s.situation_id)
+                if prev_max is None or ev_dt > prev_max:
+                    latest_sit_ev_utc[ev_s.situation_id] = ev_dt
+            for a_s in session.scalars(
+                select(SemanticAtomModel).where(
+                    SemanticAtomModel.situation_id.is_not(None),
+                    SemanticAtomModel.valid_until_utc.is_(None),
+                )
+            ).all():
+                assert a_s.situation_id is not None
+                a_dt = parse_utc_iso(a_s.valid_from_utc)
+                prev_max_a = latest_sit_ev_utc.get(a_s.situation_id)
+                if prev_max_a is None or a_dt > prev_max_a:
+                    latest_sit_ev_utc[a_s.situation_id] = a_dt
+
+            for t_row_hist, t_dto_hist, t_evs_hist in decoded_threads:
+                if (
+                    t_dto_hist.channel != ChannelKind.EMAIL
+                    or t_row_hist.workflow_state != ThreadWorkflowState.SENT_WAITING_THEM.value
+                    or not t_row_hist.situation_id
+                    or not t_evs_hist
+                ):
+                    continue
+                last_thr_utc = t_evs_hist[-1].occurred_at_utc
+                sit_max_utc = latest_sit_ev_utc.get(t_row_hist.situation_id)
+                if sit_max_utc is not None and sit_max_utc > last_thr_utc + timedelta(days=1):
+                    t_row_hist.workflow_state = ThreadWorkflowState.RESOLVED.value
+                    t_row_hist.ui_zone = UiZone.BRIEFING_WAITING.value
+                    t_row_hist.ball_in_court = BallInCourt.NONE.value
+                    t_row_hist.allow_one_tap_approve = 0
+                    thr_repo.update_thread_overlay_meta(
+                        t_row_hist.thread_id,
+                        {"resolved_off_thread_in_situation": t_row_hist.situation_id},
+                        now_utc=last_thr_utc,
+                    )
+                    t_row_hist.updated_at_utc = format_utc_iso(last_thr_utc)
+                    linked_count += 1
+
+            # Mark stale PENDING_BOOT_CONFIRM commitments on RESOLVED/SWEPT threads as FULFILLED
+            resolved_tids = {
+                r_t.thread_id
+                for r_t in session.scalars(
+                    select(ThreadModel).where(
+                        ThreadModel.workflow_state.in_(
+                            (
+                                ThreadWorkflowState.RESOLVED.value,
+                                ThreadWorkflowState.SWEPT.value,
+                            )
+                        )
+                    )
+                ).all()
+            }
+            if resolved_tids:
+                session.execute(
+                    update(CommitmentModel)
+                    .where(
+                        CommitmentModel.thread_id.in_(list(resolved_tids)),
+                        CommitmentModel.status == CommitmentStatus.PENDING_BOOT_CONFIRM.value,
+                    )
+                    .values(status=CommitmentStatus.FULFILLED.value)
+                )
+            session.flush()
+
         self._reconciled_users.add((clean_tid, uid))
         return linked_count
 
@@ -4997,16 +5144,39 @@ class AsyncEnrichmentWorker:
                 outbound_overlay.setdefault(
                     "sender_handle", canonicalize_handle(env.to_handles[0]) or env.to_handles[0]
                 )
+            existing_out_thr = thr_repo.get_thread_by_external_id(env.external_thread_id)
+            has_waiting_out = any(
+                c.direction in {CommitmentDirection.OWED_TO_ME, CommitmentDirection.DELEGATED_WATCHING}
+                and c.status in {
+                    CommitmentStatus.COMMITTED,
+                    CommitmentStatus.REQUESTED,
+                    CommitmentStatus.PARTIAL_OPEN,
+                }
+                for c in (
+                    cmt_repo.list_commitments_by_filter(thread_id=existing_out_thr.thread_id)
+                    if existing_out_thr is not None
+                    else ()
+                )
+            )
+            expects_out_reply = has_waiting_out or outbound_expects_counterparty_reply(clean_body)
+            out_wf = (
+                ThreadWorkflowState.SENT_WAITING_THEM
+                if expects_out_reply
+                else ThreadWorkflowState.RESOLVED
+            )
+            out_ball = (
+                BallInCourt.COUNTERPARTY if expects_out_reply else BallInCourt.NONE
+            )
             thr = thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
                 channel=env.channel,
                 dek_scope=DekScope.WORK,
                 ui_zone=UiZone.BRIEFING_WAITING,
-                workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                workflow_state=out_wf,
                 recipient_action=RecipientAction.ACKNOWLEDGE_RECEIPT,
                 urgency_tier=UrgencyTier.NORMAL,
                 subject=env.subject or "(no subject)",
-                ball_in_court=BallInCourt.COUNTERPARTY,
+                ball_in_court=out_ball,
                 allow_one_tap_approve=False,
                 overlay_meta=outbound_overlay,
                 now_utc=env.occurred_at_utc,
@@ -5077,7 +5247,7 @@ class AsyncEnrichmentWorker:
         return {
             "thread_id": thr.thread_id,
             "direction": env.direction.value,
-            "workflow_state": ThreadWorkflowState.SENT_WAITING_THEM.value,
+            "workflow_state": out_wf.value,
             "invalidated_drafts": invalidated,
         }
 

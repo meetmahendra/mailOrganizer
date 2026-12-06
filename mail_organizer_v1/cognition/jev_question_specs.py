@@ -470,9 +470,27 @@ def _coerce_enum_or_default(enum_cls: type[Any], raw_val: str | None, default_me
         return default_member
 
 
+_OUTBOUND_WAITING_CUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:awaiting|waiting\s+(?:for|on)|let\s+(?:me|us)\s+know|look(?:ing)?\s+forward\s+to\s+hearing|"
+    r"please\s+(?:advise|confirm|revert|review|share|send|provide|update|let)|"
+    r"kindly\s+(?:advise|confirm|revert|review|share|send|provide|update))\b",
+    re.IGNORECASE,
+)
+
+
 def has_obligation_or_question_signal(text: str) -> bool:
     """Detect direct question marks or explicit obligation/approval cues (`PROC-C02`)."""
     return _OBLIGATION_OR_QUESTION_CUE_RE.search(text or "") is not None
+
+
+def outbound_expects_counterparty_reply(text: str) -> bool:
+    """Return True if an owner outbound message asks a question or explicitly awaits counterparty feedback."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return has_obligation_or_question_signal(cleaned) or (
+        _OUTBOUND_WAITING_CUE_RE.search(cleaned) is not None
+    )
 
 
 def parse_jev01_triage_result(
@@ -808,6 +826,7 @@ __all__ = [
     "build_jev_situation_match_spec",
     "build_jev_sibling_resolution_spec",
     "has_obligation_or_question_signal",
+    "outbound_expects_counterparty_reply",
     "parse_jev01_triage_result",
     "parse_jev02_situation_result",
     "parse_jev03_dormant_result",

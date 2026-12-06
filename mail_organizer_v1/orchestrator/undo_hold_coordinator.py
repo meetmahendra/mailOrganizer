@@ -47,6 +47,7 @@ from mail_organizer_v1.contracts.enums import (
 )
 from mail_organizer_v1.cognition.jev_question_specs import (
     build_jev_sibling_resolution_spec,
+    outbound_expects_counterparty_reply,
     parse_jev_sibling_resolution,
 )
 from mail_organizer_v1.contracts.envelopes import extract_topic_slot_facets
@@ -310,38 +311,84 @@ class UndoHoldCoordinator:
                     dq1_edit_distance=dq1_val,
                     now_utc=now_utc,
                 )
+                in_reply_to_id: str | None = None
+                references_ids: list[str] = []
+                if thread is not None:
+                    raw_irt = thread.overlay_meta.get("last_inbound_rfc_message_id")
+                    if isinstance(raw_irt, str) and raw_irt.strip():
+                        in_reply_to_id = raw_irt.strip()
+                    raw_refs = thread.overlay_meta.get("rfc_references_ids")
+                    if isinstance(raw_refs, list):
+                        references_ids = [str(r).strip() for r in raw_refs if str(r).strip()]
+
+                outbox_payload: dict[str, Any] = {
+                    "tenant_id": clean_tid,
+                    "user_id": user_id,
+                    "thread_id": queued.thread_id,
+                    "external_thread_id": ext_thread_id,
+                    "draft_id": queued.draft_id,
+                    "draft_version": queued.draft_version,
+                    "to_handles": list(queued.to_handles),
+                    "cc_handles": list(queued.cc_handles),
+                    "subject": queued.subject,
+                    "body_text": queued.body_text,
+                    "attached_vault_ids": list(queued.attached_vault_ids),
+                }
+                if in_reply_to_id:
+                    outbox_payload["in_reply_to_msg_id"] = in_reply_to_id
+                if references_ids:
+                    outbox_payload["references_msg_ids"] = references_ids
+
                 outbox.enqueue(
                     app_id=APP_ID,
                     target="gmail_api",
-                    payload={
-                        "tenant_id": clean_tid,
-                        "user_id": user_id,
-                        "thread_id": queued.thread_id,
-                        "external_thread_id": ext_thread_id,
-                        "draft_id": queued.draft_id,
-                        "draft_version": queued.draft_version,
-                        "to_handles": list(queued.to_handles),
-                        "cc_handles": list(queued.cc_handles),
-                        "subject": queued.subject,
-                        "body_text": queued.body_text,
-                        "attached_vault_ids": list(queued.attached_vault_ids),
-                    },
+                    payload=outbox_payload,
                     item_id=f"mo2_send_{queued.draft_id}_v{queued.draft_version}",
                 )
                 if thread is not None:
+                    cmt_repo_sw = CommitmentAndOccasionRepo(
+                        session, self._cipher, keys, clock=self._clock
+                    )
+                    has_open_waiting_cmt = any(
+                        c.direction.value in {"OWED_TO_ME", "DELEGATED_WATCHING"}
+                        and c.status.value in {"COMMITTED", "REQUESTED", "PARTIAL_OPEN"}
+                        for c in cmt_repo_sw.list_commitments_by_filter(thread_id=thread.thread_id)
+                    )
+                    expects_reply = has_open_waiting_cmt or outbound_expects_counterparty_reply(
+                        queued.body_text
+                    )
+                    pre_disp_state = (
+                        thread.workflow_state
+                        if thread.workflow_state
+                        in {
+                            ThreadWorkflowState.READY_TO_SEND,
+                            ThreadWorkflowState.NEEDS_DECISION,
+                            ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                        }
+                        else ThreadWorkflowState.READY_TO_SEND
+                    )
+                    fsm_disp = advance_thread_workflow_state(
+                        pre_disp_state,
+                        ThreadFsmSignal(
+                            trigger="DRAFT_DISPATCHED",
+                            channel=thread.channel,
+                            expects_counterparty_reply_or_delivery=expects_reply,
+                            managerial_mode=thread.managerial_mode,
+                        ),
+                    )
                     thr_repo.upsert_thread(
                         external_thread_id=ext_thread_id,
                         channel=thread.channel,
                         dek_scope=thread.dek_scope,
-                        ui_zone=UiZone.BRIEFING_WAITING,
-                        workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                        ui_zone=fsm_disp.ui_zone,
+                        workflow_state=fsm_disp.next_state,
                         recipient_action=thread.recipient_action,
                         urgency_tier=thread.urgency_tier,
                         subject=thread.subject,
                         project_id=thread.project_id,
                         situation_id=thread.situation_id,
                         managerial_mode=thread.managerial_mode,
-                        ball_in_court=BallInCourt.COUNTERPARTY,
+                        ball_in_court=fsm_disp.ball_in_court,
                         pre_t0_bucket=thread.pre_t0_bucket,
                         is_bcc_recipient=thread.is_bcc_recipient,
                         allow_one_tap_approve=False,
@@ -521,6 +568,54 @@ class OutboxTransmitterDispatcher:
             if payload.get("in_reply_to_msg_id")
             else None
         )
+        raw_payload_refs = payload.get("references_msg_ids")
+        references_ids: list[str] = (
+            [str(r).strip() for r in raw_payload_refs if str(r).strip()]
+            if isinstance(raw_payload_refs, list)
+            else []
+        )
+        if not chase_id and thread_id and (in_reply_to is None or not references_ids):
+            try:
+                async with self._vault_pool.acquire_user_session(
+                    tenant_id, user_id, write=False
+                ) as hdr_h:
+                    hdr_keys: UnlockedVaultKeys = getattr(hdr_h, "keys")
+                    hdr_repo = ThreadAndEventRepo(
+                        hdr_h.session, self._cipher, hdr_keys, clock=self._clock
+                    )
+                    hdr_thr = hdr_repo.get_thread_by_id(thread_id)
+                    if hdr_thr is not None:
+                        if hdr_thr.external_thread_id and (
+                            not ext_thread_id or ext_thread_id.startswith("ext:")
+                        ):
+                            ext_thread_id = hdr_thr.external_thread_id
+                        if in_reply_to is None:
+                            ov_irt = hdr_thr.overlay_meta.get("last_inbound_rfc_message_id")
+                            if isinstance(ov_irt, str) and ov_irt.strip():
+                                in_reply_to = ov_irt.strip()
+                        if not references_ids:
+                            ov_refs = hdr_thr.overlay_meta.get("rfc_references_ids")
+                            if isinstance(ov_refs, list):
+                                references_ids = [
+                                    str(r).strip() for r in ov_refs if str(r).strip()
+                                ]
+            except Exception:
+                pass
+        if (
+            not chase_id
+            and in_reply_to is None
+            and ext_thread_id
+            and not ext_thread_id.startswith(("ext:", "o1:", "wa:", "call:", "mtg:"))
+        ):
+            fetch_hdr_fn = getattr(self._mail_port, "fetch_thread_reply_headers", None)
+            if callable(fetch_hdr_fn):
+                fetched_irt, fetched_refs = await fetch_hdr_fn(
+                    tenant_id, user_id, ext_thread_id
+                )
+                if isinstance(fetched_irt, str) and fetched_irt.strip():
+                    in_reply_to = fetched_irt.strip()
+                if isinstance(fetched_refs, tuple) and fetched_refs and not references_ids:
+                    references_ids = list(fetched_refs)
 
         if norm_target in {"internal_email", "internal_email_o1"} or chase_id:
             subject = (
@@ -566,8 +661,11 @@ class OutboxTransmitterDispatcher:
             "attachments": attachments_payload,
         }
         try:
-            if "enqueue_on_transient_error" in inspect.signature(send_fn).parameters:
+            sig_params = inspect.signature(send_fn).parameters
+            if "enqueue_on_transient_error" in sig_params:
                 send_kwargs["enqueue_on_transient_error"] = False
+            if references_ids and "references_msg_ids" in sig_params:
+                send_kwargs["references_msg_ids"] = tuple(references_ids)
         except (TypeError, ValueError):
             pass
 
@@ -647,6 +745,27 @@ class OutboxTransmitterDispatcher:
                     thr_row_upd = session.get(ThreadModel, thr.thread_id)
                     if thr_row_upd is not None:
                         sent_iso = format_utc_iso(effective_sent_utc)
+                        if not chase_id:
+                            has_waiting_cmt = any(
+                                c.direction.value in {"OWED_TO_ME", "DELEGATED_WATCHING"}
+                                and c.status.value in {"COMMITTED", "REQUESTED", "PARTIAL_OPEN"}
+                                for c in cmt_repo.list_commitments_by_filter(
+                                    thread_id=thr.thread_id
+                                )
+                            )
+                            expects_rep = has_waiting_cmt or outbound_expects_counterparty_reply(
+                                body_text
+                            )
+                            thr_row_upd.workflow_state = (
+                                ThreadWorkflowState.SENT_WAITING_THEM.value
+                                if expects_rep
+                                else ThreadWorkflowState.RESOLVED.value
+                            )
+                            thr_row_upd.ball_in_court = (
+                                BallInCourt.COUNTERPARTY.value
+                                if expects_rep
+                                else BallInCourt.NONE.value
+                            )
                         thr_repo.update_thread_overlay_meta(
                             thr.thread_id,
                             {"event_occurred_at_utc": sent_iso},

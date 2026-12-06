@@ -756,14 +756,14 @@ class GmailRestAdapter:
         tenant_id: str,
         user_id: int,
         *,
-        max_total: int = 500,
+        max_total: int = 1000,
         access_token: str | None = None,
     ) -> list[str]:
         """List external Gmail thread IDs via `GET /threads` for 1-time HMAC backfill."""
         collected: list[str] = []
         page_token: str | None = None
         while len(collected) < max_total:
-            params: dict[str, Any] = {"maxResults": min(100, max_total - len(collected))}
+            params: dict[str, Any] = {"maxResults": min(500, max_total - len(collected))}
             if page_token:
                 params["pageToken"] = page_token
             resp = await self._request_gmail(
@@ -788,6 +788,54 @@ class GmailRestAdapter:
                 break
             page_token = next_tok.strip()
         return collected
+
+    async def fetch_thread_reply_headers(
+        self,
+        tenant_id: str,
+        user_id: int,
+        external_thread_id: str,
+        *,
+        access_token: str | None = None,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        """Fetch latest inbound RFC `Message-ID` & `References` chain from `GET /threads/{id}`."""
+        from mail_organizer_v1.contracts.envelopes import extract_rfc_reply_headers
+
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
+        if wire_tid is None:
+            return None, ()
+        try:
+            resp = await self._request_gmail(
+                "GET",
+                f"/threads/{wire_tid}",
+                tenant_id=tenant_id.strip(),
+                user_id=int(user_id),
+                access_token=access_token,
+                params={"format": "metadata"},
+            )
+            if not resp.is_success:
+                return None, ()
+            body = resp.json()
+            msgs = body.get("messages", []) if isinstance(body, Mapping) else []
+            last_msg_id: str | None = None
+            refs_acc: tuple[str, ...] = ()
+            for m_item in msgs:
+                if not isinstance(m_item, Mapping):
+                    continue
+                payload = m_item.get("payload")
+                hdr_list = payload.get("headers", []) if isinstance(payload, Mapping) else []
+                hdr_map: dict[str, str] = {}
+                for h_obj in hdr_list:
+                    if isinstance(h_obj, Mapping) and h_obj.get("name"):
+                        hdr_map[str(h_obj["name"])] = str(h_obj.get("value") or "")
+                m_id, refs_acc = extract_rfc_reply_headers(hdr_map, prior_references=refs_acc)
+                lbls = {str(x).upper() for x in (m_item.get("labelIds") or [])}
+                if m_id and "SENT" not in lbls:
+                    last_msg_id = m_id
+                elif m_id and last_msg_id is None:
+                    last_msg_id = m_id
+            return last_msg_id, refs_acc
+        except Exception:
+            return None, ()
 
     async def _fetch_messages_by_ids(
         self,

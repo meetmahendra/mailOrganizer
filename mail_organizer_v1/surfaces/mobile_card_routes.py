@@ -1751,8 +1751,32 @@ class MobileCardSurfaceService:
 
             # 7. Atomic compare-and-swap transition (`STAGE_NATIVE_DRAFT` vs `SEND_30S_UNDO`)
             if dispatch_mode == DraftDispatchMode.STAGE_NATIVE_DRAFT:
-                native_id = (
-                    await self._mail_port.create_native_draft(
+                if self._mail_port is not None:
+                    native_fn = self._mail_port.create_native_draft
+                    native_kwargs: dict[str, Any] = {}
+                    try:
+                        import inspect as _insp
+
+                        n_params = _insp.signature(native_fn).parameters
+                        raw_irt = thread.overlay_meta.get("last_inbound_rfc_message_id")
+                        if (
+                            isinstance(raw_irt, str)
+                            and raw_irt.strip()
+                            and "in_reply_to_msg_id" in n_params
+                        ):
+                            native_kwargs["in_reply_to_msg_id"] = raw_irt.strip()
+                        raw_refs = thread.overlay_meta.get("rfc_references_ids")
+                        if (
+                            isinstance(raw_refs, list)
+                            and raw_refs
+                            and "references_msg_ids" in n_params
+                        ):
+                            native_kwargs["references_msg_ids"] = tuple(
+                                str(r).strip() for r in raw_refs if str(r).strip()
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                    native_id = await native_fn(
                         claims.tenant_id,
                         claims.user_id,
                         overlay.external_thread_id,
@@ -1760,10 +1784,10 @@ class MobileCardSurfaceService:
                         draft.cc_handles,
                         draft.subject,
                         draft.body_text,
+                        **native_kwargs,
                     )
-                    if self._mail_port is not None
-                    else f"native_{draft.draft_id}"
-                )
+                else:
+                    native_id = f"native_{draft.draft_id}"
                 updated_draft = draft_repo.compare_and_swap_draft_status(
                     draft.draft_id,
                     expected_version=active_expected_ver,

@@ -3246,6 +3246,447 @@ async def test_outbound_provider_timestamp_sync_outbox_deferral_and_echo_reconci
         await http_client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_reply_rfc5322_threading_backfill_and_thread_lifecycle_closure(
+    tmp_path: Path,
+) -> None:
+    """Verify >100-thread backfill, `threadId` + `In-Reply-To`/`References` MIME headers, and `RESOLVED` closure."""
+    import base64
+    from datetime import timedelta
+    from email import message_from_bytes
+    from mail_organizer_v1.adapters.gmail_adapter import GmailRestAdapter
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        BallInCourt,
+        CommitmentDirection,
+        CommitmentStatus,
+        DeadlineType,
+        DraftMode,
+        EpistemicStatus,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        PreT0Bucket,
+        RecipientAction,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        CommitmentDto,
+        SemanticAtomDto,
+        StagedDraftDto,
+    )
+    from mail_organizer_v1.storage.repositories import CommitmentAndOccasionRepo
+    from mail_organizer_v1.storage.vault_models import ThreadModel
+    from sqlalchemy import select
+
+    may_utc = datetime(2026, 5, 27, 13, 0, 0, tzinfo=timezone.utc)
+    aug_utc = datetime(2026, 8, 20, 13, 37, 35, tzinfo=timezone.utc)
+    aug_ms = str(int(aug_utc.timestamp() * 1000))
+    clock = ManualSteppingClock(initial_utc=aug_utc)
+    outbox = PlatformOutboxQueue(db_path=tmp_path / "outbox_rfc_close.db")
+    captured_sends: list[dict[str, Any]] = []
+
+    # Simulate :8090 returning 150 threads in a single page with nextPageToken=None; target is #145 (>100!)
+    sim_thread_list = [{"id": f"sim_thr_{i:03d}"} for i in range(150)]
+    target_ext_tid = "sim_thr_145"
+
+    def _mock_gmail(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/settings/sendAs"):
+            return httpx.Response(
+                200,
+                json={
+                    "sendAs": [
+                        {
+                            "sendAsEmail": "priya.kulkarni@meridianadvisory.in",
+                            "verificationStatus": "accepted",
+                            "isPrimary": True,
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/threads") and request.method == "GET":
+            max_r = int(request.url.params.get("maxResults", "100"))
+            return httpx.Response(200, json={"threads": sim_thread_list[:max_r], "nextPageToken": None})
+        if path.endswith(f"/threads/{target_ext_tid}") and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "id": target_ext_tid,
+                    "messages": [
+                        {
+                            "id": "m_root_145",
+                            "threadId": target_ext_tid,
+                            "labelIds": ["INBOX"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "Message-ID", "value": "<root145@nordiccloud.se>"},
+                                ]
+                            },
+                        },
+                        {
+                            "id": "m_inb_145",
+                            "threadId": target_ext_tid,
+                            "labelIds": ["INBOX"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "Message-ID", "value": "<inb145@nordiccloud.se>"},
+                                    {"name": "In-Reply-To", "value": "<root145@nordiccloud.se>"},
+                                    {"name": "References", "value": "<root145@nordiccloud.se>"},
+                                ]
+                            },
+                        },
+                    ],
+                },
+            )
+        if path.endswith("/messages") and request.method == "GET":
+            return httpx.Response(200, json={"messages": [], "nextPageToken": None})
+        if path.endswith("/history") and request.method == "GET":
+            return httpx.Response(200, json={"history": [], "historyId": "900"})
+        if path.endswith("/messages/send") and request.method == "POST":
+            body_obj = json.loads(request.content.decode("utf-8"))
+            captured_sends.append(body_obj)
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"sent_{len(captured_sends)}",
+                    "threadId": body_obj.get("threadId", "orphan"),
+                    "internalDate": aug_ms,
+                },
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_gmail))
+    try:
+        gmail_adapter = GmailRestAdapter(
+            base_url="http://127.0.0.1:8090/gmail/v1/users/me",
+            http_client=http_client,
+            outbox=outbox,
+            clock=clock,
+        )
+        tid = "meridian_global_advisory"
+        uid = 4
+        gmail_adapter.register_user_oauth(tid, uid, "ya29.sos_tok")
+
+        settings = MailOrganizerSettings(
+            default_tenant_id=tid,
+            vaults_root_dir=tmp_path / "closure_vaults",
+            platform_master_key_hex="ab" * 32,
+            enable_background_daemons=False,
+        )
+        container = MailOrganizerContainer(
+            settings=settings,
+            clock=clock,
+            mail_port=gmail_adapter,
+            outbox=outbox,
+            inference_port=DeterministicOfflineInferenceAdapter(),
+        )
+        app = MailOrganizerApplication(container=container, outbox=outbox)
+        container.ensure_user_vault(tid, uid)
+
+        async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+            prof_repo = VaultProfileAndConsentRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            prof_repo.upsert_user_profile(
+                current_title="Managing Partner",
+                self_aliases=("priya.kulkarni@meridianadvisory.in",),
+                owned_domains=("meridianadvisory.in",),
+                bootstrap_completed_utc=may_utc,
+                last_history_id="900",
+                user_id=uid,
+            )
+            p_repo = ProjectAndSituationRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            proj = p_repo.upsert_project(
+                project_name="Supply Chain Control Tower Blueprint",
+                dek_scope=DekScope.WORK,
+                now_utc=may_utc,
+            )
+            sit_effort = p_repo.create_or_update_situation(
+                canonical_title="Supply Chain Control Tower Blueprint — Billable Effort",
+                dek_scope=DekScope.WORK,
+                project_id=proj.project_id,
+                anchor_entities=("billable_hours",),
+                last_activity_utc=aug_utc,
+            )
+            sit_sched = p_repo.create_or_update_situation(
+                canonical_title="Supply Chain Control Tower Blueprint — Delivery Schedule",
+                dek_scope=DekScope.WORK,
+                project_id=proj.project_id,
+                anchor_entities=("delivery_delay_days",),
+                last_activity_utc=aug_utc,
+            )
+            t_repo = ThreadAndEventRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            d_repo = DraftAndChaseRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            c_repo = CommitmentAndOccasionRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+
+            # A) Legacy thread #145 with NULL external_thread_id_enc (simulating eb1df4d9)
+            thr_145 = t_repo.upsert_thread(
+                external_thread_id=target_ext_tid,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.ACTION_QUEUE,
+                workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+                recipient_action=RecipientAction.ANSWER_QUESTION,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+                project_id=proj.project_id,
+                situation_id=sit_effort.situation_id,
+                now_utc=aug_utc - timedelta(days=2),
+            )
+            row_145 = h_seed.session.get(ThreadModel, thr_145.thread_id)
+            assert row_145 is not None
+            row_145.external_thread_id_enc = None
+            row_145.overlay_meta_enc = None
+            t_repo.append_event(
+                thread_id=thr_145.thread_id,
+                external_msg_id="m_inb_145",
+                root_claim_hash="rch_145",
+                direction=EventDirection.INBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=aug_utc - timedelta(days=2),
+                raw_body="Priya, Thought we scoped this at 450 hours?",
+                normalized_text="Priya, Thought we scoped this at 450 hours?",
+                project_id=proj.project_id,
+                situation_id=sit_effort.situation_id,
+            )
+            drf_145 = d_repo.stage_or_bump_draft(
+                StagedDraftDto(
+                    draft_id="drf_close_145",
+                    thread_id=thr_145.thread_id,
+                    draft_version=1,
+                    status=DraftStatus.UNDO_HOLD,
+                    draft_mode=DraftMode.FULL_PROSE_DRAFT,
+                    dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                    to_handles=("markus@nordiccloud.se",),
+                    cc_handles=(),
+                    subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+                    body_text="Hello Markus,\n\nThat is correct — confirmed at 450 hours.\n\nThanks,\nPriya",
+                    voice_gist_pills=(),
+                    track_changes_html_tokens=(),
+                    readback_chips=(),
+                    attached_vault_ids=(),
+                    mixed_domain_warning=False,
+                    unshared_cloud_link_warning=False,
+                    unshared_drive_urls=(),
+                    send_after_utc=aug_utc - timedelta(seconds=1),
+                ),
+                now_utc=aug_utc - timedelta(seconds=31),
+            )
+
+            # B) Historical May 2026 SENT_WAITING_THEM thread superseded by August WhatsApp update
+            thr_may = t_repo.upsert_thread(
+                external_thread_id="sim_thr_may_8d",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.BRIEFING_WAITING,
+                workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                recipient_action=RecipientAction.ANSWER_QUESTION,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="Fwd: Supply Chain Control Tower Blueprint milestone schedule adjustment",
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+                pre_t0_bucket=PreT0Bucket.LONG_RUNNING_MULTIPHASE_OPEN_31_TO_90D,
+                ball_in_court=BallInCourt.COUNTERPARTY,
+                now_utc=may_utc,
+            )
+            ev_may = t_repo.append_event(
+                thread_id=thr_may.thread_id,
+                external_msg_id="m_may_8d",
+                root_claim_hash="rch_may_8d",
+                direction=EventDirection.OUTBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=may_utc,
+                raw_body="Hello Lukas, Is the blueprint delay 8 days?",
+                normalized_text="Hello Lukas, Is the blueprint delay 8 days?",
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+            )
+            a_repo = SemanticAtomAndFactRepo(
+                h_seed.session, container.cipher, h_seed.keys, clock=clock
+            )
+            a_repo.insert_atom(
+                SemanticAtomDto(
+                    atom_id="atom_boot_may_1",
+                    project_id=proj.project_id,
+                    situation_id=sit_sched.situation_id,
+                    source_event_id=ev_may.event_id,
+                    dek_scope=DekScope.WORK,
+                    atom_kind=AtomKind.COMMITMENT,
+                    polarity=Polarity.AFFIRMED,
+                    epistemic_status=EpistemicStatus.PROPOSED,
+                    volatility_class=FactVolatility.DURABLE_CONTRACT,
+                    memory_tier=MemoryTier.HOT_ACTIVE,
+                    activation_score=1.0,
+                    entity_slot_key="boot:may_sched",
+                    rev_current_value="8 days",
+                    citation_prose_atom="[EMAIL] Priya (2026-05-27): 8 days",
+                    evidence_quote_span="Is the blueprint delay 8 days?",
+                    valid_from_utc=may_utc,
+                ),
+                recorded_at_utc=may_utc,
+            )
+            c_repo.upsert_commitment(
+                CommitmentDto(
+                    commitment_id="cmt_boot_may_1",
+                    atom_id="atom_boot_may_1",
+                    thread_id=thr_may.thread_id,
+                    project_id=proj.project_id,
+                    situation_id=sit_sched.situation_id,
+                    dek_scope=DekScope.WORK,
+                    direction=CommitmentDirection.OWED_BY_ME,
+                    status=CommitmentStatus.PENDING_BOOT_CONFIRM,
+                    polarity=Polarity.AFFIRMED,
+                    deadline_type=DeadlineType.IMPLICIT_STALE,
+                    counterparty_tz="Asia/Kolkata",
+                    due_at_utc=None,
+                    title_short="Confirm May schedule",
+                    evidence_quote="Is the blueprint delay 8 days?",
+                )
+            )
+            wa_aug = t_repo.upsert_thread(
+                external_thread_id="wa:+919999988888",
+                channel=ChannelKind.WHATSAPP,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.BRIEFING_WAITING,
+                workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+                recipient_action=RecipientAction.READ_KEEP_REF,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="WhatsApp: Lukas",
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+                now_utc=aug_utc - timedelta(days=5),
+            )
+            t_repo.append_event(
+                thread_id=wa_aug.thread_id,
+                external_msg_id="wamid_33d",
+                root_claim_hash="rch_wa_33d",
+                direction=EventDirection.INBOUND,
+                channel=ChannelKind.WHATSAPP,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=aug_utc - timedelta(days=5),
+                raw_body="Supply chain delivery is delayed by 33 days.",
+                normalized_text="Supply chain delivery is delayed by 33 days.",
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+            )
+
+            # C) Active waiting thread ("awaiting client feedback") + open thread for manual resolve
+            thr_wait = t_repo.upsert_thread(
+                external_thread_id="sim_thr_wait_1",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.BRIEFING_WAITING,
+                workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                recipient_action=RecipientAction.COMMIT_DELIVERABLE,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="Pricing diagnostic proposal sent",
+                ball_in_court=BallInCourt.COUNTERPARTY,
+                now_utc=aug_utc,
+            )
+            t_repo.append_event(
+                thread_id=thr_wait.thread_id,
+                external_msg_id="m_wait_out",
+                root_claim_hash="rch_wait_out",
+                direction=EventDirection.OUTBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=aug_utc,
+                raw_body="Sent updated proposal; awaiting client feedback.",
+                normalized_text="Sent updated proposal; awaiting client feedback.",
+            )
+            thr_manual = t_repo.upsert_thread(
+                external_thread_id="sim_thr_manual_1",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.ACTION_QUEUE,
+                workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+                recipient_action=RecipientAction.READ_KEEP_REF,
+                urgency_tier=UrgencyTier.LOW,
+                subject="FYI quarterly newsletter draft",
+                now_utc=aug_utc,
+            )
+            _ = ev_may
+            tid_145 = thr_145.thread_id
+            tid_may = thr_may.thread_id
+            tid_wa = wa_aug.thread_id
+            tid_wait = thr_wait.thread_id
+            tid_manual = thr_manual.thread_id
+            did_145 = drf_145.draft_id
+
+        # 1. Poller backfill recovers thread #145 (`> 100`) external_thread_id AND RFC Message-ID/References!
+        await container.poller_daemon.poll_user_once(tid, uid)
+        async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_bf:
+            tr_bf = ThreadAndEventRepo(h_bf.session, container.cipher, h_bf.keys, clock=clock)
+            rec_145 = tr_bf.get_thread_by_id(tid_145)
+            assert rec_145 is not None
+            assert rec_145.external_thread_id == target_ext_tid
+            assert rec_145.overlay_meta.get("last_inbound_rfc_message_id") == "<inb145@nordiccloud.se>"
+            assert rec_145.overlay_meta.get("rfc_references_ids") == [
+                "<root145@nordiccloud.se>",
+                "<inb145@nordiccloud.se>",
+            ]
+
+        # 2. Sweep Undo-Hold & transmit -> sends exact threadId + In-Reply-To + References, AND closes to RESOLVED!
+        sw_res = await container.undo_coordinator.sweep_user_undo_holds(tid, uid)
+        assert sw_res["queued_draft_ids"] == [did_145]
+        pend = outbox.get_pending(app_id="mail_organizer")
+        assert len(pend) == 1
+        ok_tx, _ = await container.outbox_dispatcher.transmit(
+            str(pend[0]["target"]), json.loads(str(pend[0]["payload_json"]))
+        )
+        assert ok_tx is True
+        assert len(captured_sends) == 1
+        assert captured_sends[0]["threadId"] == target_ext_tid
+        raw_mime_bytes = base64.urlsafe_b64decode(captured_sends[0]["raw"] + "===")
+        parsed_mime = message_from_bytes(raw_mime_bytes)
+        assert parsed_mime["In-Reply-To"] == "<inb145@nordiccloud.se>"
+        assert "<root145@nordiccloud.se>" in str(parsed_mime["References"])
+        assert "<inb145@nordiccloud.se>" in str(parsed_mime["References"])
+
+        # 3. Reconcile closes superseded May thread + standalone WA reference log while keeping active waiting thread!
+        await container.enrichment_worker.reconcile_deterministic_situations_zero_llm(tid, uid)
+        ws = await app.desktop_service.render_desktop_workspace(tenant_id=tid, user_id=uid)
+        resolved_ids = {x["thread_id"] for x in ws["resolved_threads"]}
+        waiting_ids = {x["thread_id"] for x in ws["waiting_threads"]}
+        assert tid_145 in resolved_ids
+        assert tid_may in resolved_ids
+        assert tid_wa in resolved_ids
+        assert tid_wait in waiting_ids
+
+        async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_cmt:
+            cr_chk = CommitmentAndOccasionRepo(
+                h_cmt.session, container.cipher, h_cmt.keys, clock=clock
+            )
+            may_cmts = cr_chk.list_commitments_by_filter(thread_id=tid_may)
+            assert len(may_cmts) == 1 and may_cmts[0].status == CommitmentStatus.FULFILLED
+
+        # 4. Manual resolve transitions an open ACTION_QUEUE thread to RESOLVED
+        man_out = await app.desktop_service.resolve_thread_manually(
+            tenant_id=tid, user_id=uid, thread_id=tid_manual
+        )
+        assert man_out["workflow_state"] == ThreadWorkflowState.RESOLVED.value
+        ws_after = await app.desktop_service.render_desktop_workspace(tenant_id=tid, user_id=uid)
+        assert tid_manual in {x["thread_id"] for x in ws_after["resolved_threads"]}
+
+        await container.vault_pool.close_all_and_zero_ram()
+    finally:
+        await http_client.aclose()
+
+
+
 
 
 

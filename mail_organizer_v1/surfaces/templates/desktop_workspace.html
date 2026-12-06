@@ -408,12 +408,30 @@
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}</h3>
-        {% if zones.get("BRIEFING_WAITING") %}
+        {% set open_waiting_list = waiting_threads if waiting_threads is defined else zones.get("BRIEFING_WAITING", []) %}
+        {% if open_waiting_list %}
         <ul>
-          {% for thr in zones.get("BRIEFING_WAITING", []) %}
+          {% for thr in open_waiting_list %}
           <li>
             <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}">
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p>{{ t('apps.mail_organizer.desktop.empty_zone') }}</p>
+        {% endif %}
+      </section>
+
+      <section aria-label="{{ t('apps.mail_organizer.desktop.zone_resolved_closed') }}" data-ui-guard="resolved-closed-list">
+        <h3>{{ t('apps.mail_organizer.desktop.zone_resolved_closed') }}</h3>
+        {% if resolved_threads %}
+        <ul>
+          {% for thr in resolved_threads %}
+          <li>
+            <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}">
+              {{ t('apps.mail_organizer.desktop.resolved_thread_list_item', subject=thr.subject) }}
             </a>
           </li>
           {% endfor %}
@@ -908,6 +926,15 @@
             </button>
           </div>
         </form>
+
+        {% if card.workflow_state.value != "RESOLVED" %}
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/resolve" data-form="desktop-resolve">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">{{ t('apps.mail_organizer.desktop.mark_resolved_btn') }}</button>
+        </form>
+        {% else %}
+        <p class="muted-note">{{ t('apps.mail_organizer.desktop.already_resolved_badge') }}</p>
+        {% endif %}
 
         <details class="disclosure-drawer">
           <summary>{{ t('apps.mail_organizer.desktop.clue_injection_heading') }}</summary>

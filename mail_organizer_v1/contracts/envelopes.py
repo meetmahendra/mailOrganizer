@@ -1017,6 +1017,43 @@ def format_trusted_atoms_xml(
     return "\n".join(lines)
 
 
+def extract_rfc_reply_headers(
+    headers_map: Mapping[str, str] | None,
+    *,
+    in_reply_to_msg_id: str | None = None,
+    prior_references: Sequence[str] = (),
+) -> tuple[str | None, tuple[str, ...]]:
+    """Extract RFC-5322 `(message_id_header, references_chain)` for compliant email reply threading."""
+    lower_map = {str(k).strip().lower(): str(v).strip() for k, v in (headers_map or {}).items() if str(k).strip()}
+    raw_msg_id = lower_map.get("message-id", "")
+    raw_refs = lower_map.get("references", "")
+    raw_irt = (in_reply_to_msg_id or lower_map.get("in-reply-to", "")).strip()
+
+    def _norm_id(val: str) -> str:
+        c = val.strip().strip("<>").strip()
+        return f"<{c}>" if c else ""
+
+    msg_id_fmt = _norm_id(raw_msg_id) if raw_msg_id else None
+    refs: list[str] = []
+    for p_ref in prior_references:
+        n_ref = _norm_id(str(p_ref))
+        if n_ref and n_ref not in refs:
+            refs.append(n_ref)
+    if raw_refs:
+        for tok in re.findall(r"<[^>]+>|[^\s<>]+", raw_refs):
+            n_tok = _norm_id(tok)
+            if n_tok and n_tok not in refs:
+                refs.append(n_tok)
+    if raw_irt:
+        for tok in re.findall(r"<[^>]+>|[^\s<>]+", raw_irt):
+            n_irt = _norm_id(tok)
+            if n_irt and n_irt not in refs:
+                refs.append(n_irt)
+    if msg_id_fmt and msg_id_fmt not in refs:
+        refs.append(msg_id_fmt)
+    return msg_id_fmt, tuple(refs[-20:])
+
+
 __all__ = [
     "AttachmentMetaDto",
     "RawIngressEnvelope",
@@ -1056,4 +1093,5 @@ __all__ = [
     "is_trivial_chat_ack_noise",
     "select_winning_active_atoms",
     "format_trusted_atoms_xml",
+    "extract_rfc_reply_headers",
 ]

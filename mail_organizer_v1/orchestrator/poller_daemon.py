@@ -434,9 +434,11 @@ class PollerDaemon:
             else:
                 try:
                     provider_tids = await self._mail_port.list_thread_ids(
-                        clean_tid, user_id, max_total=500
+                        clean_tid, user_id, max_total=1000
                     )
+                    remaining_nulls = 0
                     if provider_tids:
+                        matched_pairs: list[tuple[str, str]] = []
                         async with self._vault_pool.acquire_user_session(
                             clean_tid, user_id, write=True
                         ) as bf_w:
@@ -460,13 +462,44 @@ class PollerDaemon:
                             for n_row in null_models:
                                 matched_ext = hmac_to_ext.get(n_row.external_thread_hmac)
                                 if matched_ext:
-                                    bf_repo.update_thread_overlay_meta(
-                                        n_row.thread_id,
-                                        {"external_thread_id": matched_ext},
-                                        external_thread_id=matched_ext,
+                                    matched_pairs.append((n_row.thread_id, matched_ext))
+                                else:
+                                    remaining_nulls += 1
+                            for n_tid, m_ext in matched_pairs:
+                                bf_repo.update_thread_overlay_meta(
+                                    n_tid,
+                                    {"external_thread_id": m_ext},
+                                    external_thread_id=m_ext,
+                                    now_utc=now_utc,
+                                )
+                        # Populate RFC Message-ID & References on backfilled active/waiting threads
+                        for n_tid, m_ext in matched_pairs:
+                            rfc_mid, rfc_refs = await self._mail_port.fetch_thread_reply_headers(
+                                clean_tid, user_id, m_ext
+                            )
+                            if rfc_mid or rfc_refs:
+                                async with self._vault_pool.acquire_user_session(
+                                    clean_tid, user_id, write=True
+                                ) as bf_h2:
+                                    bf_k2: UnlockedVaultKeys = getattr(bf_h2, "keys")
+                                    bf_r2 = ThreadAndEventRepo(
+                                        bf_h2.session,
+                                        self._cipher,
+                                        bf_k2,
+                                        clock=self._clock,
+                                    )
+                                    hdr_meta: dict[str, Any] = {}
+                                    if rfc_mid:
+                                        hdr_meta["last_inbound_rfc_message_id"] = rfc_mid
+                                    if rfc_refs:
+                                        hdr_meta["rfc_references_ids"] = list(rfc_refs)
+                                    bf_r2.update_thread_overlay_meta(
+                                        n_tid,
+                                        hdr_meta,
                                         now_utc=now_utc,
                                     )
-                    self._backfilled_ext_tids_users.add(user_coord)
+                    if remaining_nulls == 0:
+                        self._backfilled_ext_tids_users.add(user_coord)
                 except Exception as exc:
                     logger.debug(
                         "[PollerDaemon] Legacy external_thread_id backfill skipped for (%s, %s): %s",

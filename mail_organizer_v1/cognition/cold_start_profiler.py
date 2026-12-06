@@ -64,6 +64,7 @@ from mail_organizer_v1.contracts.envelopes import (
     OrgMemberRecord,
     RawIngressEnvelope,
     SemanticAtomDto,
+    extract_rfc_reply_headers,
     extract_topic_slot_facets,
     format_faceted_situation_title,
 )
@@ -867,6 +868,23 @@ async def run_bootstrap_job(
             "external_thread_id": summary.external_thread_id,
             "primary_facet": summary.primary_facet,
         }
+        if summary.channel == ChannelKind.EMAIL:
+            last_inb_mid: str | None = None
+            boot_refs: tuple[str, ...] = ()
+            for b_ev in events_by_ext_tid.get(summary.external_thread_id, []):
+                m_id_h, boot_refs = extract_rfc_reply_headers(
+                    b_ev.headers_map,
+                    in_reply_to_msg_id=b_ev.in_reply_to_msg_id,
+                    prior_references=boot_refs,
+                )
+                if m_id_h and b_ev.direction == EventDirection.INBOUND:
+                    last_inb_mid = m_id_h
+                elif m_id_h and last_inb_mid is None:
+                    last_inb_mid = m_id_h
+            if last_inb_mid:
+                boot_overlay["last_inbound_rfc_message_id"] = last_inb_mid
+            if boot_refs:
+                boot_overlay["rfc_references_ids"] = list(boot_refs)
         if cp_rec is not None:
             boot_overlay["sender_handle"] = cp_rec.primary_handle
             boot_overlay["sender_display_name"] = cp_rec.display_name
