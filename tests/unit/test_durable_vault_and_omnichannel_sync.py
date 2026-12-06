@@ -3686,6 +3686,464 @@ async def test_reply_rfc5322_threading_backfill_and_thread_lifecycle_closure(
         await http_client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_define_aligned_corroboration_folding_and_action_queue_supersession(
+    tmp_path: Path,
+) -> None:
+    """Verify define-aligned CORROBORATES_EXISTING -> RESOLVED, interrogative facet routing, chronological supersession, and orphan twin dedup."""
+    from datetime import timedelta
+    from typing import Any
+
+    from mail_organizer_v1.cognition.llm_schema_adapter import (
+        DeterministicOfflineInferenceAdapter,
+        Sys2SituationStanceSchema,
+    )
+    from mail_organizer_v1.contracts.enums import (
+        BallInCourt,
+        ChannelKind,
+        DekScope,
+        EpistemicMode,
+        EventDirection,
+        PreT0Bucket,
+        RecipientAction,
+        RelationshipTier,
+        SituationMutationType,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        RawIngressEnvelope,
+        extract_topic_slot_facets,
+    )
+    from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        ProjectAndSituationRepo,
+        ThreadAndEventRepo,
+        VaultProfileAndConsentRepo,
+    )
+
+    # 1. Multi-keyword subject ("schedule and timesheet") + delay-only `?` question routes primary `[0]` to `delivery_delay_days`
+    facets_2826 = extract_topic_slot_facets(
+        "Enterprise data lakehouse modernization schedule and timesheet",
+        "Hi Priya,\n\nQuick check on the timeline. Does it look like the timeline is pushing out by about 48 days?\n\nThanks,\nNikhil",
+    )
+    assert facets_2826 == ("delivery_delay_days",)
+
+    class _CorroborationInferenceAdapter(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.target_sit_id: str = ""
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            if schema_cls is Sys2SituationStanceSchema and self.target_sit_id:
+                return Sys2SituationStanceSchema(
+                    matched_situation_id=self.target_sit_id,
+                    mutation_type=SituationMutationType.CORROBORATES_EXISTING,
+                    epistemic_mode=EpistemicMode.QUESTION,
+                    extracted_facts=(),
+                    extracted_commitments=(),
+                )
+            return await super().run_structured_sys2(
+                call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data
+            )
+
+    corrob_inf = _CorroborationInferenceAdapter()
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        tmp_path / "vaults_define_supersession",
+        clock=clock,
+        inference_port=corrob_inf,
+        mail_port=_RecordingMailPort(),
+    )
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+        s = h_seed.session
+        k = h_seed.keys
+        p_repo = VaultProfileAndConsentRepo(s, container.cipher, k, clock=clock)
+        c_repo = ContactAndIdentityRepo(s, container.cipher, k, clock=clock)
+        proj_repo = ProjectAndSituationRepo(s, container.cipher, k, clock=clock)
+        t_repo = ThreadAndEventRepo(s, container.cipher, k, clock=clock)
+
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        gaurav = c_repo.upsert_contact(
+            handle="gaurav.sharma@apexretail.in",
+            display_name="Gaurav Sharma",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        meera = c_repo.upsert_contact(
+            handle="meera.iyer@apexretail.in",
+            display_name="Meera Iyer",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        markus = c_repo.upsert_contact(
+            handle="markus.keller@nordiccloud.se",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        assert gaurav is not None and meera is not None and markus is not None
+
+        # Project 1: Pricing & Margin Optimization Diagnostic (chronological 35d -> 39d -> 44d + internal CC + external CC guard)
+        proj_pm = proj_repo.upsert_project(
+            project_name="Pricing & Margin Optimization Diagnostic",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit_pm_sched = proj_repo.create_or_update_situation(
+            canonical_title="Pricing & Margin Optimization Diagnostic — Delivery Schedule",
+            dek_scope=DekScope.WORK,
+            project_id=proj_pm.project_id,
+            anchor_entities=("delivery_delay_days",),
+            sources_badge=(ChannelKind.EMAIL.value,),
+            last_activity_utc=now,
+        )
+        corrob_inf.target_sit_id = sit_pm_sched.situation_id
+
+        # Seed bootstrapped older 35d (Jul 29, internal CC Pravin), 39d (Aug 7, internal CC Pravin), and newest 44d (Aug 12)
+        thr_35d = t_repo.upsert_thread(
+            external_thread_id="ext_pm_35d",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Pricing & Margin Optimization Diagnostic schedule check",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            pre_t0_bucket=PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D,
+            overlay_meta={"sender_handle": "", "cc_handles": ["pravin.kulkarni@meridianadvisory.in"]},
+            now_utc=now - timedelta(days=22),
+        )
+        t_repo.append_event(
+            thread_id=thr_35d.thread_id,
+            external_msg_id="m_pm_35d",
+            root_claim_hash="rch_pm_35d",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=22),
+            raw_body="Is the Pricing & Margin Optimization Diagnostic schedule slipping by 35 days?",
+            normalized_text="Is the Pricing & Margin Optimization Diagnostic schedule slipping by 35 days?",
+            sender_contact_id=gaurav.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        thr_39d = t_repo.upsert_thread(
+            external_thread_id="ext_pm_39d",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Pricing & Margin Optimization Diagnostic delivery timeline",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            pre_t0_bucket=PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D,
+            overlay_meta={"sender_handle": "", "cc_handles": ["pravin.kulkarni@meridianadvisory.in"]},
+            now_utc=now - timedelta(days=13),
+        )
+        t_repo.append_event(
+            thread_id=thr_39d.thread_id,
+            external_msg_id="m_pm_39d",
+            root_claim_hash="rch_pm_39d",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=13),
+            raw_body="Checking whether Pricing & Margin Optimization Diagnostic delivery is delayed by 39 days?",
+            normalized_text="Checking whether Pricing & Margin Optimization Diagnostic delivery is delayed by 39 days?",
+            sender_contact_id=meera.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        # Older thread with an UNCOVERED external board stakeholder on CC must stay protected!
+        thr_ext_cc = t_repo.upsert_thread(
+            external_thread_id="ext_pm_board_cc",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Pricing & Margin Optimization Diagnostic board schedule check",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            pre_t0_bucket=PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D,
+            overlay_meta={"sender_handle": "", "cc_handles": ["board.audit@external-regulator.org"]},
+            now_utc=now - timedelta(days=12),
+        )
+        t_repo.append_event(
+            thread_id=thr_ext_cc.thread_id,
+            external_msg_id="m_pm_board_cc",
+            root_claim_hash="rch_pm_board_cc",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=12),
+            raw_body="Can you confirm the 39 days timeline for the regulator?",
+            normalized_text="Can you confirm the 39 days timeline for the regulator?",
+            sender_contact_id=gaurav.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        thr_44d = t_repo.upsert_thread(
+            external_thread_id="ext_pm_44d",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Pricing & Margin Optimization Diagnostic — updated timeline",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            pre_t0_bucket=PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D,
+            overlay_meta={
+                "external_thread_id": "ext_pm_44d",
+                "sender_handle": "gaurav.sharma@apexretail.in",
+                "cc_handles": [],
+            },
+            now_utc=now - timedelta(days=8),
+        )
+        t_repo.append_event(
+            thread_id=thr_44d.thread_id,
+            external_msg_id="m_pm_44d",
+            root_claim_hash="rch_pm_44d",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=8),
+            raw_body="Are we now tracking a 44 days delay on Pricing & Margin Optimization Diagnostic?",
+            normalized_text="Are we now tracking a 44 days delay on Pricing & Margin Optimization Diagnostic?",
+            sender_contact_id=gaurav.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        # Orphan `external_thread_id = ""` twin of `thr_44d` + legacy inbound-only `SENT_WAITING_THEM` thread
+        thr_orphan_twin = t_repo.upsert_thread(
+            external_thread_id="",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Pricing & Margin Optimization Diagnostic — updated timeline",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            now_utc=now - timedelta(days=8),
+        )
+        t_repo.append_event(
+            thread_id=thr_orphan_twin.thread_id,
+            external_msg_id="m_pm_44d_orphan",
+            root_claim_hash="rch_pm_44d",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=8),
+            raw_body="Are we now tracking a 44 days delay on Pricing & Margin Optimization Diagnostic?",
+            normalized_text="Are we now tracking a 44 days delay on Pricing & Margin Optimization Diagnostic?",
+            sender_contact_id=gaurav.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        thr_legacy_false_wait = t_repo.upsert_thread(
+            external_thread_id="ext_pm_false_wait",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Pricing & Margin Optimization Diagnostic reminder",
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+            ball_in_court=BallInCourt.COUNTERPARTY,
+            now_utc=now - timedelta(days=7),
+        )
+        t_repo.append_event(
+            thread_id=thr_legacy_false_wait.thread_id,
+            external_msg_id="m_pm_false_wait",
+            root_claim_hash="rch_pm_fw",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=7),
+            raw_body="Just bumping my earlier schedule note on Pricing & Margin Optimization Diagnostic.",
+            normalized_text="Just bumping my earlier schedule note on Pricing & Margin Optimization Diagnostic.",
+            sender_contact_id=gaurav.contact_id,
+            project_id=proj_pm.project_id,
+            situation_id=sit_pm_sched.situation_id,
+        )
+
+        # Project 2: Supply Chain Control Tower Blueprint — Billable Effort (Jul 22 `310h` superseded by answered Aug 18 `450h`)
+        proj_sc = proj_repo.upsert_project(
+            project_name="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit_sc_hrs = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint — Billable Effort",
+            dek_scope=DekScope.WORK,
+            project_id=proj_sc.project_id,
+            anchor_entities=("billable_hours",),
+            sources_badge=(ChannelKind.EMAIL.value,),
+            last_activity_utc=now,
+        )
+        thr_jul_310 = t_repo.upsert_thread(
+            external_thread_id="ext_sc_310",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj_sc.project_id,
+            situation_id=sit_sc_hrs.situation_id,
+            pre_t0_bucket=PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D,
+            overlay_meta={"sender_handle": ""},
+            now_utc=now - timedelta(days=28),
+        )
+        t_repo.append_event(
+            thread_id=thr_jul_310.thread_id,
+            external_msg_id="m_sc_310",
+            root_claim_hash="rch_sc_310",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=28),
+            raw_body="Quick check on Supply Chain Control Tower Blueprint — are we logging 310 hours?",
+            normalized_text="Quick check on Supply Chain Control Tower Blueprint — are we logging 310 hours?",
+            sender_contact_id=markus.contact_id,
+            project_id=proj_sc.project_id,
+            situation_id=sit_sc_hrs.situation_id,
+        )
+        thr_aug_450 = t_repo.upsert_thread(
+            external_thread_id="ext_sc_450",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj_sc.project_id,
+            situation_id=sit_sc_hrs.situation_id,
+            now_utc=now - timedelta(days=2),
+        )
+        t_repo.append_event(
+            thread_id=thr_aug_450.thread_id,
+            external_msg_id="m_sc_450_in",
+            root_claim_hash="rch_sc_450_in",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2, hours=2),
+            raw_body="Thought we scoped Supply Chain Control Tower Blueprint at 450 hours?",
+            normalized_text="Thought we scoped Supply Chain Control Tower Blueprint at 450 hours?",
+            sender_contact_id=markus.contact_id,
+            project_id=proj_sc.project_id,
+            situation_id=sit_sc_hrs.situation_id,
+        )
+        t_repo.append_event(
+            thread_id=thr_aug_450.thread_id,
+            external_msg_id="m_sc_450_out",
+            root_claim_hash="rch_sc_450_out",
+            direction=EventDirection.OUTBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2),
+            raw_body="Confirmed — we have aligned on 450 hours for Supply Chain Control Tower Blueprint.",
+            normalized_text="Confirmed — we have aligned on 450 hours for Supply Chain Control Tower Blueprint.",
+            project_id=proj_sc.project_id,
+            situation_id=sit_sc_hrs.situation_id,
+        )
+
+    # 2. Live inbound `CORROBORATES_EXISTING` reminder on an already-open Situation (`sit_pm_sched`)
+    #    folds directly to `RESOLVED` + `BallInCourt.NONE` (NOT `SENT_WAITING_THEM` and NOT a duplicate `ACTION_QUEUE` card)!
+    rem_out = await container.enrichment_worker.process_omnichannel_envelope(
+        RawIngressEnvelope(
+            tenant_id=tid,
+            user_id=uid,
+            channel=ChannelKind.EMAIL,
+            external_msg_id="m_pm_corrob_rem",
+            external_thread_id="ext_pm_corrob_rem",
+            direction=EventDirection.INBOUND,
+            sender_handle="gaurav.sharma@apexretail.in",
+            sender_display_name="Gaurav Sharma",
+            to_handles=("priya.kulkarni@meridianadvisory.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            headers_map={},
+            spf_dkim_status="PASS",
+            subject="Following up: Pricing & Margin Optimization Diagnostic timeline",
+            body_text="Hi Priya, just following up on my 44 days timeline question — any update?",
+            occurred_at_utc=now - timedelta(days=6),
+        )
+    )
+    assert rem_out["ui_zone"] == UiZone.BRIEFING_WAITING.value
+    assert rem_out["workflow_state"] == ThreadWorkflowState.RESOLVED.value
+
+    # 3. Reconcile vault: folds 35d, 39d, orphan twin, legacy false SENT_WAITING_THEM, and Jul 310h to RESOLVED,
+    #    while keeping newest `thr_44d` and external-CC `thr_ext_cc` open in ACTION_QUEUE!
+    await container.enrichment_worker.reconcile_deterministic_situations_zero_llm(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_ver:
+        t_ver = ThreadAndEventRepo(h_ver.session, container.cipher, h_ver.keys, clock=clock)
+        r_corrob = t_ver.get_thread_by_id(rem_out["thread_id"])
+        r_35d = t_ver.get_thread_by_id(thr_35d.thread_id)
+        r_39d = t_ver.get_thread_by_id(thr_39d.thread_id)
+        r_44d = t_ver.get_thread_by_id(thr_44d.thread_id)
+        r_ext_cc = t_ver.get_thread_by_id(thr_ext_cc.thread_id)
+        r_orphan = t_ver.get_thread_by_id(thr_orphan_twin.thread_id)
+        r_fw = t_ver.get_thread_by_id(thr_legacy_false_wait.thread_id)
+        r_310 = t_ver.get_thread_by_id(thr_jul_310.thread_id)
+
+        assert r_corrob is not None and r_corrob.workflow_state == ThreadWorkflowState.RESOLVED
+        assert r_corrob.ball_in_court == BallInCourt.NONE
+        assert r_35d is not None and r_35d.workflow_state == ThreadWorkflowState.RESOLVED
+        assert r_39d is not None and r_39d.workflow_state == ThreadWorkflowState.RESOLVED
+        assert r_44d is not None and r_44d.ui_zone == UiZone.ACTION_QUEUE
+        assert r_ext_cc is not None and r_ext_cc.ui_zone == UiZone.ACTION_QUEUE
+        assert r_orphan is not None and r_orphan.workflow_state == ThreadWorkflowState.RESOLVED
+        assert r_fw is not None and r_fw.workflow_state == ThreadWorkflowState.RESOLVED
+        assert r_fw.ball_in_court == BallInCourt.NONE
+        assert r_310 is not None and r_310.workflow_state == ThreadWorkflowState.RESOLVED
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+
+
 
 
 

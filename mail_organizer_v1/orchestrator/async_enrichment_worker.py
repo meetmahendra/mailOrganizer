@@ -2325,28 +2325,68 @@ class AsyncEnrichmentWorker:
         )
 
         # Load cross-thread / vault-wide active slot atoms for W2/W4/M5 evaluation
+        # and inspect whether `matched_sit_candidate` already has an open card or answered email
         vault_slot_atoms: list[SemanticAtomDto] = list(existing_atoms)
-        if route_res.sys2_situation is not None and (
-            matched_sit_candidate is not None or route_res.sys2_situation.extracted_facts
+        matched_sit_covered_by_email = False
+        if matched_sit_candidate is not None or (
+            route_res.sys2_situation is not None and route_res.sys2_situation.extracted_facts
         ):
             async with self._vault_pool.acquire_user_session(
                 clean_tid, uid, write=False
             ) as st_r_handle:
+                st_r_sess: Session = st_r_handle.session
                 st_r_keys: UnlockedVaultKeys = getattr(st_r_handle, "keys")
                 st_a_repo = SemanticAtomAndFactRepo(
-                    st_r_handle.session, self._cipher, st_r_keys, clock=self._clock
+                    st_r_sess, self._cipher, st_r_keys, clock=self._clock
                 )
                 seen_atom_ids = {a.atom_id for a in vault_slot_atoms}
-                if matched_sit_candidate is not None and matched_sit_candidate != existing_situation_id:
-                    for ma in st_a_repo.list_situation_hot_atoms(matched_sit_candidate):
-                        if ma.atom_id not in seen_atom_ids:
-                            vault_slot_atoms.append(ma)
-                            seen_atom_ids.add(ma.atom_id)
-                for f_item in route_res.sys2_situation.extracted_facts:
-                    for sa in st_a_repo.get_active_atoms_for_slot(f_item.entity_slot_key):
-                        if sa.atom_id not in seen_atom_ids:
-                            vault_slot_atoms.append(sa)
-                            seen_atom_ids.add(sa.atom_id)
+                if matched_sit_candidate is not None:
+                    from mail_organizer_v1.storage.vault_models import (
+                        InteractionEventModel as _StEvModel,
+                        ThreadModel as _StThrModel,
+                    )
+
+                    if matched_sit_candidate != existing_situation_id:
+                        for ma in st_a_repo.list_situation_hot_atoms(matched_sit_candidate):
+                            if ma.atom_id not in seen_atom_ids:
+                                vault_slot_atoms.append(ma)
+                                seen_atom_ids.add(ma.atom_id)
+                    sit_email_rows = st_r_sess.scalars(
+                        select(_StThrModel).where(
+                            _StThrModel.situation_id == matched_sit_candidate,
+                            _StThrModel.channel == ChannelKind.EMAIL.value,
+                        )
+                    ).all()
+                    for ser in sit_email_rows:
+                        if existing_thread_id is not None and ser.thread_id == existing_thread_id:
+                            continue
+                        if ser.ui_zone == UiZone.ACTION_QUEUE.value:
+                            matched_sit_covered_by_email = True
+                            break
+                        if ser.workflow_state in {
+                            ThreadWorkflowState.SENT_WAITING_THEM.value,
+                            ThreadWorkflowState.RESOLVED.value,
+                        }:
+                            has_out_ev = (
+                                st_r_sess.scalar(
+                                    select(_StEvModel.event_id)
+                                    .where(
+                                        _StEvModel.thread_id == ser.thread_id,
+                                        _StEvModel.direction == EventDirection.OUTBOUND.value,
+                                    )
+                                    .limit(1)
+                                )
+                                is not None
+                            )
+                            if has_out_ev:
+                                matched_sit_covered_by_email = True
+                                break
+                if route_res.sys2_situation is not None:
+                    for f_item in route_res.sys2_situation.extracted_facts:
+                        for sa in st_a_repo.get_active_atoms_for_slot(f_item.entity_slot_key):
+                            if sa.atom_id not in seen_atom_ids:
+                                vault_slot_atoms.append(sa)
+                                seen_atom_ids.add(sa.atom_id)
 
         # ── Evaluate PROC-D03 Multi-Actor Stances & PROC-D04 Managerial Oversight ──
         owner_email_handles = tuple(
@@ -2715,9 +2755,17 @@ class AsyncEnrichmentWorker:
             SituationMutationType.FORWARDED_COPY,
             SituationMutationType.CORROBORATES_EXISTING,
         }:
-            eff_ui_zone = UiZone.BRIEFING_WAITING
-            if eff_wf_state == ThreadWorkflowState.NEEDS_DECISION:
-                eff_wf_state = ThreadWorkflowState.SENT_WAITING_THEM
+            should_fold_corroboration = (
+                mut_type == SituationMutationType.FORWARDED_COPY
+                or cur_epistemic_mode == EpistemicMode.MERE_INFORMATION
+                or not sender_asks
+                or env.channel != ChannelKind.EMAIL
+                or matched_sit_covered_by_email
+            )
+            if should_fold_corroboration:
+                eff_ui_zone = UiZone.BRIEFING_WAITING
+                if eff_mgr_mode != ManagerialMode.M1_QUIET_WATCH:
+                    eff_wf_state = ThreadWorkflowState.RESOLVED
         elif mut_type in {
             SituationMutationType.AMBIGUOUS_DUPLICATE_OR_NEW,
             SituationMutationType.REVOKES_TERMINATES,
@@ -3697,6 +3745,15 @@ class AsyncEnrichmentWorker:
                     else {}
                 ),
             }
+            eff_ball_in_court = (
+                BallInCourt.NONE
+                if final_wf in {ThreadWorkflowState.RESOLVED, ThreadWorkflowState.SWEPT}
+                else (
+                    BallInCourt.COUNTERPARTY
+                    if final_wf == ThreadWorkflowState.SENT_WAITING_THEM
+                    else fsm_res.ball_in_court
+                )
+            )
             f_thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
                 channel=env.channel,
@@ -3709,7 +3766,7 @@ class AsyncEnrichmentWorker:
                 project_id=existing_project_id,
                 situation_id=persisted_sit_id,
                 managerial_mode=eff_mgr_mode,
-                ball_in_court=fsm_res.ball_in_court,
+                ball_in_court=eff_ball_in_court,
                 is_bcc_recipient=route_res.is_bcc_recipient,
                 allow_one_tap_approve=allow_1tap,
                 sla_due_utc=eff_sla_due_utc,
@@ -3730,6 +3787,7 @@ class AsyncEnrichmentWorker:
                     self._cipher,
                     f_keys,
                     self_aliases=self_aliases,
+                    owned_domains=owned_domains,
                     clock=self._clock,
                 )
             if (
@@ -4666,13 +4724,79 @@ class AsyncEnrichmentWorker:
                         last_activity_utc=now_utc,
                     )
 
-            # 6. Resolve older superseded sibling threads where a newer sibling was already answered
-            #    and fold pure-duplicate unanswered nudges within `(situation_id, sender)`
+            # 6. Deduplicate orphaned `external_thread_id = None` pre-restart twins,
+            #    resolve older superseded sibling threads where a newer sibling was already answered,
+            #    and fold chronological superseded asks within `(situation_id, counterparty/org)`
             prof_repo = VaultProfileAndConsentRepo(
                 session, self._cipher, keys, clock=self._clock
             )
             prof_rec = prof_repo.get_user_profile(uid)
             owner_aliases = prof_rec.self_aliases if prof_rec is not None else ()
+            owner_domains = prof_rec.owned_domains if prof_rec is not None else ()
+
+            twins_by_sig: dict[tuple[str, str], list[tuple[ThreadModel, Any, list[Any]]]] = {}
+            for t_row_tw, t_dto_tw, t_evs_tw in decoded_threads:
+                if t_dto_tw.channel != ChannelKind.EMAIL or not t_evs_tw:
+                    continue
+                norm_subj_tw = (
+                    strip_reply_forward_wrappers(t_dto_tw.subject or "")
+                    or (t_dto_tw.subject or "")
+                ).strip().casefold()
+                first_min_tw = t_evs_tw[0].occurred_at_utc.strftime("%Y-%m-%dT%H:%M")
+                if norm_subj_tw:
+                    twins_by_sig.setdefault((norm_subj_tw, first_min_tw), []).append(
+                        (t_row_tw, t_dto_tw, t_evs_tw)
+                    )
+
+            def _has_verified_provider_tid(dto_obj: Any) -> bool:
+                ov_tid = dto_obj.overlay_meta.get("external_thread_id")
+                if isinstance(ov_tid, str) and ov_tid.strip() and ov_tid.strip() != "None":
+                    return True
+                ext_tid = str(dto_obj.external_thread_id or "").strip()
+                return bool(
+                    ext_tid
+                    and ext_tid != "None"
+                    and "external_thread_id" in dto_obj.overlay_meta
+                    and ov_tid is not None
+                )
+
+            for _sig_tw, tw_group in twins_by_sig.items():
+                if len(tw_group) < 2:
+                    continue
+                keeper_tw = next(
+                    (
+                        item_tw
+                        for item_tw in tw_group
+                        if _has_verified_provider_tid(item_tw[1])
+                        or item_tw[0].workflow_state == ThreadWorkflowState.RESOLVED.value
+                    ),
+                    None,
+                )
+                if keeper_tw is None:
+                    continue
+                for dup_row_tw, dup_dto_tw, dup_evs_tw in tw_group:
+                    if (
+                        dup_row_tw.thread_id == keeper_tw[0].thread_id
+                        or _has_verified_provider_tid(dup_dto_tw)
+                        or dup_row_tw.workflow_state == ThreadWorkflowState.RESOLVED.value
+                    ):
+                        continue
+                    has_dup_out = any(e.direction == EventDirection.OUTBOUND for e in dup_evs_tw)
+                    if has_dup_out:
+                        continue
+                    last_dup_utc = dup_evs_tw[-1].occurred_at_utc
+                    dup_row_tw.ui_zone = UiZone.BRIEFING_WAITING.value
+                    dup_row_tw.workflow_state = ThreadWorkflowState.RESOLVED.value
+                    dup_row_tw.ball_in_court = BallInCourt.NONE.value
+                    dup_row_tw.allow_one_tap_approve = 0
+                    thr_repo.update_thread_overlay_meta(
+                        dup_dto_tw.thread_id,
+                        {"superseded_by_thread_id": keeper_tw[0].thread_id},
+                        now_utc=last_dup_utc,
+                    )
+                    dup_row_tw.updated_at_utc = format_utc_iso(last_dup_utc)
+                    linked_count += 1
+
             for t_row_chk, t_dto_chk, t_evs_chk in decoded_threads:
                 if (
                     t_dto_chk.channel == ChannelKind.EMAIL
@@ -4687,6 +4811,7 @@ class AsyncEnrichmentWorker:
                         replied_thread_id=t_row_chk.thread_id,
                         outbound_utc=t_evs_chk[-1].occurred_at_utc,
                         self_aliases=owner_aliases,
+                        owned_domains=owner_domains,
                         clock=self._clock,
                     )
                     linked_count += len(resolved_sibs)
@@ -4696,11 +4821,14 @@ class AsyncEnrichmentWorker:
                 self._cipher,
                 keys,
                 self_aliases=owner_aliases,
+                owned_domains=owner_domains,
                 clock=self._clock,
             )
             linked_count += len(folded_nudges)
 
             # 7. Close historical SENT_WAITING_THEM threads superseded by later (> +1d) omnichannel updates
+            #    and fold inbound-only (`0` outbound events, `managerial_mode == NONE`) `CORROBORATES_EXISTING`
+            #    threads stuck in SENT_WAITING_THEM to RESOLVED (`BallInCourt.NONE`) when covered by their Situation
             latest_sit_ev_utc: dict[str, datetime] = {}
             for ev_s in session.scalars(
                 select(InteractionEventModel).where(InteractionEventModel.situation_id.is_not(None))
@@ -4722,15 +4850,53 @@ class AsyncEnrichmentWorker:
                 if prev_max_a is None or a_dt > prev_max_a:
                     latest_sit_ev_utc[a_s.situation_id] = a_dt
 
+            covered_email_sits: set[str] = set()
+            for tr_cov, td_cov, te_cov in decoded_threads:
+                if td_cov.channel != ChannelKind.EMAIL or not tr_cov.situation_id:
+                    continue
+                if tr_cov.ui_zone == UiZone.ACTION_QUEUE.value:
+                    covered_email_sits.add(tr_cov.situation_id)
+                elif any(ev_c.direction == EventDirection.OUTBOUND for ev_c in te_cov):
+                    covered_email_sits.add(tr_cov.situation_id)
+
             for t_row_hist, t_dto_hist, t_evs_hist in decoded_threads:
                 if (
                     t_dto_hist.channel != ChannelKind.EMAIL
                     or t_row_hist.workflow_state != ThreadWorkflowState.SENT_WAITING_THEM.value
-                    or not t_row_hist.situation_id
                     or not t_evs_hist
                 ):
                     continue
                 last_thr_utc = t_evs_hist[-1].occurred_at_utc
+                has_outbound_ev = any(
+                    ev_h.direction == EventDirection.OUTBOUND for ev_h in t_evs_hist
+                )
+                if (
+                    not has_outbound_ev
+                    and t_row_hist.managerial_mode == ManagerialMode.NONE.value
+                ):
+                    if not t_row_hist.situation_id or t_row_hist.situation_id in covered_email_sits:
+                        t_row_hist.workflow_state = ThreadWorkflowState.RESOLVED.value
+                        t_row_hist.ui_zone = UiZone.BRIEFING_WAITING.value
+                        t_row_hist.ball_in_court = BallInCourt.NONE.value
+                        t_row_hist.allow_one_tap_approve = 0
+                        thr_repo.update_thread_overlay_meta(
+                            t_row_hist.thread_id,
+                            {
+                                "corroborates_situation_id": t_row_hist.situation_id or "",
+                            },
+                            now_utc=last_thr_utc,
+                        )
+                        t_row_hist.updated_at_utc = format_utc_iso(last_thr_utc)
+                        linked_count += 1
+                    else:
+                        t_row_hist.ui_zone = UiZone.ACTION_QUEUE.value
+                        t_row_hist.workflow_state = ThreadWorkflowState.NEEDS_DECISION.value
+                        t_row_hist.ball_in_court = BallInCourt.USER.value
+                        covered_email_sits.add(t_row_hist.situation_id)
+                        linked_count += 1
+                    continue
+                if not t_row_hist.situation_id:
+                    continue
                 sit_max_utc = latest_sit_ev_utc.get(t_row_hist.situation_id)
                 if sit_max_utc is not None and sit_max_utc > last_thr_utc + timedelta(days=1):
                     t_row_hist.workflow_state = ThreadWorkflowState.RESOLVED.value

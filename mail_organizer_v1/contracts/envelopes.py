@@ -722,18 +722,49 @@ def extract_topic_slot_facets(subject: str, body: str = "") -> tuple[str, ...]:
     body_str = (body or "").strip()
 
     # Check subject + explicit question sentences (`?`) first so conversational framing ("before we lock the schedule")
-    # never adds a spurious secondary facet unless that secondary facet also has an explicit parameter unit!
+    # or multi-topic subject headers ("schedule and timesheet" when asking only about 48 days) never misroute `[0]`.
     q_sentences = " ".join(
         sent.strip()
         for sent in re.split(r"(?<=[.!?])\s+|\n+", body_str)
         if "?" in sent
     )
-    primary_focus = f"{subj_str}\n{q_sentences}".strip()
+    subj_facets = [
+        facet_name for facet_name, pat in patterns if subj_str and pat.search(subj_str) is not None
+    ]
+    q_facets = [
+        facet_name
+        for facet_name, pat in patterns
+        if q_sentences and pat.search(q_sentences) is not None
+    ]
     focus_facets: list[str] = []
-    if primary_focus:
-        for facet_name, pat in patterns:
-            if pat.search(primary_focus) is not None:
-                focus_facets.append(facet_name)
+    # 1. Facets present in BOTH subject and interrogative `?` sentence(s) win primary slot `[0]`
+    for facet_name in q_facets:
+        if facet_name in subj_facets and facet_name not in focus_facets:
+            focus_facets.append(facet_name)
+    # 2. Facets in `?` sentence(s) carrying an explicit parameter token
+    for facet_name in q_facets:
+        if facet_name not in focus_facets and transcript_has_facet_parameter(q_sentences, facet_name):
+            focus_facets.append(facet_name)
+    # 3. Remaining `?` facets (when no subject+question intersection already locked primary)
+    for facet_name in q_facets:
+        if facet_name not in focus_facets and not subj_facets:
+            focus_facets.append(facet_name)
+    # 4. Subject facets (skip secondary subject words absent from body when `?` already locked a subset of a multi-facet subject)
+    pat_map = dict(patterns)
+    for facet_name in subj_facets:
+        if facet_name in focus_facets:
+            continue
+        if (
+            len(subj_facets) >= 2
+            and bool(q_facets)
+            and pat_map[facet_name].search(body_str) is None
+        ):
+            continue
+        focus_facets.append(facet_name)
+    # 5. Any remaining `?` facets (secondary framing inside question)
+    for facet_name in q_facets:
+        if facet_name not in focus_facets:
+            focus_facets.append(facet_name)
 
     if focus_facets:
         for facet_name, pat in patterns:

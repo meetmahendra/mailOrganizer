@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 import inspect
 import logging
 import re
@@ -50,7 +50,10 @@ from mail_organizer_v1.cognition.jev_question_specs import (
     outbound_expects_counterparty_reply,
     parse_jev_sibling_resolution,
 )
-from mail_organizer_v1.contracts.envelopes import extract_topic_slot_facets
+from mail_organizer_v1.contracts.envelopes import (
+    extract_decimal_safe_questions,
+    extract_topic_slot_facets,
+)
 from mail_organizer_v1.contracts.errors import CrmExportPrivacyBlockedError
 from mail_organizer_v1.contracts.ports import (
     CalendarProviderPort,
@@ -78,6 +81,7 @@ from mail_organizer_v1.storage.repositories import (
     ContactAndIdentityRepo,
     DraftAndChaseRepo,
     ThreadAndEventRepo,
+    VaultProfileAndConsentRepo,
     canonicalize_handle,
 )
 from mail_organizer_v1.storage.vault_models import (
@@ -783,6 +787,9 @@ class OutboxTransmitterDispatcher:
                                     channel=ResolutionChannelTag.EMAIL,
                                 )
                                 cmt_repo.upsert_commitment(fulfilled)
+                        prof_disp = VaultProfileAndConsentRepo(
+                            session, self._cipher, keys, clock=self._clock
+                        ).get_user_profile(user_id)
                         resolve_superseded_sibling_threads_on_outbound(
                             session,
                             self._cipher,
@@ -790,6 +797,12 @@ class OutboxTransmitterDispatcher:
                             replied_thread_id=thr.thread_id,
                             outbound_utc=effective_sent_utc,
                             recipient_handles=(*to_handles, *cc_handles),
+                            self_aliases=(
+                                prof_disp.self_aliases if prof_disp is not None else ()
+                            ),
+                            owned_domains=(
+                                prof_disp.owned_domains if prof_disp is not None else ()
+                            ),
                             clock=self._clock,
                         )
                 elif thr is not None and provider_sent_utc is not None:
@@ -953,6 +966,98 @@ def _strip_greeting_and_signoff_words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9.]+", body.lower())
 
 
+_FREEMAIL_DOMAINS: Final[frozenset[str]] = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "yahoo.co.in",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "icloud.com",
+        "proton.me",
+        "protonmail.com",
+    }
+)
+
+
+def _normalize_corp_domains(owned_domains: Collection[str], self_set: set[str]) -> set[str]:
+    doms = {
+        d.strip().lower()
+        for d in owned_domains
+        if d.strip() and "." in d.strip() and " " not in d.strip()
+    }
+    for h in self_set:
+        if "@" in h:
+            hd = h.rsplit("@", 1)[1].lower()
+            if hd and hd not in _FREEMAIL_DOMAINS:
+                doms.add(hd)
+    return doms
+
+
+def _filter_external_stakeholders(
+    raw_handles: Collection[str],
+    self_set: set[str],
+    corp_doms: set[str],
+) -> set[str]:
+    out: set[str] = set()
+    for raw_h in raw_handles:
+        if not str(raw_h).strip():
+            continue
+        ch = canonicalize_handle(str(raw_h))
+        if not ch or ch in self_set or ch == "counterparty@example.com":
+            continue
+        if "@" in ch and ch.rsplit("@", 1)[1].lower() in corp_doms:
+            continue
+        out.add(ch)
+    return out
+
+
+def _extract_counterparty_identities(
+    session: Session,
+    contact_repo: ContactAndIdentityRepo,
+    inb_evs: Sequence[Any],
+    overlay_meta: Mapping[str, Any],
+    corp_doms: set[str],
+) -> tuple[set[str], set[str], set[str]]:
+    cids: set[str] = {
+        e.sender_contact_id for e in inb_evs if getattr(e, "sender_contact_id", None)
+    }
+    handles: set[str] = set()
+    raw_sh = str(overlay_meta.get("sender_handle") or "").strip()
+    if raw_sh and raw_sh != "counterparty@example.com":
+        ch_sh = canonicalize_handle(raw_sh)
+        if ch_sh:
+            handles.add(ch_sh)
+    for h_str in list(handles):
+        c_match = contact_repo.get_by_handle(h_str)
+        if c_match is not None:
+            cids.add(c_match.contact_id)
+    ext_org_hmacs: set[str] = set()
+    for cid in list(cids):
+        cm_obj = session.get(ContactModel, cid)
+        if cm_obj is None:
+            continue
+        c_dto = contact_repo._decode_contact(cm_obj)
+        if c_dto.primary_handle:
+            ch_p = canonicalize_handle(c_dto.primary_handle)
+            if ch_p:
+                handles.add(ch_p)
+                if "@" in ch_p:
+                    p_dom = ch_p.rsplit("@", 1)[1].lower()
+                    if (
+                        p_dom
+                        and p_dom not in _FREEMAIL_DOMAINS
+                        and p_dom not in corp_doms
+                        and cm_obj.org_domain_hmac
+                    ):
+                        ext_org_hmacs.add(cm_obj.org_domain_hmac)
+        elif cm_obj.org_domain_hmac:
+            ext_org_hmacs.add(cm_obj.org_domain_hmac)
+    return cids, handles, ext_org_hmacs
+
+
 def resolve_superseded_sibling_threads_on_outbound(
     session: Session,
     cipher: VaultCipherPort,
@@ -962,14 +1067,15 @@ def resolve_superseded_sibling_threads_on_outbound(
     outbound_utc: datetime,
     recipient_handles: Sequence[str] = (),
     self_aliases: Collection[str] = (),
+    owned_domains: Collection[str] = (),
     clock: ClockPort | None = None,
 ) -> list[str]:
     """Transition older open same-situation, same-counterparty EMAIL siblings via `CONFIRMED_OFF_THREAD`.
 
     Enforces 4 strict guards so distinct threads are never hidden:
     1. Identical non-null `situation_id` (already faceted by `(Project, Slot Facet)`).
-    2. Same inbound counterparty (`sender_contact_id` or `sender_handle` covered by `replied_thread_id`).
-    3. `latest_inbound_utc <= outbound_utc`.
+    2. Same inbound counterparty/client org (`sender_contact_id`, corporate `org_domain_hmac`, or `sender_handle`).
+    3. `latest_inbound_utc <= latest_rep_inb` and `<= outbound_utc`.
     4. Zero uncovered facets, zero attachments on sibling, zero broader external `CC` recipients, and zero holds/chases.
     """
     clk = clock if clock is not None else SystemUtcClock()
@@ -985,19 +1091,16 @@ def resolve_superseded_sibling_threads_on_outbound(
         return []
 
     self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+    corp_doms = _normalize_corp_domains(owned_domains, self_set)
     rep_evs = thr_repo.list_thread_events(rep_thr.thread_id)
-    rep_cids: set[str] = {
-        e.sender_contact_id
-        for e in rep_evs
-        if e.direction == EventDirection.INBOUND and e.sender_contact_id
-    }
-    covered_handles: set[str] = {
+    rep_inb_evs = [e for e in rep_evs if e.direction == EventDirection.INBOUND]
+    rep_out_evs = [e for e in rep_evs if e.direction == EventDirection.OUTBOUND]
+    rep_cids, rep_inb_handles, rep_orgs = _extract_counterparty_identities(
+        session, contact_repo, rep_inb_evs, rep_thr.overlay_meta, corp_doms
+    )
+    covered_handles: set[str] = set(rep_inb_handles) | {
         canonicalize_handle(h) for h in recipient_handles if str(h).strip()
     }
-    for ov_k in ("sender_handle",):
-        ov_v = str(rep_thr.overlay_meta.get(ov_k) or "").strip()
-        if ov_v and ov_v != "counterparty@example.com":
-            covered_handles.add(canonicalize_handle(ov_v))
     for ov_list_k in ("to_handles", "cc_handles"):
         raw_l = rep_thr.overlay_meta.get(ov_list_k)
         if isinstance(raw_l, list):
@@ -1009,15 +1112,15 @@ def resolve_superseded_sibling_threads_on_outbound(
         c_match = contact_repo.get_by_handle(h_str)
         if c_match is not None:
             rep_cids.add(c_match.contact_id)
-    for cid in list(rep_cids):
-        cm_obj = session.get(ContactModel, cid)
-        if cm_obj is not None:
-            c_dto = contact_repo._decode_contact(cm_obj)
-            if c_dto.primary_handle:
-                covered_handles.add(canonicalize_handle(c_dto.primary_handle))
+            cm_h = session.get(ContactModel, c_match.contact_id)
+            if cm_h is not None and cm_h.org_domain_hmac and "@" in h_str:
+                h_dom = h_str.rsplit("@", 1)[1].lower()
+                if h_dom not in _FREEMAIL_DOMAINS and h_dom not in corp_doms:
+                    rep_orgs.add(cm_h.org_domain_hmac)
+    covered_ext_stakeholders = _filter_external_stakeholders(
+        covered_handles, self_set, corp_doms
+    )
 
-    rep_inb_evs = [e for e in rep_evs if e.direction == EventDirection.INBOUND]
-    rep_out_evs = [e for e in rep_evs if e.direction == EventDirection.OUTBOUND]
     latest_rep_inb = (
         max(e.occurred_at_utc for e in rep_inb_evs) if rep_inb_evs else outbound_utc
     )
@@ -1044,8 +1147,9 @@ def resolve_superseded_sibling_threads_on_outbound(
         if sib_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
             continue
         sib_thr = thr_repo._decode_thread(sib_row)
-        # Guard 4: Active holds / chases
-        if sib_thr.pre_t0_bucket is not None or sib_thr.workflow_state in {
+        # Guard 4: Active holds / chases (unreleased PENDING_BOOTSTRAP_GATE only, NOT historical pre_t0_bucket provenance)
+        if sib_thr.workflow_state in {
+            ThreadWorkflowState.PENDING_BOOTSTRAP_GATE,
             ThreadWorkflowState.PENDING_CONTACT_DISAMBIGUATION,
             ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
         }:
@@ -1071,10 +1175,15 @@ def resolve_superseded_sibling_threads_on_outbound(
         if not sib_inb_evs:
             continue
 
-        # Guard 1: Same counterparty
-        sib_cids = {e.sender_contact_id for e in sib_inb_evs if e.sender_contact_id}
-        sib_sh = canonicalize_handle(str(sib_thr.overlay_meta.get("sender_handle") or ""))
-        same_cp = bool(sib_cids & rep_cids) or (bool(sib_sh) and sib_sh in covered_handles)
+        # Guard 1: Same counterparty or external corporate client org
+        sib_cids, sib_handles, sib_orgs = _extract_counterparty_identities(
+            session, contact_repo, sib_inb_evs, sib_thr.overlay_meta, corp_doms
+        )
+        same_cp = (
+            bool(sib_cids & rep_cids)
+            or bool(sib_handles & covered_handles)
+            or bool(sib_orgs & rep_orgs)
+        )
         if not same_cp:
             continue
 
@@ -1097,7 +1206,7 @@ def resolve_superseded_sibling_threads_on_outbound(
         if has_sib_att:
             continue
 
-        # Guard 3b: Zero uncovered topic facets, objection cues, or unaddressed numeric/version parameters
+        # Guard 3b: Zero uncovered topic facets or objection cues; allow >24h newer answered thread to supersede older <=1-ask parameter
         sib_inb_txt = " ".join(e.normalized_text for e in sib_inb_evs)
         low_sib_inb = sib_inb_txt.lower()
         if any(
@@ -1105,8 +1214,18 @@ def resolve_superseded_sibling_threads_on_outbound(
             for obj_cue in ("thought we", "actually", "disagree", "incorrect", "wrong")
         ):
             continue
+        sib_questions = extract_decimal_safe_questions(sib_inb_txt)
+        is_strictly_older_single_ask = (
+            latest_rep_inb >= latest_sib_inb + timedelta(hours=24)
+            and len(sib_questions) <= 1
+        )
         sib_nums = set(_NUDGE_NUM_TOKEN_RE.findall(low_sib_inb))
-        if sib_nums and rep_covered_nums and not (sib_nums <= rep_covered_nums):
+        if (
+            not is_strictly_older_single_ask
+            and sib_nums
+            and rep_covered_nums
+            and not (sib_nums <= rep_covered_nums)
+        ):
             continue
         sib_facets = set(extract_topic_slot_facets(sib_thr.subject, sib_inb_txt)) - {
             "general_alignment"
@@ -1114,14 +1233,17 @@ def resolve_superseded_sibling_threads_on_outbound(
         if rep_facets and sib_facets and not (sib_facets <= rep_facets):
             continue
 
-        # Guard 3c: Zero extra CC stakeholders on sibling thread missing from replied thread
+        # Guard 3c: Zero extra EXTERNAL CC stakeholders on sibling thread missing from replied thread
         raw_sib_cc = sib_thr.overlay_meta.get("cc_handles")
-        sib_cc = (
-            {canonicalize_handle(str(x)) for x in raw_sib_cc if str(x).strip()} - self_set
+        sib_ext_cc = (
+            _filter_external_stakeholders(raw_sib_cc, self_set, corp_doms)
             if isinstance(raw_sib_cc, list)
             else set()
         )
-        if sib_cc and not (sib_cc <= (covered_handles - self_set)):
+        allowed_ext = covered_ext_stakeholders | _filter_external_stakeholders(
+            sib_handles, self_set, corp_doms
+        )
+        if sib_ext_cc and not (sib_ext_cc <= allowed_ext):
             continue
 
         # Apply PROC-D09 `CONFIRMED_OFF_THREAD -> RESOLVED` (`BRIEFING_WAITING`)
@@ -1139,7 +1261,9 @@ def resolve_superseded_sibling_threads_on_outbound(
         thr_repo.update_thread_overlay_meta(
             sib_thr.thread_id,
             {"resolved_by_sibling_thread_id": rep_thr.thread_id},
+            now_utc=latest_sib_inb,
         )
+        sib_row.updated_at_utc = format_utc_iso(latest_sib_inb)
         for cmt in cmt_repo.list_commitments_by_filter(thread_id=sib_thr.thread_id):
             if (
                 cmt.direction.value == "OWED_BY_ME"
@@ -1160,19 +1284,23 @@ def consolidate_duplicate_unanswered_nudges(
     keys: UnlockedVaultKeys,
     *,
     self_aliases: Collection[str] = (),
+    owned_domains: Collection[str] = (),
     clock: ClockPort | None = None,
 ) -> list[str]:
-    """Fold older pure-duplicate unanswered EMAIL nudges in `ACTION_QUEUE` to `BRIEFING_WAITING`.
+    """Fold older duplicate or chronologically-superseded unanswered EMAIL asks in `ACTION_QUEUE` to `RESOLVED`.
 
-    Keeps the newest thread in `ACTION_QUEUE` and moves an older thread ONLY when both share:
-    - identical non-null `situation_id` and identical sender (`sender_contact_id` or `sender_handle`),
-    - `0` attachments, `0` extra CC recipients, and `0` active holds/chases on the older thread, AND
-    - high core-word overlap (`>= 0.70`, e.g. repeat nudge) OR a short `<= 25`-word single-parameter ask
-      whose explicit numeric/version tokens are identical to the newer thread.
+    Keeps the newest thread in `ACTION_QUEUE` and folds an older thread ONLY when both share:
+    - identical non-null `situation_id` and identical counterparty / corporate client org,
+    - `0` attachments, `0` uncovered external CC recipients, and `0` active holds/chases/in-flight sends on the older thread, AND
+    - near-verbatim overlap (`>= 0.70`), short same-parameter nudge, OR chronological parameter-progression supersession
+      (`newest_ts >= old_ts + 12h`, `<= 1` question in older ask, `0` dispute cues, `old_facets <= newest_facets`).
     """
     clk = clock if clock is not None else SystemUtcClock()
     thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    contact_repo = ContactAndIdentityRepo(session, cipher, keys, clock=clk)
+    cmt_repo = CommitmentAndOccasionRepo(session, cipher, keys, clock=clk)
     self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+    corp_doms = _normalize_corp_domains(owned_domains, self_set)
 
     action_rows = session.scalars(
         select(ThreadModel).where(
@@ -1182,7 +1310,7 @@ def consolidate_duplicate_unanswered_nudges(
         )
     ).all()
 
-    grouped: dict[tuple[str, str], list[tuple[ThreadModel, Any, list[Any], datetime]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[ThreadModel, Any, list[Any], datetime, set[str]]]] = {}
     for row in action_rows:
         if row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
             continue
@@ -1191,7 +1319,8 @@ def consolidate_duplicate_unanswered_nudges(
         if sit_m is not None and sit_m.status in _HOLD_SITUATION_VALUES:
             continue
         t_dto = thr_repo._decode_thread(row)
-        if t_dto.pre_t0_bucket is not None or t_dto.workflow_state in {
+        if t_dto.workflow_state in {
+            ThreadWorkflowState.PENDING_BOOTSTRAP_GATE,
             ThreadWorkflowState.PENDING_CONTACT_DISAMBIGUATION,
             ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
         }:
@@ -1200,14 +1329,20 @@ def consolidate_duplicate_unanswered_nudges(
         inb = [e for e in evs if e.direction == EventDirection.INBOUND]
         if not inb or evs[-1].direction == EventDirection.OUTBOUND:
             continue
-        sender_key = inb[-1].sender_contact_id or canonicalize_handle(
-            str(t_dto.overlay_meta.get("sender_handle") or "")
+        t_cids, t_handles, t_orgs = _extract_counterparty_identities(
+            session, contact_repo, inb, t_dto.overlay_meta, corp_doms
         )
-        if not sender_key:
+        if t_orgs:
+            sender_key = f"org:{sorted(t_orgs)[0]}"
+        elif t_cids:
+            sender_key = f"cid:{sorted(t_cids)[0]}"
+        elif t_handles:
+            sender_key = f"h:{sorted(t_handles)[0]}"
+        else:
             continue
         latest_ts = max(e.occurred_at_utc for e in inb)
         grouped.setdefault((row.situation_id, sender_key), []).append(
-            (row, t_dto, evs, latest_ts)
+            (row, t_dto, evs, latest_ts, t_handles)
         )
 
     folded_ids: list[str] = []
@@ -1215,7 +1350,7 @@ def consolidate_duplicate_unanswered_nudges(
         if len(items) < 2:
             continue
         items.sort(key=lambda x: (x[3], x[0].thread_id))
-        newest_row, newest_dto, newest_evs, _ = items[-1]
+        newest_row, newest_dto, newest_evs, newest_ts, newest_handles = items[-1]
         newest_inb_txt = " ".join(
             e.normalized_text for e in newest_evs if e.direction == EventDirection.INBOUND
         )
@@ -1225,20 +1360,39 @@ def consolidate_duplicate_unanswered_nudges(
             "general_alignment"
         }
         raw_new_cc = newest_dto.overlay_meta.get("cc_handles")
-        new_cc = (
-            {canonicalize_handle(str(x)) for x in raw_new_cc if str(x).strip()} - self_set
+        new_ext_cc = (
+            _filter_external_stakeholders(raw_new_cc, self_set, corp_doms)
             if isinstance(raw_new_cc, list)
             else set()
         )
         raw_new_to = newest_dto.overlay_meta.get("to_handles")
-        new_to = (
-            {canonicalize_handle(str(x)) for x in raw_new_to if str(x).strip()} - self_set
+        new_ext_to = (
+            _filter_external_stakeholders(raw_new_to, self_set, corp_doms)
             if isinstance(raw_new_to, list)
             else set()
         )
-        new_cov = new_cc | new_to
+        new_ext_cov = (
+            new_ext_cc
+            | new_ext_to
+            | _filter_external_stakeholders(newest_handles, self_set, corp_doms)
+        )
 
-        for old_row, old_dto, old_evs, _ in items[:-1]:
+        for old_row, old_dto, old_evs, old_ts, old_handles in items[:-1]:
+            inflight_draft = session.scalar(
+                select(StagedDraftModel.draft_id)
+                .where(
+                    StagedDraftModel.thread_id == old_dto.thread_id,
+                    StagedDraftModel.status.in_(
+                        [
+                            DraftStatus.UNDO_HOLD.value,
+                            DraftStatus.QUEUED_OUTBOX.value,
+                        ]
+                    ),
+                )
+                .limit(1)
+            )
+            if inflight_draft is not None:
+                continue
             open_chase = session.scalar(
                 select(StaffChaseModel.chase_id)
                 .where(
@@ -1265,12 +1419,15 @@ def consolidate_duplicate_unanswered_nudges(
             if has_att:
                 continue
             raw_old_cc = old_dto.overlay_meta.get("cc_handles")
-            old_cc = (
-                {canonicalize_handle(str(x)) for x in raw_old_cc if str(x).strip()} - self_set
+            old_ext_cc = (
+                _filter_external_stakeholders(raw_old_cc, self_set, corp_doms)
                 if isinstance(raw_old_cc, list)
                 else set()
             )
-            if old_cc and not (old_cc <= new_cov):
+            allowed_old_ext = new_ext_cov | _filter_external_stakeholders(
+                old_handles, self_set, corp_doms
+            )
+            if old_ext_cc and not (old_ext_cc <= allowed_old_ext):
                 continue
 
             old_inb_txt = " ".join(
@@ -1296,7 +1453,22 @@ def consolidate_duplicate_unanswered_nudges(
                 and bool(old_facets)
                 and old_facets == newest_facets
             )
-            if not (is_near_verbatim or is_short_same_param_nudge):
+            old_questions = extract_decimal_safe_questions(old_inb_txt)
+            low_old_inb = old_inb_txt.lower()
+            is_chronological_same_facet_supersession = (
+                newest_ts >= old_ts + timedelta(hours=12)
+                and len(old_questions) <= 1
+                and not any(
+                    disp_cue in low_old_inb
+                    for disp_cue in ("disagree", "incorrect", "wrong", "unacceptable", "breach")
+                )
+                and (not old_facets or (bool(newest_facets) and old_facets <= newest_facets))
+            )
+            if not (
+                is_near_verbatim
+                or is_short_same_param_nudge
+                or is_chronological_same_facet_supersession
+            ):
                 continue
 
             fsm_res = advance_thread_workflow_state(
@@ -1313,7 +1485,17 @@ def consolidate_duplicate_unanswered_nudges(
             thr_repo.update_thread_overlay_meta(
                 old_dto.thread_id,
                 {"superseded_by_thread_id": newest_row.thread_id},
+                now_utc=old_ts,
             )
+            old_row.updated_at_utc = format_utc_iso(old_ts)
+            for cmt in cmt_repo.list_commitments_by_filter(thread_id=old_dto.thread_id):
+                if (
+                    cmt.direction.value == "OWED_BY_ME"
+                    and cmt.status.value in {"COMMITTED", "REQUESTED", "PARTIAL_OPEN"}
+                ):
+                    cmt_repo.upsert_commitment(
+                        fulfill_commitment_cross_channel(cmt, channel=ResolutionChannelTag.EMAIL)
+                    )
             folded_ids.append(old_dto.thread_id)
 
     session.flush()
