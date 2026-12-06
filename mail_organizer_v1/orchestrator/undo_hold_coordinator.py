@@ -1214,10 +1214,13 @@ def resolve_superseded_sibling_threads_on_outbound(
             for obj_cue in ("thought we", "actually", "disagree", "incorrect", "wrong")
         ):
             continue
-        sib_questions = extract_decimal_safe_questions(sib_inb_txt)
+        sib_max_q_per_msg = max(
+            (len(extract_decimal_safe_questions(e.normalized_text)) for e in sib_inb_evs),
+            default=0,
+        )
         is_strictly_older_single_ask = (
             latest_rep_inb >= latest_sib_inb + timedelta(hours=24)
-            and len(sib_questions) <= 1
+            and sib_max_q_per_msg <= 1
         )
         sib_nums = set(_NUDGE_NUM_TOKEN_RE.findall(low_sib_inb))
         if (
@@ -1430,9 +1433,8 @@ def consolidate_duplicate_unanswered_nudges(
             if old_ext_cc and not (old_ext_cc <= allowed_old_ext):
                 continue
 
-            old_inb_txt = " ".join(
-                e.normalized_text for e in old_evs if e.direction == EventDirection.INBOUND
-            )
+            old_inb_evs = [e for e in old_evs if e.direction == EventDirection.INBOUND]
+            old_inb_txt = " ".join(e.normalized_text for e in old_inb_evs)
             old_facets = set(extract_topic_slot_facets(old_dto.subject, old_inb_txt)) - {
                 "general_alignment"
             }
@@ -1453,11 +1455,14 @@ def consolidate_duplicate_unanswered_nudges(
                 and bool(old_facets)
                 and old_facets == newest_facets
             )
-            old_questions = extract_decimal_safe_questions(old_inb_txt)
+            old_max_q_per_msg = max(
+                (len(extract_decimal_safe_questions(e.normalized_text)) for e in old_inb_evs),
+                default=0,
+            )
             low_old_inb = old_inb_txt.lower()
             is_chronological_same_facet_supersession = (
                 newest_ts >= old_ts + timedelta(hours=12)
-                and len(old_questions) <= 1
+                and old_max_q_per_msg <= 1
                 and not any(
                     disp_cue in low_old_inb
                     for disp_cue in ("disagree", "incorrect", "wrong", "unacceptable", "breach")

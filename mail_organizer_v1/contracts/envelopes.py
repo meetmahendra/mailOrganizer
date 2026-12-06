@@ -677,11 +677,11 @@ FACET_LABELS: dict[str, str] = {
 
 
 _FACET_PARAM_SOW_RE: re.Pattern[str] = re.compile(
-    r"(?:\bv\d+(?:\.\d+)+\b|\bsow\b|\bstatement\s+of\s+work\b|\bclause\s+\d|\bredline\b)",
+    r"(?:\bv\d+(?:\.\d+)+\b|\bclause\s+\d|\bredline\b)",
     re.IGNORECASE,
 )
 _FACET_PARAM_HOURS_RE: re.Pattern[str] = re.compile(
-    r"(?:\b(?:\d+(?:\.\d+)?|hundred|fifty|twenty|thirty|forty|sixty|seventy|eighty|ninety)\s*(?:hours?|hrs?)\b|\btimesheet\b)",
+    r"\b(?:\d+(?:\.\d+)?|hundred|fifty|twenty|thirty|forty|sixty|seventy|eighty|ninety)\s*(?:hours?|hrs?)\b",
     re.IGNORECASE,
 )
 _FACET_PARAM_DELAY_RE: re.Pattern[str] = re.compile(
