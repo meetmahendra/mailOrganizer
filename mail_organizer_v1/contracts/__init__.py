@@ -143,6 +143,7 @@ from mail_organizer_v1.contracts.envelopes import (
     is_automated_system_notice_text,
     is_trivial_chat_ack_noise,
     slot_matches_facets,
+    transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
     ERROR_CODE_HTTP_STATUS_MAP,
@@ -361,6 +362,7 @@ __all__ = [
     "has_explicit_parameter_token",
     "format_faceted_situation_title",
     "slot_matches_facets",
+    "transcript_has_facet_parameter",
     "is_automated_system_notice_text",
     "is_trivial_chat_ack_noise",
     # Ports

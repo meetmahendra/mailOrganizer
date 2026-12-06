@@ -169,10 +169,13 @@ class Sys2SituationStanceSchema(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     matched_situation_id: str | None = None
+    subtopic_label: str | None = None
     mutation_type: SituationMutationType
     epistemic_mode: EpistemicMode
     extracted_facts: tuple[ExtractedFactAtom, ...] = ()
     extracted_commitments: tuple[ExtractedCommitmentAtom, ...] = ()
+    relevant_evidence_ids: tuple[str, ...] = ()
+    relevant_atom_ids: tuple[str, ...] = ()
     occasion_candidate: OccasionCandidate | None = None
 
 
@@ -320,9 +323,17 @@ class SchemaPromptAdapter:
         schema_rules = ""
         if schema_cls.__name__ == "Sys2SituationStanceSchema":
             schema_rules = (
-                " STRICT RULE: Populate `extracted_facts` ONLY from declarative factual statements or concrete offers "
-                "asserted by the speaker. NEVER extract interrogative questions (`?`, 'is X going to stretch to...', "
-                "'are we still at...', 'can you confirm if...') as `extracted_facts`—questions belong in `sender_asks`, NOT facts."
+                " STRICT RULES: (1) Populate `extracted_facts` ONLY from declarative factual statements or concrete offers "
+                "asserted by the speaker—NEVER extract interrogative questions (`?`, 'is X going to stretch to...', "
+                "'are we still at...') as facts. "
+                "(2) If `CandidateProjectSituations` are listed, set `matched_situation_id` to the exact `id` matching the "
+                "PRIMARY ask/topic of `Subject` + `AuthoredBody` (ignore passing framing like 'before we lock the schedule' "
+                "when the core question asks about hours/effort), or `null` with a concise 2-4 word `subtopic_label` if this "
+                "starts a distinct new sub-topic. "
+                "(3) Set `relevant_evidence_ids` ONLY to `[HIT id=...]` IDs in `RetrievedEvidenceHits` that directly bear on "
+                "this message's specific sub-topic/ask (exclude hits about other sub-topics), and set `relevant_atom_ids` "
+                "ONLY to `[ATOM id=...]` / `[CRITICAL id=...]` IDs in `ActiveFactsAndLoops` that directly answer or bear on "
+                "this message's specific sub-topic/ask."
             )
         elif schema_cls.__name__ in {"Sys2VoiceComposerSchema", "VoiceComposerLlmSchema"}:
             schema_rules = (
@@ -678,6 +689,50 @@ class DeterministicOfflineInferenceAdapter:
                     chosen = "PARTIAL_ACK"
                 elif "COMPLETE_ANSWER" in spec.choices:
                     chosen = "COMPLETE_ANSWER"
+            elif qid == "q7_situation_match":
+                subj_line = (text or "").splitlines()[0].lower() if text else ""
+                q_lines = " ".join(
+                    ln.lower() for ln in (text or "").splitlines() if "?" in ln
+                )
+                focus_words = set(re.findall(r"[a-z0-9]+", f"{subj_line} {q_lines}" or low_text))
+                best_sid = "NEW_SUBTOPIC" if "NEW_SUBTOPIC" in spec.choices else chosen
+                best_overlap = 0
+                for cand_k, cand_desc in spec.choices.items():
+                    if cand_k == "NEW_SUBTOPIC":
+                        continue
+                    sub_part = cand_desc.rsplit("—", 1)[-1].lower() if "—" in cand_desc else cand_desc.lower()
+                    desc_words = set(re.findall(r"[a-z0-9]+", sub_part)) - {
+                        "matches",
+                        "existing",
+                        "project",
+                        "sub",
+                        "topic",
+                        "situation",
+                    }
+                    # Synonym expansion for offline deterministic tests
+                    if {"effort", "hours", "billable"} & desc_words:
+                        desc_words |= {"hours", "hrs", "effort", "billable", "scoped"}
+                    if {"schedule", "delivery"} & desc_words:
+                        desc_words |= {"delay", "delayed", "days", "slip", "timeline", "schedule"}
+                    if {"sow", "contract", "terms"} & desc_words:
+                        desc_words |= {"sow", "version", "clause", "contractual", "v1", "v2", "v3"}
+                    ov = len(focus_words & desc_words)
+                    if ov > best_overlap:
+                        best_overlap = ov
+                        best_sid = cand_k
+                chosen = best_sid
+            elif qid == "q_sibling_status":
+                if any(
+                    cue in low_text
+                    for cue in ("thought we", "actually", "disagree", "wrong", "contradict", "objection")
+                ):
+                    chosen = "OPEN_OBJECTION_OR_NEW_ASK"
+                else:
+                    chosen = (
+                        "SUPERSEDED_BY_REPLY"
+                        if "SUPERSEDED_BY_REPLY" in spec.choices
+                        else chosen
+                    )
 
             answers[qid] = {
                 "selected_choice": chosen,
@@ -713,6 +768,10 @@ class DeterministicOfflineInferenceAdapter:
                 ),
             )
         if schema_cls is Sys2SituationStanceSchema:
+            cand_sit_matches = re.findall(
+                r'-\s*id=([^\s:]+):\s*"([^"]+)"', trusted_ctx or ""
+            )
+            matched_sid: str | None = cand_sit_matches[0][0] if len(cand_sit_matches) == 1 else None
             facts = (
                 (
                     ExtractedFactAtom(
@@ -725,13 +784,13 @@ class DeterministicOfflineInferenceAdapter:
                         evidence_quote_span=snippet,
                     ),
                 )
-                if clean_untrusted
+                if clean_untrusted and "?" not in clean_untrusted
                 else ()
             )
             return cast(
                 SchemaT,
                 Sys2SituationStanceSchema(
-                    matched_situation_id=None,
+                    matched_situation_id=matched_sid,
                     mutation_type=SituationMutationType.NEW_SITUATION,
                     epistemic_mode=(
                         EpistemicMode.QUESTION
@@ -740,6 +799,8 @@ class DeterministicOfflineInferenceAdapter:
                     ),
                     extracted_facts=facts,
                     extracted_commitments=(),
+                    relevant_evidence_ids=(),
+                    relevant_atom_ids=(),
                     occasion_candidate=None,
                 ),
             )

@@ -30,6 +30,7 @@ from mail_organizer_v1.cognition.jev_question_specs import (
     build_jev02_situation_mutation_specs,
     parse_jev01_triage_result,
     parse_jev02_situation_result,
+    parse_jev_situation_match,
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
     Sys2GapAndRedactorSchema,
@@ -100,6 +101,10 @@ class TriEngineRouteResult(BaseModel):
     sys2_situation: Sys2SituationStanceSchema | None = None
     sys2_gaps: Sys2GapAndRedactorSchema | None = None
     redacted_staff_asks: tuple[RedactedStaffAskSpec, ...] = ()
+    verified_matched_situation_id: str | None = None
+    verified_subtopic_label: str | None = None
+    verified_evidence_ids: tuple[str, ...] = ()
+    verified_atom_ids: tuple[str, ...] = ()
     ui_zone: UiZone
     workflow_state: ThreadWorkflowState
     urgency_tier: UrgencyTier
@@ -274,6 +279,7 @@ class TriEngineSandwichRouter:
         rrf_hits: Sequence[HybridSearchHit] = (),
         hit_dek_scopes: Mapping[str, DekScope] | None = None,
         sent_style_exemplars: Sequence[SentStyleExemplar] = (),
+        candidate_situations: Sequence[tuple[str, str]] = (),
         thread_sla_due_utc: datetime | None = None,
         existing_situation_corroborated: bool = False,
         sys2_budget_exhausted: bool = False,
@@ -320,7 +326,10 @@ class TriEngineSandwichRouter:
         clean_body = quote_res.authored_body_clean or env.body_text.strip()
 
         # ── Stage 1 / Engine 1: Fast Multi-Head Jev System-1 Lane ────────────────
-        specs = build_jev01_inbound_triage_specs(custom_action_labels)
+        specs = build_jev01_inbound_triage_specs(
+            custom_action_labels,
+            candidate_situations=candidate_situations,
+        )
         jev_ctx = (
             f"channel={env.channel.value}; tier={contact_tier.value}; "
             f"bcc={gate.is_bcc_recipient}; subject={env.subject[:120]}"
@@ -366,6 +375,10 @@ class TriEngineSandwichRouter:
             vip_deal_boost=vip_deal_boost,
             custom_label_mapping=custom_label_mapping,
         )
+        valid_cand_sids = tuple(s_id for s_id, _ in candidate_situations if s_id.strip())
+        jev_matched_sid, jev_is_new_subtopic, _ = parse_jev_situation_match(
+            raw_jev, valid_cand_sids
+        )
         eff_dek_scope = (
             DekScope.PERSONAL
             if gate.dek_scope == DekScope.PERSONAL
@@ -388,6 +401,7 @@ class TriEngineSandwichRouter:
             return TriEngineRouteResult(
                 header_gate=gate,
                 jev_triage=jev_result,
+                verified_matched_situation_id=jev_matched_sid,
                 ui_zone=ui_zone if ui_zone == UiZone.COLD_SCREENER else fsm_short.ui_zone,
                 workflow_state=fsm_short.next_state,
                 urgency_tier=jev_result.urgency_tier,
@@ -430,6 +444,7 @@ class TriEngineSandwichRouter:
                     header_gate=gate,
                     jev_triage=jev_result,
                     jev02_decision=jev02_decision,
+                    verified_matched_situation_id=jev_matched_sid,
                     ui_zone=ui_zone,
                     workflow_state=ThreadWorkflowState.NEEDS_DECISION,
                     urgency_tier=jev_result.urgency_tier,
@@ -464,6 +479,8 @@ class TriEngineSandwichRouter:
             rrf_hits=rrf_hits,
             hit_dek_scopes=hit_dek_scopes,
             sent_style_exemplars=sent_style_exemplars,
+            candidate_situations=candidate_situations,
+            max_rrf_hits=max(6, min(10, len(rrf_hits))),
         )
 
         # Budget exhaustion or SYS2 saturation immediately triggers System-2 Outage Survival Law
@@ -550,6 +567,27 @@ class TriEngineSandwichRouter:
             and not gate.spoof_warning
             and jev_result.tone_flag not in {"HOSTILE", "BEREAVEMENT"}
         )
+        valid_hit_set = set(packed.packed_rrf_hit_ids)
+        valid_atom_set = {a.atom_id for a in active_atoms}
+        clamped_ev_ids = tuple(
+            dict.fromkeys(eid for eid in sit_res.relevant_evidence_ids if eid in valid_hit_set)
+        )
+        clamped_atom_ids = tuple(
+            dict.fromkeys(aid for aid in sit_res.relevant_atom_ids if aid in valid_atom_set)
+        )
+        eff_matched_sid: str | None = None
+        if sit_res.matched_situation_id and (
+            not valid_cand_sids or sit_res.matched_situation_id in valid_cand_sids
+        ):
+            eff_matched_sid = sit_res.matched_situation_id
+        elif not jev_is_new_subtopic and jev_matched_sid is not None:
+            eff_matched_sid = jev_matched_sid
+        clean_subtopic = (
+            " ".join(sit_res.subtopic_label.split())[:64]
+            if sit_res.subtopic_label and sit_res.subtopic_label.strip()
+            else None
+        )
+
         return TriEngineRouteResult(
             header_gate=gate,
             jev_triage=jev_result,
@@ -558,6 +596,10 @@ class TriEngineSandwichRouter:
             sys2_situation=sit_res,
             sys2_gaps=gap_res,
             redacted_staff_asks=tuple(built_staff_asks),
+            verified_matched_situation_id=eff_matched_sid,
+            verified_subtopic_label=clean_subtopic,
+            verified_evidence_ids=clamped_ev_ids,
+            verified_atom_ids=clamped_atom_ids,
             ui_zone=ui_zone if ui_zone == UiZone.COLD_SCREENER else fsm_res.ui_zone,
             workflow_state=fsm_res.next_state,
             urgency_tier=jev_result.urgency_tier,

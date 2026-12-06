@@ -177,7 +177,9 @@ def pack_hierarchical_context(
     rrf_hits: Sequence[HybridSearchHit] = (),
     hit_dek_scopes: Mapping[str, DekScope] | None = None,
     sent_style_exemplars: Sequence[SentStyleExemplar] = (),
+    candidate_situations: Sequence[tuple[str, str]] = (),
     schema_instructions: str = "",
+    max_rrf_hits: int = MAX_RRF_HITS,
     max_total_tokens: int = MAX_TOTAL_CONTEXT_TOKENS,
 ) -> PackedPromptContext:
     """Pack prompt into `<owner_trusted_context>` and `<untrusted_external_data>` within `< 6,000t`.
@@ -216,6 +218,12 @@ def pack_hierarchical_context(
         if is_bcc_recipient or bcc_handles
         else "STANDARD_VISIBLE_RECIPIENTS"
     )
+    cand_sit_lines: list[str] = []
+    for c_sid, c_title in candidate_situations[:10]:
+        if c_sid.strip() and c_title.strip():
+            cand_sit_lines.append(
+                f'- id={sanitize_xml_boundary_tags(c_sid.strip())}: "{sanitize_xml_boundary_tags(c_title.strip()[:120])}"'
+            )
     owner_block_raw = "\n".join(
         filter(
             None,
@@ -226,6 +234,7 @@ def pack_hierarchical_context(
                 f"ConfidentialityPolicy: {bcc_policy_note}",
                 f"SchemaDirective: {sanitize_xml_boundary_tags(schema_instructions)}" if schema_instructions else "",
                 ("SpeakerBadges:\n" + "\n".join(badge_lines)) if badge_lines else "",
+                ("CandidateProjectSituations:\n" + "\n".join(cand_sit_lines)) if cand_sit_lines else "",
             ],
         )
     )
@@ -259,7 +268,7 @@ def pack_hierarchical_context(
         redacted_bcc_acc.extend(bcc_hits)
         cnt_part = f" [CNT={sanitize_xml_boundary_tags(crit.cnt_baseline_value)} -> REV={sanitize_xml_boundary_tags(crit.rev_current_value)}]" if crit.cnt_baseline_value else f" [REV={sanitize_xml_boundary_tags(crit.rev_current_value)}]"
         atom_lines.append(
-            f"[CRITICAL:{crit.polarity.value}:{crit.epistemic_status.value}] {clean_cit}{cnt_part}"
+            f"[CRITICAL id={crit.atom_id} {crit.polarity.value}:{crit.epistemic_status.value}] {clean_cit}{cnt_part}"
         )
         retained_critical_ids.append(crit.atom_id)
 
@@ -288,7 +297,7 @@ def pack_hierarchical_context(
             is_bcc_recipient,
         )
         redacted_bcc_acc.extend(bcc_hits)
-        atom_lines.append(f"[ATOM:{reg_atom.epistemic_status.value}] {clean_cit}")
+        atom_lines.append(f"[ATOM id={reg_atom.atom_id} {reg_atom.epistemic_status.value}] {clean_cit}")
 
     # Critical atoms always placed first so truncation never drops them before non-critical items
     critical_prefix = "\n".join(atom_lines[: len(retained_critical_ids)])
@@ -366,7 +375,7 @@ def pack_hierarchical_context(
             if h_scope == DekScope.PERSONAL and not permit_personal:
                 excluded_personal += 1
                 continue
-        if len(packed_hit_ids) >= MAX_RRF_HITS:
+        if len(packed_hit_ids) >= max(1, max_rrf_hits):
             break
         stale_flags: list[str] = []
         if hit.is_stale_volatile:
@@ -383,7 +392,7 @@ def pack_hierarchical_context(
         redacted_bcc_acc.extend(bcc_ht)
         redacted_bcc_acc.extend(bcc_hs)
         hit_lines.append(
-            f"[{hit.evidence_tier.value} rrf={hit.rrf_score:.4f}{flag_str}] {clean_h_title}: {clean_h_snip}"
+            f"[HIT id={hit.item_id} {hit.evidence_tier.value} rrf={hit.rrf_score:.4f}{flag_str}] {clean_h_title}: {clean_h_snip}"
         )
         packed_hit_ids.append(hit.item_id)
     rrf_section = truncate_to_token_budget("\n".join(hit_lines), b_rrf)

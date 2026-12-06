@@ -110,9 +110,11 @@ from mail_organizer_v1.contracts.envelopes import (
     TelemetryCountersDto,
     VoiceGistPill,
     canonicalize_slot_family_within_situation,
+    FACET_LABELS,
     extract_decimal_safe_questions,
     extract_topic_slot_facets,
     format_faceted_situation_title,
+    format_trusted_atoms_xml,
 )
 from mail_organizer_v1.contracts.errors import ConnectorCircuitOpenError
 from mail_organizer_v1.contracts.ports import (
@@ -1836,6 +1838,7 @@ class AsyncEnrichmentWorker:
         existing_thread_id: str | None = None
         existing_situation_id: str | None = None
         existing_project_id: str | None = None
+        candidate_situations: list[tuple[str, str]] = []
         prior_wf_state = ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
         is_domain_sweep = False
         sender_hmac = ""
@@ -2028,6 +2031,7 @@ class AsyncEnrichmentWorker:
                     ram_index=getattr(id_handle, "ram_index", None),
                     query_embedding=persisted_dense_vec,
                     self_aliases=self_aliases,
+                    use_pinned_overlay=False,
                     clock=self._clock,
                     now_utc=now_utc,
                 )
@@ -2051,6 +2055,41 @@ class AsyncEnrichmentWorker:
                         fwd_matched_situation_id = p_ev.situation_id
                         existing_atoms = a_repo.list_situation_hot_atoms(p_ev.situation_id)
                         break
+
+            # Discover open project Situations for dynamic JEV `q7_situation_match` & SYS2 candidate matching
+            from mail_organizer_v1.storage.vault_models import (
+                ProjectModel as _CandProjModel,
+                SituationModel as _CandSitModel,
+            )
+
+            id_p_repo = ProjectAndSituationRepo(
+                id_sess, self._cipher, id_keys, clock=self._clock
+            )
+            if existing_project_id is None and env.subject:
+                subj_init_toks = frozenset(self._extract_initiative_tokens(env.subject))
+                if len(subj_init_toks) >= 2:
+                    for p_row_c in id_sess.scalars(select(_CandProjModel)).all():
+                        if (
+                            p_row_c.dek_scope == DekScope.PERSONAL.value
+                            and id_keys.dek_personal is None
+                        ):
+                            continue
+                        p_dto_c = id_p_repo._decode_project(p_row_c)
+                        p_toks = frozenset(self._extract_initiative_tokens(p_dto_c.project_name))
+                        if len(subj_init_toks & p_toks) >= 2:
+                            existing_project_id = p_dto_c.project_id
+                            break
+            if existing_project_id is not None:
+                for cs_row in id_sess.scalars(
+                    select(_CandSitModel)
+                    .where(_CandSitModel.project_id == existing_project_id)
+                    .order_by(_CandSitModel.last_activity_utc.desc())
+                ).all():
+                    cs_rec = id_p_repo.get_situation(cs_row.situation_id)
+                    if cs_rec is not None:
+                        candidate_situations.append(
+                            (cs_rec.situation_id, cs_rec.canonical_title)
+                        )
 
         eff_tier = (
             contact_rec.relationship_tier
@@ -2160,6 +2199,7 @@ class AsyncEnrichmentWorker:
             active_atoms=existing_atoms,
             open_commitments=open_commitments,
             rrf_hits=rrf_hits,
+            candidate_situations=candidate_situations,
             existing_situation_corroborated=(
                 existing_situation_id is not None
                 and not allow_resynthesize_existing
@@ -2255,8 +2295,13 @@ class AsyncEnrichmentWorker:
             derived_sit_status = SituationStatus.ACTIVE
 
         matched_sit_candidate = (
-            (route_res.sys2_situation.matched_situation_id if route_res.sys2_situation else None)
-            or existing_situation_id
+            route_res.verified_matched_situation_id
+            or (route_res.sys2_situation.matched_situation_id if route_res.sys2_situation else None)
+            or (
+                None
+                if (route_res.verified_subtopic_label and existing_project_id)
+                else existing_situation_id
+            )
             or fwd_matched_situation_id
         )
 
@@ -2835,14 +2880,29 @@ class AsyncEnrichmentWorker:
                                 )
                             )
             else:
+                new_sit_title = env.subject or "Omnichannel Thread"
+                if existing_project_id and route_res.verified_subtopic_label:
+                    parent_proj = proj_repo.get_project(existing_project_id)
+                    if parent_proj is not None:
+                        new_sit_title = (
+                            f"{parent_proj.project_name} — {route_res.verified_subtopic_label}"
+                        )
                 sit_rec = proj_repo.create_or_update_situation(
-                    canonical_title=env.subject or "Omnichannel Thread",
+                    canonical_title=new_sit_title,
                     dek_scope=eff_dek_scope,
                     status=sit_status,
                     project_id=existing_project_id,
-                    anchor_entities=(sender_canon,) if sender_canon else (),
+                    anchor_entities=(
+                        (route_res.verified_subtopic_label,)
+                        if route_res.verified_subtopic_label
+                        else ((sender_canon,) if sender_canon else ())
+                    ),
                     sources_badge=(env.channel.value,),
-                    situation_id=existing_situation_id,
+                    situation_id=(
+                        None
+                        if (route_res.verified_subtopic_label and existing_project_id)
+                        else existing_situation_id
+                    ),
                     last_activity_utc=env.occurred_at_utc,
                 )
 
@@ -3341,10 +3401,39 @@ class AsyncEnrichmentWorker:
             if route_res.sys2_gaps is not None
             else ()
         )
-        packed_ctx_xml = (
+        base_packed_ctx_xml = (
             route_res.packed_context.trusted_ctx_xml
             if route_res.packed_context is not None
             else ""
+        )
+        draft_grounding_atoms = tuple(
+            a
+            for a in all_sit_atoms
+            if a.valid_until_utc is None
+            and (
+                not route_res.verified_atom_ids
+                or a.atom_id in set(route_res.verified_atom_ids)
+                or a.source_event_id == ev_rec.event_id
+            )
+        )
+        if not draft_grounding_atoms:
+            draft_grounding_atoms = tuple(
+                a for a in all_sit_atoms if a.valid_until_utc is None
+            )
+        packed_ctx_xml = (
+            format_trusted_atoms_xml(
+                draft_grounding_atoms,
+                external_recipient=eff_tier
+                in {
+                    RelationshipTier.CLIENT,
+                    RelationshipTier.VIP,
+                    RelationshipTier.VENDOR,
+                    RelationshipTier.OFFICIAL,
+                    RelationshipTier.UNSCREENED,
+                },
+            )
+            if route_res.verified_atom_ids and draft_grounding_atoms
+            else base_packed_ctx_xml
         )
         if (
             not route_res.header_gate.bypass_llm
@@ -3474,9 +3563,7 @@ class AsyncEnrichmentWorker:
                     explicit_covered_ask_indices=covered_indices_out or None,
                     recipient_tier=eff_tier,
                     target_dek_scope=eff_dek_scope,
-                    active_atoms=tuple(
-                        a for a in all_sit_atoms if a.valid_until_utc is None
-                    ),
+                    active_atoms=draft_grounding_atoms,
                     source_grounding_texts=(authored_clean, env.subject, *resolved_vault_answers),
                     owned_domains=owned_domains,
                     cloud_drive_port=self._cloud_drive_port,
@@ -3541,8 +3628,24 @@ class AsyncEnrichmentWorker:
                 "tone_flag": tone_flag,
                 "event_occurred_at_utc": env.occurred_at_utc.isoformat(),
                 **(
-                    {"sys2_synthesized_event_id": ev_rec.event_id}
+                    {
+                        "sys2_synthesized_event_id": ev_rec.event_id,
+                        "verified_pins_at_utc": now_utc.isoformat(),
+                    }
                     if not route_res.sys2_degraded
+                    else {}
+                ),
+                **(
+                    {
+                        "verified_corroborating_event_ids": list(route_res.verified_evidence_ids),
+                        "verified_candidate_pool_eids": [h.item_id for h in rrf_hits],
+                    }
+                    if route_res.verified_evidence_ids
+                    else {}
+                ),
+                **(
+                    {"verified_primary_atom_ids": list(route_res.verified_atom_ids)}
+                    if route_res.verified_atom_ids
                     else {}
                 ),
             }
@@ -4123,14 +4226,26 @@ class AsyncEnrichmentWorker:
                                             (matched_init.situation_id, p_facet), set()
                                         ).add(" ".join(c_rec.display_name.split()).casefold())
 
-            # Build `(init_sid, facet) -> target_sit_id` map (splits ONLY when >= 2 explicit inbound EMAIL facets exist)
+            # Build `(init_sid, facet) -> target_sit_id` map (splits when >= 2 explicit facets or existing project sits exist)
             faceted_sit_map: dict[tuple[str, str], SituationRecord] = {}
             all_managed_sits: dict[str, SituationRecord] = {s.situation_id: s for _, s in initiatives}
             for _, base_sit in initiatives:
                 b_sid = base_sit.situation_id
                 proj_id = init_projects[b_sid]
                 proj_title = init_clean_titles[b_sid]
-                exp_facets = inbound_email_facets_by_init.get(b_sid, [])
+                existing_proj_sits = [
+                    proj_repo.get_situation(sr.situation_id)
+                    for sr in session.scalars(
+                        select(SituationModel).where(SituationModel.project_id == proj_id)
+                    ).all()
+                ]
+                valid_proj_sits = [ps for ps in existing_proj_sits if ps is not None]
+                exp_facets = list(inbound_email_facets_by_init.get(b_sid, []))
+                for ps_existing in valid_proj_sits:
+                    all_managed_sits[ps_existing.situation_id] = ps_existing
+                    for anc_k in ps_existing.anchor_entities:
+                        if anc_k in FACET_LABELS and anc_k != "general_alignment" and anc_k not in exp_facets:
+                            exp_facets.append(anc_k)
                 if len(exp_facets) < 2:
                     # Single-facet or single-situation project: keep canonical Situation intact!
                     faceted_sit_map[(b_sid, "general_alignment")] = base_sit
@@ -4138,13 +4253,6 @@ class AsyncEnrichmentWorker:
                         faceted_sit_map[(b_sid, f_only)] = base_sit
                 else:
                     # Multi-facet project: reuse `base_sit` for the first facet, create clean sibling Situations for other facets
-                    existing_proj_sits = [
-                        proj_repo.get_situation(sr.situation_id)
-                        for sr in session.scalars(
-                            select(SituationModel).where(SituationModel.project_id == proj_id)
-                        ).all()
-                    ]
-                    valid_proj_sits = [ps for ps in existing_proj_sits if ps is not None]
                     for idx_f, facet_key in enumerate(exp_facets):
                         target_title = format_faceted_situation_title(proj_title, facet_key)
                         found_f_sit = next(
@@ -4296,6 +4404,18 @@ class AsyncEnrichmentWorker:
 
                 best_sit = _resolve_faceted_sit(matched_base_sit, doc_facet)
                 target_proj_id = init_projects.get(matched_base_sit.situation_id)
+                # Preserve SYS2/JEV domain-agnostic custom sub-topic situations (`"{Project} — {CustomSubtopic}"`)
+                if thr_row.situation_id and target_proj_id:
+                    curr_s_rec = proj_repo.get_situation(thr_row.situation_id)
+                    if (
+                        curr_s_rec is not None
+                        and curr_s_rec.project_id == target_proj_id
+                        and " — " in curr_s_rec.canonical_title
+                        and curr_s_rec.canonical_title.split(" — ", 1)[1].strip()
+                        not in set(FACET_LABELS.values())
+                    ):
+                        best_sit = curr_s_rec
+                        all_managed_sits[curr_s_rec.situation_id] = curr_s_rec
                 channels_by_sit.setdefault(best_sit.situation_id, set()).add(
                     thr.channel.value
                 )
@@ -4403,6 +4523,15 @@ class AsyncEnrichmentWorker:
                 if st_scope == DekScope.PERSONAL and keys.dek_personal is None:
                     continue
                 dec_st = proj_repo._decode_stance(st_row, st_scope)
+                # Re-route legacy pre-split stances to their matching `(Project, Facet)` situation
+                if sit_parent.project_id and sit_parent.project_id in proj_to_init_sid:
+                    init_sid_st = proj_to_init_sid[sit_parent.project_id]
+                    st_facet = extract_topic_slot_facets("", dec_st.stance_summary)[0]
+                    base_st_sit = all_managed_sits.get(init_sid_st)
+                    if base_st_sit is not None and st_facet != "general_alignment":
+                        routed_st_sid = _resolve_faceted_sit(base_st_sit, st_facet).situation_id
+                        if routed_st_sid != st_row.situation_id:
+                            st_row.situation_id = routed_st_sid
                 st_norm = " ".join(dec_st.stance_summary.split()).casefold()
                 norm_k = (st_row.situation_id, st_row.actor_contact_id or "", st_row.provenance, st_norm)
                 ts_k: tuple[str, str, str, str] | None = (
@@ -4479,6 +4608,111 @@ class AsyncEnrichmentWorker:
 
         self._reconciled_users.add((clean_tid, uid))
         return linked_count
+
+    async def verify_active_threads_with_jev(
+        self,
+        tenant_id: str,
+        user_id: int,
+    ) -> dict[str, int]:
+        """Run lightweight `JEV` `q7_situation_match` (~200t/call, `0` `SYS2`) across active multi-situation project threads."""
+        from mail_organizer_v1.cognition.jev_question_specs import (
+            build_jev_situation_match_spec,
+            parse_jev_situation_match,
+        )
+        from mail_organizer_v1.storage.vault_models import (
+            InteractionEventModel,
+            SituationModel,
+            ThreadModel,
+        )
+
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        jev_calls = 0
+        reassigned = 0
+
+        work_items: list[tuple[str, str, str, list[tuple[str, str]]]] = []
+        async with self._vault_pool.acquire_user_session(
+            clean_tid, uid, write=False
+        ) as r_h:
+            r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
+            t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
+            p_repo = ProjectAndSituationRepo(
+                r_h.session, self._cipher, r_keys, clock=self._clock
+            )
+            sits_by_proj: dict[str, list[tuple[str, str]]] = {}
+            for s_row in r_h.session.scalars(select(SituationModel)).all():
+                if s_row.project_id:
+                    s_rec = p_repo.get_situation(s_row.situation_id)
+                    if s_rec is not None:
+                        sits_by_proj.setdefault(s_row.project_id, []).append(
+                            (s_rec.situation_id, s_rec.canonical_title)
+                        )
+
+            for t_row in r_h.session.scalars(
+                select(ThreadModel).where(
+                    ThreadModel.ui_zone == UiZone.ACTION_QUEUE.value,
+                    ThreadModel.channel == ChannelKind.EMAIL.value,
+                    ThreadModel.project_id.is_not(None),
+                )
+            ).all():
+                assert t_row.project_id is not None
+                cand_sits = sits_by_proj.get(t_row.project_id, [])
+                if len(cand_sits) < 2:
+                    continue
+                t_dto = t_repo._decode_thread(t_row)
+                evs = t_repo.list_thread_events(t_dto.thread_id)
+                inb_evs = [e for e in evs if e.direction == EventDirection.INBOUND]
+                latest_txt = (
+                    inb_evs[-1].normalized_text
+                    if inb_evs
+                    else (evs[-1].normalized_text if evs else "")
+                )
+                work_items.append(
+                    (
+                        t_dto.thread_id,
+                        t_dto.subject,
+                        latest_txt[:600],
+                        cand_sits,
+                    )
+                )
+
+        updates_to_apply: list[tuple[str, str]] = []
+        for tid_item, subj_item, body_item, cand_sits in work_items:
+            spec = build_jev_situation_match_spec(cand_sits)
+            if spec is None:
+                continue
+            raw_jev = await self._inference_port.classify_jev_heads(
+                call_id=f"jev_sit_verify_{tid_item[:8]}",
+                lane=PriorityLane.LOW,
+                text=f"{subj_item}\n{body_item}".strip(),
+                context=f"subject={subj_item[:120]}",
+                specs=[spec],
+            )
+            jev_calls += 1
+            matched_sid, is_new, _ = parse_jev_situation_match(
+                raw_jev, [sid for sid, _ in cand_sits], min_confidence=0.80
+            )
+            if not is_new and matched_sid is not None:
+                updates_to_apply.append((tid_item, matched_sid))
+
+        if updates_to_apply:
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, uid, write=True
+            ) as w_h:
+                for tid_u, new_sid in updates_to_apply:
+                    t_m = w_h.session.get(ThreadModel, tid_u)
+                    if t_m is not None and t_m.situation_id != new_sid:
+                        t_m.situation_id = new_sid
+                        for ev_m in w_h.session.scalars(
+                            select(InteractionEventModel).where(
+                                InteractionEventModel.thread_id == tid_u
+                            )
+                        ).all():
+                            ev_m.situation_id = new_sid
+                        reassigned += 1
+                w_h.session.flush()
+
+        return {"jev_calls": jev_calls, "reassigned": reassigned}
 
     async def _resynthesize_event_from_vault(
         self,

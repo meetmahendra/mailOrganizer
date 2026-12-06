@@ -171,10 +171,60 @@ JEV04_CHASE_ANS_CHOICES: Final[dict[str, str]] = {
 # ============================================================================
 
 
+def build_jev_situation_match_spec(
+    candidate_situations: Sequence[tuple[str, str]],
+) -> QuestionSpec | None:
+    """Build closed-set `q7_situation_match` over open project situations (`<= 10`) + `NEW_SUBTOPIC`."""
+    choices: dict[str, str] = {}
+    for sid, title in candidate_situations[:10]:
+        clean_sid = sid.strip()
+        clean_title = " ".join((title or "").split())
+        if clean_sid and clean_title:
+            choices[clean_sid] = (
+                f"Matches existing project sub-topic situation: {clean_title[:120]}"
+            )
+    if not choices:
+        return None
+    choices["NEW_SUBTOPIC"] = (
+        "Starts a distinct new sub-topic, deliverable, or parameter not covered by the listed situations."
+    )
+    return QuestionSpec(
+        question_id="q7_situation_match",
+        instructions=(
+            "Select the existing project situation that matches the PRIMARY ask/intent of Subject + Body "
+            "(ignore passing conversational framing words if the core question is about another sub-topic), "
+            "or NEW_SUBTOPIC if none match."
+        ),
+        choices=choices,
+    )
+
+
+def build_jev_sibling_resolution_spec() -> QuestionSpec:
+    """Build `q_sibling_status` checking whether an older/sibling thread is answered by an outbound reply."""
+    return QuestionSpec(
+        question_id="q_sibling_status",
+        instructions=(
+            "Given RepliedThread (inbound ask + outbound reply) and CandidateSiblingThread, decide whether "
+            "the outbound reply already resolves/supersedes CandidateSiblingThread or if CandidateSiblingThread "
+            "raises an open objection, contradicting number, or unanswered point."
+        ),
+        choices={
+            "SUPERSEDED_BY_REPLY": (
+                "Already answered or superseded by the outbound reply on the sibling thread."
+            ),
+            "OPEN_OBJECTION_OR_NEW_ASK": (
+                "Challenges/contradicts the reply, introduces an unaddressed parameter, or asks an open question."
+            ),
+        },
+    )
+
+
 def build_jev01_inbound_triage_specs(
     custom_action_labels: Mapping[str, str] | None = None,
+    *,
+    candidate_situations: Sequence[tuple[str, str]] = (),
 ) -> list[QuestionSpec]:
-    """Build `JEV-01 (INBOUND_TRIAGE)` 6-head `QuestionSpec` list (switches `q2_action` to coarse if `> 12` labels)."""
+    """Build `JEV-01 (INBOUND_TRIAGE)` 6-head `QuestionSpec` list (+ optional bundled `q7_situation_match`)."""
     merged_actions = dict(JEV01_ACTION_CHOICES)
     if custom_action_labels:
         for k, desc in custom_action_labels.items():
@@ -199,7 +249,7 @@ def build_jev01_inbound_triage_specs(
             choices=merged_actions,
         )
 
-    return [
+    out_specs_placeholder = [
         QuestionSpec(
             question_id="q1_role",
             instructions="Determine the account owner's structural recipient role on this message.",
@@ -227,6 +277,11 @@ def build_jev01_inbound_triage_specs(
             choices=dict(JEV01_TONE_CHOICES),
         ),
     ]
+    sit_spec = build_jev_situation_match_spec(candidate_situations)
+    if sit_spec is not None:
+        base_specs = [*out_specs_placeholder, sit_spec]
+        return base_specs
+    return out_specs_placeholder
 
 
 def build_jev01_fine_action_spec(
@@ -643,6 +698,71 @@ def parse_jev04_wa_chase_result(
     )
 
 
+def parse_jev_situation_match(
+    raw_output: Mapping[str, Any] | MultiQuestionDecisionResult,
+    valid_situation_ids: Sequence[str],
+    *,
+    min_confidence: float = 0.75,
+) -> tuple[str | None, bool, float]:
+    """Parse `q7_situation_match` -> `(matched_situation_id | None, is_new_subtopic, confidence)`."""
+    valid_set = {s.strip() for s in valid_situation_ids if s.strip()}
+    if isinstance(raw_output, MultiQuestionDecisionResult):
+        ans_map: Mapping[str, Any] = raw_output.answers
+    elif isinstance(raw_output, Mapping):
+        inner = raw_output.get("answers", raw_output)
+        ans_map = inner if isinstance(inner, Mapping) else {}
+    else:
+        return None, False, 0.0
+
+    entry = ans_map.get("q7_situation_match")
+    if entry is None:
+        return None, False, 0.0
+    if isinstance(entry, DecisionResult):
+        choice = str(entry.selected_choice or "").strip()
+        conf = float(entry.confidence)
+    elif isinstance(entry, Mapping):
+        choice = str(entry.get("selected_choice") or "").strip()
+        conf = float(entry.get("confidence", 0.0))
+    else:
+        return None, False, 0.0
+
+    if conf < min_confidence:
+        return None, False, conf
+    if choice == "NEW_SUBTOPIC":
+        return None, True, conf
+    if choice in valid_set:
+        return choice, False, conf
+    return None, False, conf
+
+
+def parse_jev_sibling_resolution(
+    raw_output: Mapping[str, Any] | MultiQuestionDecisionResult,
+    *,
+    min_confidence: float = 0.80,
+) -> tuple[bool, float]:
+    """Parse `q_sibling_status` -> `(is_superseded_by_reply, confidence)`."""
+    if isinstance(raw_output, MultiQuestionDecisionResult):
+        ans_map: Mapping[str, Any] = raw_output.answers
+    elif isinstance(raw_output, Mapping):
+        inner = raw_output.get("answers", raw_output)
+        ans_map = inner if isinstance(inner, Mapping) else {}
+    else:
+        return False, 0.0
+
+    entry = ans_map.get("q_sibling_status")
+    if entry is None:
+        return False, 0.0
+    if isinstance(entry, DecisionResult):
+        choice = str(entry.selected_choice or "").strip()
+        conf = float(entry.confidence)
+    elif isinstance(entry, Mapping):
+        choice = str(entry.get("selected_choice") or "").strip()
+        conf = float(entry.get("confidence", 0.0))
+    else:
+        return False, 0.0
+    return (choice == "SUPERSEDED_BY_REPLY" and conf >= min_confidence), conf
+
+
 def format_multi_question_fallback_prompt(
     text: str,
     specs: Sequence[QuestionSpec],
@@ -685,10 +805,14 @@ __all__ = [
     "build_jev02_situation_mutation_specs",
     "build_jev03_dormant_disposition_specs",
     "build_jev04_wa_and_chase_guard_specs",
+    "build_jev_situation_match_spec",
+    "build_jev_sibling_resolution_spec",
     "has_obligation_or_question_signal",
     "parse_jev01_triage_result",
     "parse_jev02_situation_result",
     "parse_jev03_dormant_result",
     "parse_jev04_wa_chase_result",
+    "parse_jev_situation_match",
+    "parse_jev_sibling_resolution",
     "format_multi_question_fallback_prompt",
 ]

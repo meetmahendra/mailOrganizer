@@ -2497,6 +2497,517 @@ async def test_sibling_thread_separation_off_thread_resolution_and_nudge_guards(
     await container.vault_pool.close_all_and_zero_ram()
 
 
+@pytest.mark.asyncio
+async def test_jev_situation_matching_sys2_evidence_pinning_and_objection_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify JEV q7_situation_match, SYS2 clamped evidence/atom pinning, stance re-routing, and objection survival."""
+    from datetime import timedelta
+    from typing import Any
+
+    from mail_organizer_v1.cognition.llm_schema_adapter import (
+        DeterministicOfflineInferenceAdapter,
+        Sys2SituationStanceSchema,
+    )
+    from mail_organizer_v1.contracts.enums import (
+        AtomKind,
+        ChannelKind,
+        DekScope,
+        EpistemicMode,
+        EpistemicStatus,
+        EventDirection,
+        FactVolatility,
+        MemoryTier,
+        Polarity,
+        RecipientAction,
+        RelationshipTier,
+        SituationMutationType,
+        StanceProvenance,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import (
+        RawIngressEnvelope,
+        SemanticAtomDto,
+        extract_topic_slot_facets,
+        transcript_has_facet_parameter,
+    )
+    from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+    from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
+        consolidate_duplicate_unanswered_nudges,
+        resolve_ambiguous_siblings_with_jev,
+        resolve_superseded_sibling_threads_on_outbound,
+    )
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        ProjectAndSituationRepo,
+        SemanticAtomAndFactRepo,
+        ThreadAndEventRepo,
+        VaultProfileAndConsentRepo,
+        assemble_four_leg_thread_evidence,
+    )
+
+    # 1. Question-priority & parameter-unit checks eliminate conversational "schedule" / "slipping" cross-bleed
+    facets_1309 = extract_topic_slot_facets(
+        "Supply Chain Control Tower Blueprint - billable effort",
+        (
+            "Following our call earlier, I want to make sure our internal roadmap tracking matches "
+            "your side before we lock the release schedule. Are we still working off the 380 hours "
+            "for the Supply Chain Control Tower Blueprint, or did that change?"
+        ),
+    )
+    assert facets_1309 == ("billable_hours",)
+    assert (
+        transcript_has_facet_parameter(
+            "committed four hundred and fifty hours as long as we hit the target date without slipping",
+            "delivery_delay_days",
+        )
+        is False
+    )
+    assert (
+        transcript_has_facet_parameter(
+            "committed four hundred and fifty hours as long as we hit the target date without slipping",
+            "billable_hours",
+        )
+        is True
+    )
+
+    class _PinningInferenceAdapter(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pinned_ev_id: str = ""
+            self.pinned_atom_id: str = ""
+            self.target_sit_id: str = ""
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            if schema_cls is Sys2SituationStanceSchema:
+                return Sys2SituationStanceSchema(
+                    matched_situation_id=self.target_sit_id or None,
+                    subtopic_label=None if self.target_sit_id else "SOC2 Indemnity Cap",
+                    mutation_type=SituationMutationType.CORROBORATES_EXISTING,
+                    epistemic_mode=EpistemicMode.QUESTION,
+                    extracted_facts=(),
+                    extracted_commitments=(),
+                    # Include 1 real ID + 1 hallucinated ID to verify deterministic clamping!
+                    relevant_evidence_ids=(self.pinned_ev_id, "hallucinated_ev_999"),
+                    relevant_atom_ids=(self.pinned_atom_id, "hallucinated_atom_999"),
+                )
+            return await super().run_structured_sys2(
+                call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data
+            )
+
+    pin_inf = _PinningInferenceAdapter()
+    now = datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        tmp_path / "vaults_jev_pin",
+        clock=clock,
+        inference_port=pin_inf,
+        mail_port=_RecordingMailPort(),
+    )
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+        s = h_seed.session
+        k = h_seed.keys
+        p_repo = VaultProfileAndConsentRepo(s, container.cipher, k, clock=clock)
+        c_repo = ContactAndIdentityRepo(s, container.cipher, k, clock=clock)
+        proj_repo = ProjectAndSituationRepo(s, container.cipher, k, clock=clock)
+        t_repo = ThreadAndEventRepo(s, container.cipher, k, clock=clock)
+        a_repo = SemanticAtomAndFactRepo(s, container.cipher, k, clock=clock)
+
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        markus = c_repo.upsert_contact(
+            handle="markus@nordiccloud.se",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        pravin = c_repo.upsert_contact(
+            handle="+919822066002",
+            display_name="Pravin Kulkarni",
+            relationship_tier=RelationshipTier.STAFF,
+            now_utc=now,
+        )
+        assert markus is not None and pravin is not None
+
+        proj = proj_repo.upsert_project(
+            project_name="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit_sched = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint — Delivery Schedule",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            anchor_entities=("delivery_delay_days",),
+            sources_badge=(ChannelKind.EMAIL.value, ChannelKind.WHATSAPP.value),
+            last_activity_utc=now,
+        )
+        sit_hours = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint — Billable Effort",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            anchor_entities=("billable_hours",),
+            sources_badge=(ChannelKind.EMAIL.value, ChannelKind.MEETING_AUDIO.value),
+            last_activity_utc=now,
+        )
+        pin_inf.target_sit_id = sit_hours.situation_id
+
+        # Seed a legacy pre-split stance ("380 hours") wrongly attached to Delivery Schedule (`sit_sched`)
+        proj_repo.append_actor_stance(
+            situation_id=sit_sched.situation_id,
+            epistemic_mode=EpistemicMode.MERE_INFORMATION,
+            provenance=StanceProvenance.DIRECT,
+            stance_summary="supply chain 380 hours will handle, pakka hai.",
+            actor_contact_id=pravin.contact_id,
+            asserted_at_utc=now - timedelta(days=10),
+        )
+
+        # Seed 450h Meeting + 33d WhatsApp under the same project
+        thr_mtg = t_repo.upsert_thread(
+            external_thread_id="mtg:sc_review",
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Review: Supply Chain Control Tower Blueprint",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            now_utc=now - timedelta(days=3),
+        )
+        ev_mtg_450 = t_repo.append_event(
+            thread_id=thr_mtg.thread_id,
+            external_msg_id="m_mtg_450",
+            root_claim_hash="rch_mtg_450",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.MEETING_AUDIO,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=3),
+            raw_body="Aarav: committed billable effort is four hundred and fifty hours without slipping.",
+            normalized_text="Aarav: committed billable effort is four hundred and fifty hours without slipping.",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+        thr_wa_delay = t_repo.upsert_thread(
+            external_thread_id="wa:delay_33",
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="(no subject)",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            now_utc=now - timedelta(days=5),
+        )
+        ev_wa_33 = t_repo.append_event(
+            thread_id=thr_wa_delay.thread_id,
+            external_msg_id="m_wa_33",
+            root_claim_hash="rch_wa_33",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=5),
+            raw_body="Supply chain delivery is delayed by 33 days.",
+            normalized_text="Supply chain delivery is delayed by 33 days.",
+            sender_contact_id=pravin.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        atom_450 = SemanticAtomDto(
+            atom_id="atom_sc_450h",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            source_event_id=ev_mtg_450.event_id,
+            speaker_contact_id=markus.contact_id,
+            dek_scope=DekScope.WORK,
+            atom_kind=AtomKind.FACT,
+            polarity=Polarity.AFFIRMED,
+            epistemic_status=EpistemicStatus.AUTHORITATIVE,
+            volatility_class=FactVolatility.DURABLE_CONTRACT,
+            memory_tier=MemoryTier.HOT_ACTIVE,
+            activation_score=1.0,
+            entity_slot_key="supply_chain.billable_hours",
+            cnt_baseline_value="380 hours",
+            rev_current_value="450 hours",
+            citation_prose_atom="[MEETING_AUDIO | 2026-08-17 | Aarav]: 450 hours",
+            evidence_quote_span="four hundred and fifty hours",
+            valid_from_utc=now - timedelta(days=3),
+        )
+        atom_33d = SemanticAtomDto(
+            atom_id="atom_sc_33d",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            source_event_id=ev_wa_33.event_id,
+            speaker_contact_id=pravin.contact_id,
+            dek_scope=DekScope.WORK,
+            atom_kind=AtomKind.FACT,
+            polarity=Polarity.AFFIRMED,
+            epistemic_status=EpistemicStatus.AUTHORITATIVE,
+            volatility_class=FactVolatility.DURABLE_CONTRACT,
+            memory_tier=MemoryTier.HOT_ACTIVE,
+            activation_score=1.0,
+            entity_slot_key="supply_chain.delivery_delay_days",
+            cnt_baseline_value="29 days",
+            rev_current_value="33 days",
+            citation_prose_atom="[WHATSAPP | 2026-08-14 | Lukas]: 33 days",
+            evidence_quote_span="delayed by 33 days",
+            valid_from_utc=now - timedelta(days=5),
+        )
+        a_repo.insert_atom(atom_450, recorded_at_utc=now - timedelta(days=3))
+        a_repo.insert_atom(atom_33d, recorded_at_utc=now - timedelta(days=5))
+        pin_inf.pinned_ev_id = ev_mtg_450.event_id
+        pin_inf.pinned_atom_id = atom_450.atom_id
+
+        # Seed Aug 17 thread answered with stale "380 hours" stamped at future wall-clock (Dec 3),
+        # plus TWO Aug 18 pushback objection copies ("Thought we scoped this at 450 hours?")!
+        thr_aug17 = t_repo.upsert_thread(
+            external_thread_id="ext_1309",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(days=3),
+        )
+        t_repo.append_event(
+            thread_id=thr_aug17.thread_id,
+            external_msg_id="m_1309_in",
+            root_claim_hash="rch_1309_in",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=3),
+            raw_body=(
+                "Following our call earlier, before we lock the release schedule, "
+                "are we still working off the 380 hours?"
+            ),
+            normalized_text=(
+                "Following our call earlier, before we lock the release schedule, "
+                "are we still working off the 380 hours?"
+            ),
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+        t_repo.append_event(
+            thread_id=thr_aug17.thread_id,
+            external_msg_id="m_1309_out_dec3",
+            root_claim_hash="rch_1309_out_dec3",
+            direction=EventDirection.OUTBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            # Wall-clock future timestamp (simulating Dec 3 manual test send!)
+            occurred_at_utc=now + timedelta(days=105),
+            raw_body="Regarding the Supply Chain Control Tower Blueprint, the billable effort is 380 hours.",
+            normalized_text="Regarding the Supply Chain Control Tower Blueprint, the billable effort is 380 hours.",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+
+        thr_obj_1 = t_repo.upsert_thread(
+            external_thread_id="ext_obj_eb1d",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj.project_id,
+            # Intentionally mis-seeded on `sit_sched` so JEV `verify_active_threads_with_jev` fixes it!
+            situation_id=sit_sched.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(days=2),
+        )
+        t_repo.append_event(
+            thread_id=thr_obj_1.thread_id,
+            external_msg_id="m_obj_1",
+            root_claim_hash="rch_obj_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2, minutes=1),
+            raw_body="Priya,\n\nThought we scoped this at 450 hours?",
+            normalized_text="Priya,\n\nThought we scoped this at 450 hours?",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+        thr_obj_2 = t_repo.upsert_thread(
+            external_thread_id="ext_obj_ff85",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(days=2),
+        )
+        t_repo.append_event(
+            thread_id=thr_obj_2.thread_id,
+            external_msg_id="m_obj_2",
+            root_claim_hash="rch_obj_2",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2),
+            raw_body="Priya,\n\nThought we scoped this at 450 hours?\n\nThanks,\nMarkus",
+            normalized_text="Priya,\n\nThought we scoped this at 450 hours?\n\nThanks,\nMarkus",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+
+    # 2. Run JEV active-thread verification (`0` SYS2 calls!): `thr_obj_1` moves from `sit_sched` -> `sit_hours`!
+    jev_stats = await container.enrichment_worker.verify_active_threads_with_jev(tid, uid)
+    assert jev_stats["jev_calls"] >= 2
+    assert jev_stats["reassigned"] == 1
+
+    # 3. Run reconciliation:
+    #    - Pre-split "380 hours" stance moves off `sit_sched`
+    #    - Duplicate `thr_obj_1` folds to BRIEFING_WAITING while `thr_obj_2` ("450 hours?" objection) STAYS OPEN in ACTION_QUEUE!
+    await container.enrichment_worker.reconcile_deterministic_situations_zero_llm(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_chk:
+        s_c = h_chk.session
+        k_c = h_chk.keys
+        t_repo_c = ThreadAndEventRepo(s_c, container.cipher, k_c, clock=clock)
+        p_repo_c = ProjectAndSituationRepo(s_c, container.cipher, k_c, clock=clock)
+
+        sched_stances = p_repo_c.list_chronological_stances(sit_sched.situation_id)
+        assert all("380 hours" not in st.stance_summary for st in sched_stances)
+
+        # Even if JEV sibling adjudicator is invoked directly against `thr_aug17`'s Dec 3 reply, `thr_obj_2` stays OPEN!
+        jev_sib_res = await resolve_ambiguous_siblings_with_jev(
+            s_c,
+            container.cipher,
+            k_c,
+            replied_thread_id=thr_aug17.thread_id,
+            inference_port=pin_inf,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        assert thr_obj_2.thread_id not in jev_sib_res
+        det_sib_res = resolve_superseded_sibling_threads_on_outbound(
+            s_c,
+            container.cipher,
+            k_c,
+            replied_thread_id=thr_aug17.thread_id,
+            outbound_utc=now + timedelta(days=105),
+            recipient_handles=("markus@nordiccloud.se",),
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        assert thr_obj_2.thread_id not in det_sib_res
+
+        folded_now = consolidate_duplicate_unanswered_nudges(
+            s_c,
+            container.cipher,
+            k_c,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        _ = folded_now
+        o1_after = t_repo_c.get_thread_by_id(thr_obj_1.thread_id)
+        o2_after = t_repo_c.get_thread_by_id(thr_obj_2.thread_id)
+        assert o1_after is not None and o2_after is not None
+        assert o1_after.ui_zone == UiZone.BRIEFING_WAITING
+        assert o2_after.ui_zone == UiZone.ACTION_QUEUE
+
+    # 4. Synthesize `thr_obj_2` once: SYS2 pins `ev_mtg_450` & `atom_sc_450h`, strips hallucinated IDs,
+    #    and excludes `33 days` from primary evidence & primary atoms!
+    ok_syn = await container.enrichment_worker.synthesize_thread_with_omnichannel_context(
+        tid, uid, thr_obj_2.thread_id
+    )
+    assert ok_syn is True
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_pin:
+        t_repo_p = ThreadAndEventRepo(h_pin.session, container.cipher, h_pin.keys, clock=clock)
+        o2_pinned = t_repo_p.get_thread_by_id(thr_obj_2.thread_id)
+        assert o2_pinned is not None
+        assert o2_pinned.overlay_meta.get("verified_corroborating_event_ids") == [ev_mtg_450.event_id]
+        assert o2_pinned.overlay_meta.get("verified_primary_atom_ids") == [atom_450.atom_id]
+
+        ev4_pinned = assemble_four_leg_thread_evidence(
+            h_pin.session,
+            container.cipher,
+            h_pin.keys,
+            thread_id=thr_obj_2.thread_id,
+            clock=clock,
+            now_utc=now,
+        )
+        assert [e.event_id for e in ev4_pinned.corroborating_events] == [ev_mtg_450.event_id]
+        assert [a.atom_id for a in ev4_pinned.primary_atoms] == [atom_450.atom_id]
+        assert any(a.atom_id == atom_33d.atom_id for a in ev4_pinned.related_project_atoms)
+
+    # 5. Domain-agnostic `NEW_SUBTOPIC` ("SOC2 Indemnity Cap") creates a brand-new named Situation under the project!
+    pin_inf.target_sit_id = ""
+    await container.enrichment_worker.process_omnichannel_envelope(
+        RawIngressEnvelope(
+            tenant_id=tid,
+            user_id=uid,
+            channel=ChannelKind.EMAIL,
+            external_msg_id="m_soc2_1",
+            external_thread_id="ext_soc2_1",
+            direction=EventDirection.INBOUND,
+            sender_handle="markus@nordiccloud.se",
+            sender_display_name="Markus Keller",
+            to_handles=("priya.kulkarni@meridianadvisory.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            headers_map={},
+            spf_dkim_status="PASS",
+            subject="Supply Chain Control Tower Blueprint SOC2 indemnity cap",
+            body_text="Can we cap the SOC2 indemnity clause at 2x annual fees?",
+            occurred_at_utc=now,
+        )
+    )
+    async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_soc2:
+        t_repo_s = ThreadAndEventRepo(h_soc2.session, container.cipher, h_soc2.keys, clock=clock)
+        p_repo_s = ProjectAndSituationRepo(h_soc2.session, container.cipher, h_soc2.keys, clock=clock)
+        soc2_thr = t_repo_s.get_thread_by_external_id("ext_soc2_1")
+        assert soc2_thr is not None and soc2_thr.situation_id is not None
+        soc2_sit = p_repo_s.get_situation(soc2_thr.situation_id)
+        assert soc2_sit is not None
+        assert soc2_sit.canonical_title == "Supply Chain Control Tower Blueprint — SOC2 Indemnity Cap"
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+
+
 
 
 

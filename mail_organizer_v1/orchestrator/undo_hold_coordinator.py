@@ -37,11 +37,16 @@ from mail_organizer_v1.contracts.enums import (
     DraftStatus,
     EventDirection,
     ExternalProviderKey,
+    PriorityLane,
     RelationshipTier,
     ResolutionChannelTag,
     StaffChaseStatus,
     ThreadWorkflowState,
     UiZone,
+)
+from mail_organizer_v1.cognition.jev_question_specs import (
+    build_jev_sibling_resolution_spec,
+    parse_jev_sibling_resolution,
 )
 from mail_organizer_v1.contracts.envelopes import extract_topic_slot_facets
 from mail_organizer_v1.contracts.errors import CrmExportPrivacyBlockedError
@@ -51,6 +56,7 @@ from mail_organizer_v1.contracts.ports import (
     MailProviderPort,
     PmTrackerPort,
     SovereignVaultPort,
+    TriEngineInferencePort,
     VaultCipherPort,
     WhatsAppChannelPort,
 )
@@ -834,8 +840,15 @@ def resolve_superseded_sibling_threads_on_outbound(
             if c_dto.primary_handle:
                 covered_handles.add(canonicalize_handle(c_dto.primary_handle))
 
-    rep_inb_txt = " ".join(
-        e.normalized_text for e in rep_evs if e.direction == EventDirection.INBOUND
+    rep_inb_evs = [e for e in rep_evs if e.direction == EventDirection.INBOUND]
+    rep_out_evs = [e for e in rep_evs if e.direction == EventDirection.OUTBOUND]
+    latest_rep_inb = (
+        max(e.occurred_at_utc for e in rep_inb_evs) if rep_inb_evs else outbound_utc
+    )
+    rep_inb_txt = " ".join(e.normalized_text for e in rep_inb_evs)
+    rep_out_txt = " ".join(e.normalized_text for e in rep_out_evs)
+    rep_covered_nums = set(
+        _NUDGE_NUM_TOKEN_RE.findall(f"{rep_inb_txt} {rep_out_txt}".lower())
     )
     rep_facets = set(extract_topic_slot_facets(rep_thr.subject, rep_inb_txt)) - {
         "general_alignment"
@@ -889,9 +902,10 @@ def resolve_superseded_sibling_threads_on_outbound(
         if not same_cp:
             continue
 
-        # Guard 2: Chronologically preceding `outbound_utc`
+        # Guard 2: Causal inbound precedence (`latest_sib_inb <= latest_rep_inb` and `<= outbound_utc`)
+        # Never deterministically auto-resolve a sibling email that arrived AFTER the inbound email that was answered!
         latest_sib_inb = max(e.occurred_at_utc for e in sib_inb_evs)
-        if latest_sib_inb > outbound_utc:
+        if latest_sib_inb > outbound_utc or latest_sib_inb > latest_rep_inb:
             continue
 
         # Guard 3a: Zero attachments on sibling thread
@@ -907,8 +921,17 @@ def resolve_superseded_sibling_threads_on_outbound(
         if has_sib_att:
             continue
 
-        # Guard 3b: Zero uncovered topic facets on sibling thread
+        # Guard 3b: Zero uncovered topic facets, objection cues, or unaddressed numeric/version parameters
         sib_inb_txt = " ".join(e.normalized_text for e in sib_inb_evs)
+        low_sib_inb = sib_inb_txt.lower()
+        if any(
+            obj_cue in low_sib_inb
+            for obj_cue in ("thought we", "actually", "disagree", "incorrect", "wrong")
+        ):
+            continue
+        sib_nums = set(_NUDGE_NUM_TOKEN_RE.findall(low_sib_inb))
+        if sib_nums and rep_covered_nums and not (sib_nums <= rep_covered_nums):
+            continue
         sib_facets = set(extract_topic_slot_facets(sib_thr.subject, sib_inb_txt)) - {
             "general_alignment"
         }
@@ -1121,10 +1144,113 @@ def consolidate_duplicate_unanswered_nudges(
     return folded_ids
 
 
+async def resolve_ambiguous_siblings_with_jev(
+    session: Session,
+    cipher: VaultCipherPort,
+    keys: UnlockedVaultKeys,
+    *,
+    replied_thread_id: str,
+    inference_port: TriEngineInferencePort,
+    self_aliases: Collection[str] = (),
+    clock: ClockPort | None = None,
+) -> list[str]:
+    """Use `JEV` (`q_sibling_status`, ~350t) to adjudicate ambiguous same-situation/same-sender siblings."""
+    clk = clock if clock is not None else SystemUtcClock()
+    thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    cmt_repo = CommitmentAndOccasionRepo(session, cipher, keys, clock=clk)
+    self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+
+    rep_thr = thr_repo.get_thread_by_id(replied_thread_id)
+    if rep_thr is None or not rep_thr.situation_id:
+        return []
+    rep_evs = thr_repo.list_thread_events(rep_thr.thread_id)
+    rep_inb = [e for e in rep_evs if e.direction == EventDirection.INBOUND]
+    rep_out = [e for e in rep_evs if e.direction == EventDirection.OUTBOUND]
+    if not rep_out:
+        return []
+
+    rep_cids = {e.sender_contact_id for e in rep_inb if e.sender_contact_id}
+    rep_sh = canonicalize_handle(str(rep_thr.overlay_meta.get("sender_handle") or ""))
+    rep_summary = (
+        f"RepliedThread Subject: {rep_thr.subject}\n"
+        f"RepliedThread Inbound: {(rep_inb[-1].normalized_text[:280] if rep_inb else '')}\n"
+        f"Outbound Reply Sent: {rep_out[-1].normalized_text[:280]}"
+    )
+
+    cand_rows = session.scalars(
+        select(ThreadModel).where(
+            ThreadModel.situation_id == rep_thr.situation_id,
+            ThreadModel.ui_zone == UiZone.ACTION_QUEUE.value,
+            ThreadModel.channel == ChannelKind.EMAIL.value,
+            ThreadModel.thread_id != rep_thr.thread_id,
+        )
+    ).all()
+
+    resolved_ids: list[str] = []
+    spec = build_jev_sibling_resolution_spec()
+    for sib_row in cand_rows:
+        if sib_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
+            continue
+        sib_thr = thr_repo._decode_thread(sib_row)
+        raw_sib_cc = sib_thr.overlay_meta.get("cc_handles")
+        sib_cc = (
+            {canonicalize_handle(str(x)) for x in raw_sib_cc if str(x).strip()} - self_set
+            if isinstance(raw_sib_cc, list)
+            else set()
+        )
+        if sib_cc:
+            continue
+        sib_evs = thr_repo.list_thread_events(sib_thr.thread_id)
+        sib_inb = [e for e in sib_evs if e.direction == EventDirection.INBOUND]
+        if not sib_inb:
+            continue
+        sib_cids = {e.sender_contact_id for e in sib_inb if e.sender_contact_id}
+        sib_sh = canonicalize_handle(str(sib_thr.overlay_meta.get("sender_handle") or ""))
+        if not ((sib_cids & rep_cids) or (sib_sh and sib_sh == rep_sh)):
+            continue
+
+        raw_jev = await inference_port.classify_jev_heads(
+            call_id=f"jev_sib_{sib_thr.thread_id[:8]}",
+            lane=PriorityLane.LOW,
+            text=f"CandidateSiblingThread Subject: {sib_thr.subject}\nBody: {sib_inb[-1].normalized_text[:320]}",
+            context=rep_summary,
+            specs=[spec],
+        )
+        is_superseded, _ = parse_jev_sibling_resolution(raw_jev, min_confidence=0.85)
+        if not is_superseded:
+            continue
+
+        fsm_res = advance_thread_workflow_state(
+            sib_thr.workflow_state,
+            ThreadFsmSignal(trigger="CONFIRMED_OFF_THREAD", channel=sib_thr.channel),
+        )
+        sib_row.workflow_state = fsm_res.next_state.value
+        sib_row.ui_zone = fsm_res.ui_zone.value
+        sib_row.ball_in_court = fsm_res.ball_in_court.value
+        sib_row.allow_one_tap_approve = 0
+        thr_repo.update_thread_overlay_meta(
+            sib_thr.thread_id,
+            {"resolved_by_sibling_thread_id": rep_thr.thread_id},
+        )
+        for cmt in cmt_repo.list_commitments_by_filter(thread_id=sib_thr.thread_id):
+            if (
+                cmt.direction.value == "OWED_BY_ME"
+                and cmt.status.value in {"COMMITTED", "REQUESTED", "PARTIAL_OPEN"}
+            ):
+                cmt_repo.upsert_commitment(
+                    fulfill_commitment_cross_channel(cmt, channel=ResolutionChannelTag.EMAIL)
+                )
+        resolved_ids.append(sib_thr.thread_id)
+
+    session.flush()
+    return resolved_ids
+
+
 __all__ = [
     "APP_ID",
     "UndoHoldCoordinator",
     "OutboxTransmitterDispatcher",
     "resolve_superseded_sibling_threads_on_outbound",
+    "resolve_ambiguous_siblings_with_jev",
     "consolidate_duplicate_unanswered_nudges",
 ]

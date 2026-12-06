@@ -104,6 +104,7 @@ from mail_organizer_v1.contracts.envelopes import (
     is_trivial_chat_ack_noise,
     select_winning_active_atoms,
     slot_matches_facets,
+    transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
     PrivacyScopeSealedError,
@@ -4524,6 +4525,7 @@ def assemble_four_leg_thread_evidence(
     ram_index: RamHybridSearchIndex | None = None,
     query_embedding: Sequence[float] | None = None,
     self_aliases: Collection[str] = (),
+    use_pinned_overlay: bool = True,
     clock: ClockPort | None = None,
     now_utc: datetime | None = None,
 ) -> FourLegThreadEvidence:
@@ -4721,8 +4723,10 @@ def assemble_four_leg_thread_evidence(
             continue
 
         # Exclude EMAIL threads explicitly bound to a DIFFERENT faceted situation under the same project
+        # when rendering precision mode (`use_pinned_overlay=True`); keep wide pool open when `use_pinned_overlay=False`
         if (
-            dec_ev.channel == ChannelKind.EMAIL
+            use_pinned_overlay
+            and dec_ev.channel == ChannelKind.EMAIL
             and thread.situation_id is not None
             and parent_t is not None
             and parent_t.situation_id is not None
@@ -4731,11 +4735,31 @@ def assemble_four_leg_thread_evidence(
             continue
 
         ev_facets = extract_topic_slot_facets(p_subj, ev_txt)
-        same_sit = bool(thread.situation_id and (dec_ev.situation_id == thread.situation_id or (parent_t is not None and parent_t.situation_id == thread.situation_id)))
+        same_sit = bool(
+            thread.situation_id
+            and (
+                dec_ev.situation_id == thread.situation_id
+                or (parent_t is not None and parent_t.situation_id == thread.situation_id)
+            )
+        )
+        if not use_pinned_overlay:
+            # Wide high-recall candidate pool for SYS2 semantic selection: retain all project/situation/participant hits!
+            bucket_key = ev_facets[0] if ev_facets else "general_alignment"
+            facet_buckets.setdefault(bucket_key, []).append(dec_ev)
+            continue
+
         matched_facets = (
             ev_facets
             if is_general
-            else tuple(f for f in ev_facets if f in target_facets)
+            else tuple(
+                f
+                for f in ev_facets
+                if f in target_facets
+                and (
+                    dec_ev.channel == ChannelKind.EMAIL
+                    or transcript_has_facet_parameter(ev_txt, f)
+                )
+            )
         )
         if not matched_facets and not (same_sit and ev_facets == ("general_alignment",)):
             continue
@@ -4764,6 +4788,38 @@ def assemble_four_leg_thread_evidence(
     corroborating_events = tuple(
         sorted(corroborating_map.values(), key=lambda e: (e.occurred_at_utc, e.event_id))
     )
+
+    # If SYS2 has already semantically pinned `verified_corroborating_event_ids` for this thread, honor them
+    # (while preserving any brand-new same-situation events that arrived strictly after `verified_at_utc`)!
+    raw_pinned_eids = thread.overlay_meta.get("verified_corroborating_event_ids")
+    raw_pinned_at = thread.overlay_meta.get("verified_pins_at_utc")
+    pinned_dt = (
+        parse_utc_iso(str(raw_pinned_at))
+        if isinstance(raw_pinned_at, str) and raw_pinned_at.strip()
+        else None
+    )
+    if use_pinned_overlay and isinstance(raw_pinned_eids, list) and len(raw_pinned_eids) > 0:
+        pinned_eid_set = {str(x).strip() for x in raw_pinned_eids if str(x).strip()}
+        raw_eval_pool = thread.overlay_meta.get("verified_candidate_pool_eids")
+        eval_pool_set = (
+            {str(x).strip() for x in raw_eval_pool if str(x).strip()}
+            if isinstance(raw_eval_pool, list)
+            else set()
+        )
+        filtered_corr: list[InteractionEventRecord] = []
+        for c_ev in corroborating_events:
+            is_fresh_arrival = (
+                c_ev.event_id not in eval_pool_set
+                and pinned_dt is not None
+                and c_ev.occurred_at_utc > pinned_dt
+                and thread.situation_id is not None
+                and c_ev.situation_id == thread.situation_id
+            )
+            if c_ev.event_id in pinned_eid_set or is_fresh_arrival:
+                filtered_corr.append(c_ev)
+        if filtered_corr:
+            corroborating_events = tuple(filtered_corr)
+
     all_scoped_events = tuple(
         sorted(
             [*primary_thread_events, *corroborating_events],
@@ -4771,7 +4827,8 @@ def assemble_four_leg_thread_evidence(
         )
     )
 
-    # Build stratified `HybridSearchHit`s (up to 6) prioritizing `corroborating_events` for `SYS2` packing
+    # Build stratified `HybridSearchHit`s (up to 10 in wide-pool mode, 6 in pinned mode)
+    max_strat_hits = 10 if not use_pinned_overlay else 6
     hit_by_id = {h.item_id: h for h in raw_hits}
     stratified_hits: list[HybridSearchHit] = []
     for c_ev in reversed(corroborating_events):
@@ -4800,20 +4857,20 @@ def assemble_four_leg_thread_evidence(
                     is_stale_wiki=False,
                 )
             )
-        if len(stratified_hits) >= 6:
+        if len(stratified_hits) >= max_strat_hits:
             break
 
-    if len(stratified_hits) < 6:
+    if len(stratified_hits) < max_strat_hits:
         seen_hit_ids = {h.item_id for h in stratified_hits} | primary_eids
         for h in raw_hits:
             if h.item_id in seen_hit_ids:
                 continue
-            if is_general or bool(
+            if not use_pinned_overlay or is_general or bool(
                 set(target_facets) & set(extract_topic_slot_facets("", h.snippet_text))
             ):
                 stratified_hits.append(h)
                 seen_hit_ids.add(h.item_id)
-                if len(stratified_hits) >= 6:
+                if len(stratified_hits) >= max_strat_hits:
                     break
 
     # ── Leg 4: Scoped Winning Semantic Atoms (`primary_atoms` vs `related_project_atoms`) ──
@@ -4842,8 +4899,31 @@ def assemble_four_leg_thread_evidence(
     primary_atoms: list[SemanticAtomDto] = []
     related_atoms: list[SemanticAtomDto] = []
     corroborating_eid_set = {e.event_id for e in all_scoped_events}
+    raw_pinned_aids = thread.overlay_meta.get("verified_primary_atom_ids")
+    pinned_aid_set = (
+        {str(x).strip() for x in raw_pinned_aids if str(x).strip()}
+        if use_pinned_overlay and isinstance(raw_pinned_aids, list) and len(raw_pinned_aids) > 0
+        else set()
+    )
     for w_atom in winning_project_atoms:
-        if w_atom.source_event_id in primary_eids or slot_matches_facets(
+        if not use_pinned_overlay:
+            primary_atoms.append(w_atom)
+        elif pinned_aid_set:
+            is_fresh_atom = (
+                pinned_dt is not None
+                and w_atom.valid_from_utc > pinned_dt
+                and thread.situation_id is not None
+                and w_atom.situation_id == thread.situation_id
+            )
+            if (
+                w_atom.atom_id in pinned_aid_set
+                or w_atom.source_event_id in primary_eids
+                or is_fresh_atom
+            ):
+                primary_atoms.append(w_atom)
+            else:
+                related_atoms.append(w_atom)
+        elif w_atom.source_event_id in primary_eids or slot_matches_facets(
             w_atom.entity_slot_key,
             target_facets,
             evidence_quote=w_atom.evidence_quote_span,

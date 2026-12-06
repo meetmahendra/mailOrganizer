@@ -676,17 +676,78 @@ FACET_LABELS: dict[str, str] = {
 }
 
 
+_FACET_PARAM_SOW_RE: re.Pattern[str] = re.compile(
+    r"(?:\bv\d+(?:\.\d+)+\b|\bsow\b|\bstatement\s+of\s+work\b|\bclause\s+\d|\bredline\b)",
+    re.IGNORECASE,
+)
+_FACET_PARAM_HOURS_RE: re.Pattern[str] = re.compile(
+    r"(?:\b(?:\d+(?:\.\d+)?|hundred|fifty|twenty|thirty|forty|sixty|seventy|eighty|ninety)\s*(?:hours?|hrs?)\b|\btimesheet\b)",
+    re.IGNORECASE,
+)
+_FACET_PARAM_DELAY_RE: re.Pattern[str] = re.compile(
+    r"(?:\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|eighteen|twenty(?:[- ](?:one|five|six|nine))?|thirty(?:[- ]three)?)\s*(?:days?|weeks?)\b|"
+    r"\b(?:delay(?:ed)?|slip(?:ped)?|late)\s+by\s+\w+|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:\d{1,2}|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b)",
+    re.IGNORECASE,
+)
+_FACET_PARAM_FEE_RE: re.Pattern[str] = re.compile(
+    r"(?:\b\d[\d,]*(?:\.\d+)?\s*(?:inr|usd|eur|gbp|lakhs?|crores?)\b|\b(?:rs\.?|inr|usd|eur)\s*\d[\d,]*|\bpo[- #\d])",
+    re.IGNORECASE,
+)
+
+
+def transcript_has_facet_parameter(text: str, facet: str) -> bool:
+    """Return True if `text` carries a concrete parameter/unit for `facet` (ignoring bare idioms like 'on schedule')."""
+    if not text or not text.strip():
+        return False
+    if facet == "sow_version":
+        return _FACET_PARAM_SOW_RE.search(text) is not None
+    if facet == "billable_hours":
+        return _FACET_PARAM_HOURS_RE.search(text) is not None
+    if facet == "delivery_delay_days":
+        return _FACET_PARAM_DELAY_RE.search(text) is not None
+    if facet == "milestone_fee":
+        return _FACET_PARAM_FEE_RE.search(text) is not None
+    return True
+
+
 def extract_topic_slot_facets(subject: str, body: str = "") -> tuple[str, ...]:
-    """Deterministically extract ordered canonical topic/slot facets from `subject` and `body`."""
-    found: list[str] = []
+    """Deterministically extract ordered canonical topic/slot facets, prioritizing subject + interrogative asks over framing."""
     patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
         ("sow_version", _FACET_SOW_RE),
         ("billable_hours", _FACET_HOURS_RE),
         ("delivery_delay_days", _FACET_DELAY_RE),
         ("milestone_fee", _FACET_FEE_RE),
     )
-    for segment in (subject or "", body or ""):
-        if not segment.strip():
+    subj_str = (subject or "").strip()
+    body_str = (body or "").strip()
+
+    # Check subject + explicit question sentences (`?`) first so conversational framing ("before we lock the schedule")
+    # never adds a spurious secondary facet unless that secondary facet also has an explicit parameter unit!
+    q_sentences = " ".join(
+        sent.strip()
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", body_str)
+        if "?" in sent
+    )
+    primary_focus = f"{subj_str}\n{q_sentences}".strip()
+    focus_facets: list[str] = []
+    if primary_focus:
+        for facet_name, pat in patterns:
+            if pat.search(primary_focus) is not None:
+                focus_facets.append(facet_name)
+
+    if focus_facets:
+        for facet_name, pat in patterns:
+            if (
+                facet_name not in focus_facets
+                and pat.search(body_str) is not None
+                and transcript_has_facet_parameter(body_str, facet_name)
+            ):
+                focus_facets.append(facet_name)
+        return tuple(focus_facets)
+
+    found: list[str] = []
+    for segment in (subj_str, body_str):
+        if not segment:
             continue
         for facet_name, pat in patterns:
             if facet_name not in found and pat.search(segment) is not None:
@@ -734,11 +795,11 @@ def slot_matches_facets(
     if fam == "canonical.milestone_fee":
         return "milestone_fee" in facet_set
     if fam == "canonical.target_finalization_date":
-        if "sow_version" in facet_set and _FACET_SOW_RE.search(f"{slot_key} {evidence_quote}"):
+        if "sow_version" in facet_set:
             return True
         if "delivery_delay_days" in facet_set:
-            return True
-        return "sow_version" in facet_set
+            return _FACET_DELAY_RE.search(evidence_quote) is not None
+        return False
     extracted = extract_topic_slot_facets(slot_key.replace("_", " ").replace(".", " "), evidence_quote)
     if extracted == ("general_alignment",):
         return True
@@ -987,6 +1048,7 @@ __all__ = [
     "canonicalize_slot_family_within_situation",
     "FACET_LABELS",
     "extract_topic_slot_facets",
+    "transcript_has_facet_parameter",
     "has_explicit_parameter_token",
     "format_faceted_situation_title",
     "slot_matches_facets",
