@@ -207,7 +207,11 @@ from mail_organizer_v1.normalizers.quote_chain_segmenter import segment_quote_ch
 from mail_organizer_v1.normalizers.quote_stripper import strip_quotes_and_boilerplate
 from mail_organizer_v1.normalizers.spoken_normalizer import normalize_spoken_transcript
 from mail_organizer_v1.orchestrator.learning_flywheel import LearningFlywheel
-from mail_organizer_v1.orchestrator.undo_hold_coordinator import UndoHoldCoordinator
+from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
+    UndoHoldCoordinator,
+    consolidate_duplicate_unanswered_nudges,
+    resolve_superseded_sibling_threads_on_outbound,
+)
 from mail_organizer_v1.platform_ext.inbound_queue import DurableInboundQueue
 from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
     deterministic_feature_hash_256d,
@@ -3520,6 +3524,8 @@ class AsyncEnrichmentWorker:
                 "external_thread_id": env.external_thread_id,
                 "sender_handle": sender_canon or env.sender_handle,
                 "sender_display_name": env.sender_display_name or sender_canon,
+                "to_handles": list(norm_to_handles),
+                "cc_handles": list(norm_cc_handles),
                 "recipient_tier": eff_tier.value,
                 "contested_slot_keys": list(consensus_res.contested_slot_keys),
                 "contradiction_count": len(consensus_res.contested_slot_keys),
@@ -3563,6 +3569,18 @@ class AsyncEnrichmentWorker:
                 thread_id=persisted_thread_id,
                 now_utc=now_utc,
             )
+            if (
+                env.channel == ChannelKind.EMAIL
+                and eff_ui_zone == UiZone.ACTION_QUEUE
+                and persisted_sit_id
+            ):
+                consolidate_duplicate_unanswered_nudges(
+                    f_sess,
+                    self._cipher,
+                    f_keys,
+                    self_aliases=self_aliases,
+                    clock=self._clock,
+                )
             if (
                 env.channel in {ChannelKind.VOICE_CALL, ChannelKind.MEETING_AUDIO, ChannelKind.WHATSAPP}
                 and persisted_sit_id
@@ -4013,10 +4031,12 @@ class AsyncEnrichmentWorker:
                 if thr.channel == ChannelKind.EMAIL and self._is_automated_notification_subject(
                     thr.subject, ev_sender_h
                 ):
-                    if thr_row.ui_zone == UiZone.ACTION_QUEUE.value:
+                    if thr_row.ui_zone != UiZone.AUTO_SWEPT.value:
                         thr_row.ui_zone = UiZone.AUTO_SWEPT.value
                         thr_row.workflow_state = ThreadWorkflowState.SWEPT.value
                         thr_row.ball_in_court = BallInCourt.NONE.value
+                        thr_row.situation_id = None
+                        thr_row.project_id = None
                     continue
 
                 # Hygiene 2: Owner-last-sent EMAIL threads without active staged draft -> BRIEFING_WAITING
@@ -4423,6 +4443,40 @@ class AsyncEnrichmentWorker:
                         last_activity_utc=now_utc,
                     )
 
+            # 6. Resolve older superseded sibling threads where a newer sibling was already answered
+            #    and fold pure-duplicate unanswered nudges within `(situation_id, sender)`
+            prof_repo = VaultProfileAndConsentRepo(
+                session, self._cipher, keys, clock=self._clock
+            )
+            prof_rec = prof_repo.get_user_profile(uid)
+            owner_aliases = prof_rec.self_aliases if prof_rec is not None else ()
+            for t_row_chk, t_dto_chk, t_evs_chk in decoded_threads:
+                if (
+                    t_dto_chk.channel == ChannelKind.EMAIL
+                    and t_row_chk.situation_id is not None
+                    and t_evs_chk
+                    and t_evs_chk[-1].direction == EventDirection.OUTBOUND
+                ):
+                    resolved_sibs = resolve_superseded_sibling_threads_on_outbound(
+                        session,
+                        self._cipher,
+                        keys,
+                        replied_thread_id=t_row_chk.thread_id,
+                        outbound_utc=t_evs_chk[-1].occurred_at_utc,
+                        self_aliases=owner_aliases,
+                        clock=self._clock,
+                    )
+                    linked_count += len(resolved_sibs)
+
+            folded_nudges = consolidate_duplicate_unanswered_nudges(
+                session,
+                self._cipher,
+                keys,
+                self_aliases=owner_aliases,
+                clock=self._clock,
+            )
+            linked_count += len(folded_nudges)
+
         self._reconciled_users.add((clean_tid, uid))
         return linked_count
 
@@ -4756,6 +4810,17 @@ class AsyncEnrichmentWorker:
                     cmt_repo.upsert_commitment(
                         fulfill_commitment_cross_channel(cmt, channel=res_tag)
                     )
+            if env.channel == ChannelKind.EMAIL and thr.situation_id:
+                resolve_superseded_sibling_threads_on_outbound(
+                    session,
+                    self._cipher,
+                    keys,
+                    replied_thread_id=thr.thread_id,
+                    outbound_utc=env.occurred_at_utc,
+                    recipient_handles=(*env.to_handles, *env.cc_handles),
+                    self_aliases=self_aliases,
+                    clock=self._clock,
+                )
 
         return {
             "thread_id": thr.thread_id,

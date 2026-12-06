@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import datetime
 import logging
+import re
 from typing import Any, Final
 
 from sqlalchemy import select
@@ -41,6 +43,7 @@ from mail_organizer_v1.contracts.enums import (
     ThreadWorkflowState,
     UiZone,
 )
+from mail_organizer_v1.contracts.envelopes import extract_topic_slot_facets
 from mail_organizer_v1.contracts.errors import CrmExportPrivacyBlockedError
 from mail_organizer_v1.contracts.ports import (
     CalendarProviderPort,
@@ -54,6 +57,10 @@ from mail_organizer_v1.contracts.ports import (
 from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
 from mail_organizer_v1.domain.commitment_machine import fulfill_commitment_cross_channel
 from mail_organizer_v1.domain.gap_one_tap_chase import format_internal_email_o1_subject
+from mail_organizer_v1.domain.thread_state_machine import (
+    ThreadFsmSignal,
+    advance_thread_workflow_state,
+)
 from mail_organizer_v1.normalizers.claim_fingerprint import compute_root_claim_hash
 from mail_organizer_v1.orchestrator.learning_flywheel import LearningFlywheel
 from mail_organizer_v1.platform_ext.vault_pool import SovereignVaultPool, format_utc_iso, parse_utc_iso
@@ -65,7 +72,14 @@ from mail_organizer_v1.storage.repositories import (
     ThreadAndEventRepo,
     canonicalize_handle,
 )
-from mail_organizer_v1.storage.vault_models import StaffChaseModel, StagedDraftModel
+from mail_organizer_v1.storage.vault_models import (
+    AttachmentVaultModel,
+    ContactModel,
+    SituationModel,
+    StaffChaseModel,
+    StagedDraftModel,
+    ThreadModel,
+)
 
 logger = logging.getLogger("mail_organizer_v1.orchestrator.outbox")
 
@@ -194,7 +208,13 @@ class UndoHoldCoordinator:
                     if thread is not None
                     else draft.send_after_utc
                 )
-                if self._mail_port is not None:
+                if (
+                    self._mail_port is not None
+                    and (thread is None or thread.channel == ChannelKind.EMAIL)
+                    and not ext_thread_id.startswith(
+                        ("wa:", "call:", "mtg:", "meeting:", "tr_thr:", "ext:", "o1:")
+                    )
+                ):
                     has_drift = await self._mail_port.has_external_sent_reply_since(
                         clean_tid,
                         user_id,
@@ -231,6 +251,15 @@ class UndoHoldCoordinator:
                                 loss_aversion_banner=thread.loss_aversion_banner,
                                 thread_id=thread.thread_id,
                                 now_utc=now_utc,
+                            )
+                            resolve_superseded_sibling_threads_on_outbound(
+                                session,
+                                self._cipher,
+                                keys,
+                                replied_thread_id=thread.thread_id,
+                                outbound_utc=now_utc,
+                                recipient_handles=(*draft.to_handles, *draft.cc_handles),
+                                clock=self._clock,
                             )
                         superseded_ids.append(draft.draft_id)
                         continue
@@ -576,6 +605,15 @@ class OutboxTransmitterDispatcher:
                                     channel=ResolutionChannelTag.EMAIL,
                                 )
                                 cmt_repo.upsert_commitment(fulfilled)
+                        resolve_superseded_sibling_threads_on_outbound(
+                            session,
+                            self._cipher,
+                            keys,
+                            replied_thread_id=thr.thread_id,
+                            outbound_utc=now_utc,
+                            recipient_handles=(*to_handles, *cc_handles),
+                            clock=self._clock,
+                        )
 
         return True, sent_msg_id
 
@@ -703,8 +741,390 @@ class OutboxTransmitterDispatcher:
         return True, note_id
 
 
+_NUDGE_NUM_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:v\d+(?:\.\d+)+|\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_SIGNOFF_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:thanks|thank you|regards|best|best regards|cheers|warm regards|--|-\s*\w+|hi\s+\w+|hello\s+\w+|dear\s+\w+)\b.*$",
+    re.IGNORECASE,
+)
+_HOLD_SITUATION_VALUES: Final[frozenset[str]] = frozenset(
+    {
+        "AMBIGUOUS_DUPLICATE_OR_NEW",
+        "UNVERIFIED_THIRD_PARTY_REVOCATION",
+        "PENDING_REVOCATION_CONFIRM",
+    }
+)
+
+
+def _strip_greeting_and_signoff_words(text: str) -> list[str]:
+    kept_lines: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _SIGNOFF_LINE_RE.match(ln) and len(ln.split()) <= 5:
+            continue
+        kept_lines.append(ln)
+    body = " ".join(kept_lines) if kept_lines else (text or "")
+    return re.findall(r"[a-z0-9.]+", body.lower())
+
+
+def resolve_superseded_sibling_threads_on_outbound(
+    session: Session,
+    cipher: VaultCipherPort,
+    keys: UnlockedVaultKeys,
+    *,
+    replied_thread_id: str,
+    outbound_utc: datetime,
+    recipient_handles: Sequence[str] = (),
+    self_aliases: Collection[str] = (),
+    clock: ClockPort | None = None,
+) -> list[str]:
+    """Transition older open same-situation, same-counterparty EMAIL siblings via `CONFIRMED_OFF_THREAD`.
+
+    Enforces 4 strict guards so distinct threads are never hidden:
+    1. Identical non-null `situation_id` (already faceted by `(Project, Slot Facet)`).
+    2. Same inbound counterparty (`sender_contact_id` or `sender_handle` covered by `replied_thread_id`).
+    3. `latest_inbound_utc <= outbound_utc`.
+    4. Zero uncovered facets, zero attachments on sibling, zero broader external `CC` recipients, and zero holds/chases.
+    """
+    clk = clock if clock is not None else SystemUtcClock()
+    thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    contact_repo = ContactAndIdentityRepo(session, cipher, keys, clock=clk)
+    cmt_repo = CommitmentAndOccasionRepo(session, cipher, keys, clock=clk)
+
+    rep_thr = thr_repo.get_thread_by_id(replied_thread_id)
+    if rep_thr is None or not rep_thr.situation_id:
+        return []
+    sit_row = session.get(SituationModel, rep_thr.situation_id)
+    if sit_row is not None and sit_row.status in _HOLD_SITUATION_VALUES:
+        return []
+
+    self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+    rep_evs = thr_repo.list_thread_events(rep_thr.thread_id)
+    rep_cids: set[str] = {
+        e.sender_contact_id
+        for e in rep_evs
+        if e.direction == EventDirection.INBOUND and e.sender_contact_id
+    }
+    covered_handles: set[str] = {
+        canonicalize_handle(h) for h in recipient_handles if str(h).strip()
+    }
+    for ov_k in ("sender_handle",):
+        ov_v = str(rep_thr.overlay_meta.get(ov_k) or "").strip()
+        if ov_v and ov_v != "counterparty@example.com":
+            covered_handles.add(canonicalize_handle(ov_v))
+    for ov_list_k in ("to_handles", "cc_handles"):
+        raw_l = rep_thr.overlay_meta.get(ov_list_k)
+        if isinstance(raw_l, list):
+            for item in raw_l:
+                if str(item).strip():
+                    covered_handles.add(canonicalize_handle(str(item)))
+
+    for h_str in list(covered_handles):
+        c_match = contact_repo.get_by_handle(h_str)
+        if c_match is not None:
+            rep_cids.add(c_match.contact_id)
+    for cid in list(rep_cids):
+        cm_obj = session.get(ContactModel, cid)
+        if cm_obj is not None:
+            c_dto = contact_repo._decode_contact(cm_obj)
+            if c_dto.primary_handle:
+                covered_handles.add(canonicalize_handle(c_dto.primary_handle))
+
+    rep_inb_txt = " ".join(
+        e.normalized_text for e in rep_evs if e.direction == EventDirection.INBOUND
+    )
+    rep_facets = set(extract_topic_slot_facets(rep_thr.subject, rep_inb_txt)) - {
+        "general_alignment"
+    }
+
+    cand_rows = session.scalars(
+        select(ThreadModel).where(
+            ThreadModel.situation_id == rep_thr.situation_id,
+            ThreadModel.ui_zone == UiZone.ACTION_QUEUE.value,
+            ThreadModel.channel == ChannelKind.EMAIL.value,
+            ThreadModel.thread_id != rep_thr.thread_id,
+        )
+    ).all()
+
+    resolved_ids: list[str] = []
+    for sib_row in cand_rows:
+        if sib_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
+            continue
+        sib_thr = thr_repo._decode_thread(sib_row)
+        # Guard 4: Active holds / chases
+        if sib_thr.pre_t0_bucket is not None or sib_thr.workflow_state in {
+            ThreadWorkflowState.PENDING_CONTACT_DISAMBIGUATION,
+            ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
+        }:
+            continue
+        open_chase = session.scalar(
+            select(StaffChaseModel.chase_id)
+            .where(
+                StaffChaseModel.thread_id == sib_thr.thread_id,
+                StaffChaseModel.status.in_(
+                    [
+                        StaffChaseStatus.PENDING_REPLY.value,
+                        StaffChaseStatus.AMOUNT_MISMATCH_HOLD.value,
+                    ]
+                ),
+            )
+            .limit(1)
+        )
+        if open_chase is not None:
+            continue
+
+        sib_evs = thr_repo.list_thread_events(sib_thr.thread_id)
+        sib_inb_evs = [e for e in sib_evs if e.direction == EventDirection.INBOUND]
+        if not sib_inb_evs:
+            continue
+
+        # Guard 1: Same counterparty
+        sib_cids = {e.sender_contact_id for e in sib_inb_evs if e.sender_contact_id}
+        sib_sh = canonicalize_handle(str(sib_thr.overlay_meta.get("sender_handle") or ""))
+        same_cp = bool(sib_cids & rep_cids) or (bool(sib_sh) and sib_sh in covered_handles)
+        if not same_cp:
+            continue
+
+        # Guard 2: Chronologically preceding `outbound_utc`
+        latest_sib_inb = max(e.occurred_at_utc for e in sib_inb_evs)
+        if latest_sib_inb > outbound_utc:
+            continue
+
+        # Guard 3a: Zero attachments on sibling thread
+        sib_eids = [e.event_id for e in sib_evs]
+        has_sib_att = (
+            session.scalar(
+                select(AttachmentVaultModel.vault_file_id)
+                .where(AttachmentVaultModel.source_event_id.in_(sib_eids))
+                .limit(1)
+            )
+            is not None
+        )
+        if has_sib_att:
+            continue
+
+        # Guard 3b: Zero uncovered topic facets on sibling thread
+        sib_inb_txt = " ".join(e.normalized_text for e in sib_inb_evs)
+        sib_facets = set(extract_topic_slot_facets(sib_thr.subject, sib_inb_txt)) - {
+            "general_alignment"
+        }
+        if rep_facets and sib_facets and not (sib_facets <= rep_facets):
+            continue
+
+        # Guard 3c: Zero extra CC stakeholders on sibling thread missing from replied thread
+        raw_sib_cc = sib_thr.overlay_meta.get("cc_handles")
+        sib_cc = (
+            {canonicalize_handle(str(x)) for x in raw_sib_cc if str(x).strip()} - self_set
+            if isinstance(raw_sib_cc, list)
+            else set()
+        )
+        if sib_cc and not (sib_cc <= (covered_handles - self_set)):
+            continue
+
+        # Apply PROC-D09 `CONFIRMED_OFF_THREAD -> RESOLVED` (`BRIEFING_WAITING`)
+        fsm_res = advance_thread_workflow_state(
+            sib_thr.workflow_state,
+            ThreadFsmSignal(
+                trigger="CONFIRMED_OFF_THREAD",
+                channel=sib_thr.channel,
+            ),
+        )
+        sib_row.workflow_state = fsm_res.next_state.value
+        sib_row.ui_zone = fsm_res.ui_zone.value
+        sib_row.ball_in_court = fsm_res.ball_in_court.value
+        sib_row.allow_one_tap_approve = 0
+        thr_repo.update_thread_overlay_meta(
+            sib_thr.thread_id,
+            {"resolved_by_sibling_thread_id": rep_thr.thread_id},
+        )
+        for cmt in cmt_repo.list_commitments_by_filter(thread_id=sib_thr.thread_id):
+            if (
+                cmt.direction.value == "OWED_BY_ME"
+                and cmt.status.value in {"COMMITTED", "REQUESTED", "PARTIAL_OPEN"}
+            ):
+                cmt_repo.upsert_commitment(
+                    fulfill_commitment_cross_channel(cmt, channel=ResolutionChannelTag.EMAIL)
+                )
+        resolved_ids.append(sib_thr.thread_id)
+
+    session.flush()
+    return resolved_ids
+
+
+def consolidate_duplicate_unanswered_nudges(
+    session: Session,
+    cipher: VaultCipherPort,
+    keys: UnlockedVaultKeys,
+    *,
+    self_aliases: Collection[str] = (),
+    clock: ClockPort | None = None,
+) -> list[str]:
+    """Fold older pure-duplicate unanswered EMAIL nudges in `ACTION_QUEUE` to `BRIEFING_WAITING`.
+
+    Keeps the newest thread in `ACTION_QUEUE` and moves an older thread ONLY when both share:
+    - identical non-null `situation_id` and identical sender (`sender_contact_id` or `sender_handle`),
+    - `0` attachments, `0` extra CC recipients, and `0` active holds/chases on the older thread, AND
+    - high core-word overlap (`>= 0.70`, e.g. repeat nudge) OR a short `<= 25`-word single-parameter ask
+      whose explicit numeric/version tokens are identical to the newer thread.
+    """
+    clk = clock if clock is not None else SystemUtcClock()
+    thr_repo = ThreadAndEventRepo(session, cipher, keys, clock=clk)
+    self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
+
+    action_rows = session.scalars(
+        select(ThreadModel).where(
+            ThreadModel.ui_zone == UiZone.ACTION_QUEUE.value,
+            ThreadModel.channel == ChannelKind.EMAIL.value,
+            ThreadModel.situation_id.is_not(None),
+        )
+    ).all()
+
+    grouped: dict[tuple[str, str], list[tuple[ThreadModel, Any, list[Any], datetime]]] = {}
+    for row in action_rows:
+        if row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
+            continue
+        assert row.situation_id is not None
+        sit_m = session.get(SituationModel, row.situation_id)
+        if sit_m is not None and sit_m.status in _HOLD_SITUATION_VALUES:
+            continue
+        t_dto = thr_repo._decode_thread(row)
+        if t_dto.pre_t0_bucket is not None or t_dto.workflow_state in {
+            ThreadWorkflowState.PENDING_CONTACT_DISAMBIGUATION,
+            ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
+        }:
+            continue
+        evs = thr_repo.list_thread_events(t_dto.thread_id)
+        inb = [e for e in evs if e.direction == EventDirection.INBOUND]
+        if not inb or evs[-1].direction == EventDirection.OUTBOUND:
+            continue
+        sender_key = inb[-1].sender_contact_id or canonicalize_handle(
+            str(t_dto.overlay_meta.get("sender_handle") or "")
+        )
+        if not sender_key:
+            continue
+        latest_ts = max(e.occurred_at_utc for e in inb)
+        grouped.setdefault((row.situation_id, sender_key), []).append(
+            (row, t_dto, evs, latest_ts)
+        )
+
+    folded_ids: list[str] = []
+    for (_sid, _skey), items in grouped.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda x: (x[3], x[0].thread_id))
+        newest_row, newest_dto, newest_evs, _ = items[-1]
+        newest_inb_txt = " ".join(
+            e.normalized_text for e in newest_evs if e.direction == EventDirection.INBOUND
+        )
+        newest_words = set(_strip_greeting_and_signoff_words(newest_inb_txt))
+        newest_nums = set(_NUDGE_NUM_TOKEN_RE.findall(newest_inb_txt.lower()))
+        newest_facets = set(extract_topic_slot_facets(newest_dto.subject, newest_inb_txt)) - {
+            "general_alignment"
+        }
+        raw_new_cc = newest_dto.overlay_meta.get("cc_handles")
+        new_cc = (
+            {canonicalize_handle(str(x)) for x in raw_new_cc if str(x).strip()} - self_set
+            if isinstance(raw_new_cc, list)
+            else set()
+        )
+        raw_new_to = newest_dto.overlay_meta.get("to_handles")
+        new_to = (
+            {canonicalize_handle(str(x)) for x in raw_new_to if str(x).strip()} - self_set
+            if isinstance(raw_new_to, list)
+            else set()
+        )
+        new_cov = new_cc | new_to
+
+        for old_row, old_dto, old_evs, _ in items[:-1]:
+            open_chase = session.scalar(
+                select(StaffChaseModel.chase_id)
+                .where(
+                    StaffChaseModel.thread_id == old_dto.thread_id,
+                    StaffChaseModel.status.in_(
+                        [
+                            StaffChaseStatus.PENDING_REPLY.value,
+                            StaffChaseStatus.AMOUNT_MISMATCH_HOLD.value,
+                        ]
+                    ),
+                )
+                .limit(1)
+            )
+            if open_chase is not None:
+                continue
+            has_att = (
+                session.scalar(
+                    select(AttachmentVaultModel.vault_file_id)
+                    .where(AttachmentVaultModel.source_event_id.in_([e.event_id for e in old_evs]))
+                    .limit(1)
+                )
+                is not None
+            )
+            if has_att:
+                continue
+            raw_old_cc = old_dto.overlay_meta.get("cc_handles")
+            old_cc = (
+                {canonicalize_handle(str(x)) for x in raw_old_cc if str(x).strip()} - self_set
+                if isinstance(raw_old_cc, list)
+                else set()
+            )
+            if old_cc and not (old_cc <= new_cov):
+                continue
+
+            old_inb_txt = " ".join(
+                e.normalized_text for e in old_evs if e.direction == EventDirection.INBOUND
+            )
+            old_facets = set(extract_topic_slot_facets(old_dto.subject, old_inb_txt)) - {
+                "general_alignment"
+            }
+            if newest_facets and old_facets and not (old_facets <= newest_facets):
+                continue
+
+            old_word_list = _strip_greeting_and_signoff_words(old_inb_txt)
+            old_words = set(old_word_list)
+            union_w = old_words | newest_words
+            jacc = (len(old_words & newest_words) / len(union_w)) if union_w else 0.0
+            old_nums = set(_NUDGE_NUM_TOKEN_RE.findall(old_inb_txt.lower()))
+
+            is_near_verbatim = jacc >= 0.70 or (bool(old_words) and old_words <= newest_words)
+            is_short_same_param_nudge = (
+                len(old_word_list) <= 25
+                and bool(old_nums)
+                and old_nums == newest_nums
+                and bool(old_facets)
+                and old_facets == newest_facets
+            )
+            if not (is_near_verbatim or is_short_same_param_nudge):
+                continue
+
+            fsm_res = advance_thread_workflow_state(
+                old_dto.workflow_state,
+                ThreadFsmSignal(
+                    trigger="CONFIRMED_OFF_THREAD",
+                    channel=old_dto.channel,
+                ),
+            )
+            old_row.workflow_state = fsm_res.next_state.value
+            old_row.ui_zone = fsm_res.ui_zone.value
+            old_row.ball_in_court = fsm_res.ball_in_court.value
+            old_row.allow_one_tap_approve = 0
+            thr_repo.update_thread_overlay_meta(
+                old_dto.thread_id,
+                {"superseded_by_thread_id": newest_row.thread_id},
+            )
+            folded_ids.append(old_dto.thread_id)
+
+    session.flush()
+    return folded_ids
+
+
 __all__ = [
     "APP_ID",
     "UndoHoldCoordinator",
     "OutboxTransmitterDispatcher",
+    "resolve_superseded_sibling_threads_on_outbound",
+    "consolidate_duplicate_unanswered_nudges",
 ]

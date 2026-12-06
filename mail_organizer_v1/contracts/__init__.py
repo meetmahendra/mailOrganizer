@@ -140,6 +140,8 @@ from mail_organizer_v1.contracts.envelopes import (
     extract_topic_slot_facets,
     format_faceted_situation_title,
     has_explicit_parameter_token,
+    is_automated_system_notice_text,
+    is_trivial_chat_ack_noise,
     slot_matches_facets,
 )
 from mail_organizer_v1.contracts.errors import (
@@ -359,6 +361,8 @@ __all__ = [
     "has_explicit_parameter_token",
     "format_faceted_situation_title",
     "slot_matches_facets",
+    "is_automated_system_notice_text",
+    "is_trivial_chat_ack_noise",
     # Ports
     "VaultSessionHandle",
     "QuestionSpecPort",

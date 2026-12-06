@@ -931,6 +931,10 @@ class DesktopAndAdminSurfaceService:
                         ev_dict["occurred_short"] = ev.occurred_at_utc.strftime("%b %d, %H:%M UTC")
                         ev_dict["display_text"] = disp_txt
                         ev_dict["is_current_thread"] = ev.thread_id == active_tid
+                        if ev.thread_id != active_tid and ev.channel == ChannelKind.EMAIL:
+                            sib_t = thr_repo.get_thread_by_id(ev.thread_id)
+                            if sib_t is not None and sib_t.subject and sib_t.subject != "(no subject)":
+                                ev_dict["source_subject"] = sib_t.subject[:64]
                         return ev_dict
 
                     for ev_own in four_leg.thread_events:

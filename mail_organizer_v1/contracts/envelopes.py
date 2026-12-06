@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 import re
 from typing import Literal
@@ -805,6 +805,115 @@ def select_winning_active_atoms(
     return tuple(winners)
 
 
+_AUTOMATED_SYSTEM_SUBJECT_RE: re.Pattern[str] = re.compile(
+    r"(?:\bgstr-[123][ab]?\b.*(?:filed|return|summary|acknowledg|confirmation|submission|pending\s+filing)|"
+    r"\b(?:validity\s+of\s+)?e-?way\s+bill\s+number\s+\d+\s+is\s+expiring\b|"
+    r"\bsubscription\s+renewal\s+reminder\b|"
+    r"\bstorage\s+quota\s+alert\s+for\s+your\s+organization\b|"
+    r"\bsecurity\s+alert:\s*new\s+device\s+login\b|"
+    r"\bnew\s+device\s+login\s+detected\b|"
+    r"\bautomated\s+notification\s+from\s+the\s+e-?way\s+bill\b|"
+    r"^(?:status\s+alert:\s*your\s+delhivery\s+package|delhivery\s+shipment\s+update:\s*waybill)\b|"
+    r"^(?:instaalert:\s*update\s+on\s+your\s+hdfc\s+bank\s+account|hdfc\s+bank\s+credit\s+advice:\s*inward\s+remittance|account\s+alert:\s*inr\s+[\d,]+\s+credited\s+to\s+your\s+current\s+account)\b)",
+    re.IGNORECASE,
+)
+_NOREPLY_PREFIXES: tuple[str, ...] = (
+    "noreply@",
+    "no-reply@",
+    "donotreply@",
+    "do-not-reply@",
+    "notifications@",
+    "alerts@",
+)
+_TRIVIAL_CHAT_ACK_WORDS: frozenset[str] = frozenset(
+    {
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "yes",
+        "yep",
+        "sure",
+        "thanks",
+        "thank",
+        "you",
+        "thx",
+        "ty",
+        "noted",
+        "ack",
+        "acknowledged",
+        "got",
+        "it",
+        "great",
+        "cool",
+        "fine",
+        "done",
+        "haan",
+        "ji",
+        "acha",
+        "accha",
+        "theek",
+        "thik",
+        "hai",
+    }
+)
+
+
+def is_automated_system_notice_text(
+    subject: str,
+    sender_handle: str = "",
+    headers_map: Mapping[str, str] | None = None,
+) -> bool:
+    """Pure L0 check for automated SaaS/portal/courier/bank system alerts (exempting legal notices)."""
+    subj = (subject or "").strip()
+    low_subj = subj.lower()
+    if any(
+        kw in low_subj
+        for kw in ("show cause", "summons", "subpoena", "assessment order", "demand notice")
+    ):
+        return False
+    sender_c = (sender_handle or "").strip().lower()
+    if "<" in sender_c and ">" in sender_c:
+        sender_c = sender_c.split("<", 1)[1].split(">", 1)[0].strip()
+    hdrs = {k.strip().lower(): v.strip().lower() for k, v in (headers_map or {}).items()}
+    is_noreply = sender_c.startswith(_NOREPLY_PREFIXES)
+    if _AUTOMATED_SYSTEM_SUBJECT_RE.search(subj) is not None:
+        return True
+    if is_noreply and (
+        low_subj.startswith(
+            (
+                "notice:",
+                "alert:",
+                "security alert:",
+                "status alert:",
+                "account alert:",
+                "instaalert:",
+            )
+        )
+        or "auto-submitted" in hdrs
+    ):
+        return True
+    return False
+
+
+def is_trivial_chat_ack_noise(text: str) -> bool:
+    """Return True for standalone 1-2 word chat acks or typo-corrections (`'Ok.'`, `'*blueprint'`) with zero parameters."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if has_explicit_parameter_token(stripped):
+        return False
+    # Typo-correction star token (`*blueprint`, `*schedule`)
+    if stripped.startswith("*") and len(stripped.split()) <= 2:
+        return True
+    words = re.findall(r"[a-z0-9]+", stripped.lower())
+    if not words:
+        return True
+    if len(words) <= 2 and all(w in _TRIVIAL_CHAT_ACK_WORDS for w in words):
+        return True
+    return False
+
+
 def format_trusted_atoms_xml(
     atoms: Sequence[SemanticAtomDto],
     *,
@@ -881,6 +990,8 @@ __all__ = [
     "has_explicit_parameter_token",
     "format_faceted_situation_title",
     "slot_matches_facets",
+    "is_automated_system_notice_text",
+    "is_trivial_chat_ack_noise",
     "select_winning_active_atoms",
     "format_trusted_atoms_xml",
 ]

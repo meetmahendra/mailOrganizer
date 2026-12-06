@@ -100,6 +100,8 @@ from mail_organizer_v1.contracts.envelopes import (
     VoiceGistPill,
     dedup_repeated_text_block,
     extract_topic_slot_facets,
+    is_automated_system_notice_text,
+    is_trivial_chat_ack_noise,
     select_winning_active_atoms,
     slot_matches_facets,
 )
@@ -4566,49 +4568,23 @@ def assemble_four_leg_thread_evidence(
     target_facets = extract_topic_slot_facets(thread.subject, combined_ask_context)
     is_general = "general_alignment" in target_facets
 
-    # Deduplicate own_events + same-facet email events in `thread.situation_id`
-    sit_events = (
-        thr_repo.list_situation_events(
-            thread.situation_id,
-            fallback_thread_id=thread_id,
-            dedup_by_claim_hash=True,
-        )
-        if thread.situation_id
-        else list(own_events)
-    )
-    own_eids = {ev.event_id for ev in own_events}
+    # ── Leg 1: Strictly thread-local events (`ev.thread_id == thread_id`) ─────
     primary_thread_events: list[InteractionEventRecord] = []
     seen_claim_keys: set[tuple[str, str, str]] = set()
     seen_norm_bodies: set[tuple[str, str, str]] = set()
 
-    for ev in sit_events:
+    for ev in own_events:
         ck = (ev.direction.value, ev.sender_contact_id or "", ev.root_claim_hash)
         norm_b = " ".join(ev.normalized_text.split()).casefold()
         nk = (ev.direction.value, ev.sender_contact_id or "", norm_b)
-        if ev.event_id in own_eids:
-            if (not ev.root_claim_hash or ck not in seen_claim_keys) and (
-                len(norm_b) < 12 or nk not in seen_norm_bodies
-            ):
-                if ev.root_claim_hash:
-                    seen_claim_keys.add(ck)
-                if len(norm_b) >= 12:
-                    seen_norm_bodies.add(nk)
-                primary_thread_events.append(ev)
-            continue
-        # Only include sibling EMAIL events in primary stream if their facet matches `target_facets`
-        if ev.channel == ChannelKind.EMAIL:
-            sib_thr = thr_repo.get_thread_by_id(ev.thread_id)
-            sib_subj = sib_thr.subject if sib_thr is not None else ""
-            ev_facets = extract_topic_slot_facets(sib_subj, ev.normalized_text)
-            if is_general or bool(set(target_facets) & set(ev_facets)):
-                if (not ev.root_claim_hash or ck not in seen_claim_keys) and (
-                    len(norm_b) < 12 or nk not in seen_norm_bodies
-                ):
-                    if ev.root_claim_hash:
-                        seen_claim_keys.add(ck)
-                    if len(norm_b) >= 12:
-                        seen_norm_bodies.add(nk)
-                    primary_thread_events.append(ev)
+        if (not ev.root_claim_hash or ck not in seen_claim_keys) and (
+            len(norm_b) < 12 or nk not in seen_norm_bodies
+        ):
+            if ev.root_claim_hash:
+                seen_claim_keys.add(ck)
+            if len(norm_b) >= 12:
+                seen_norm_bodies.add(nk)
+            primary_thread_events.append(ev)
 
     primary_thread_events.sort(key=lambda e: (e.occurred_at_utc, e.event_id))
     primary_eids = {e.event_id for e in primary_thread_events}
@@ -4647,6 +4623,19 @@ def assemble_four_leg_thread_evidence(
         cross_predicates.append(InteractionEventModel.project_id == thread.project_id)
     if thread.situation_id:
         cross_predicates.append(InteractionEventModel.situation_id == thread.situation_id)
+    if thread.situation_id:
+        sit_thread_ids = list(
+            session.scalars(
+                select(ThreadModel.thread_id).where(
+                    ThreadModel.situation_id == thread.situation_id,
+                    ThreadModel.channel.notin_(
+                        [ChannelKind.WHATSAPP.value, ChannelKind.WHATSAPP_ZIP.value]
+                    ),
+                )
+            ).all()
+        )
+        if sit_thread_ids:
+            cross_predicates.append(InteractionEventModel.thread_id.in_(sit_thread_ids))
     if participant_cids:
         cross_predicates.append(InteractionEventModel.sender_contact_id.in_(tuple(participant_cids)))
 
@@ -4710,23 +4699,45 @@ def assemble_four_leg_thread_evidence(
                     continue
                 candidate_cross_rows[ev_m.event_id] = ev_m
 
-    # Filter cross-channel candidates to matching topic facets & stratify (earliest CNT + latest REV)
+    # Filter cross-channel & sibling-thread candidates to matching topic facets & stratify (CNT + REV)
     facet_buckets: dict[str, list[InteractionEventRecord]] = {}
     for ev_m in candidate_cross_rows.values():
         dec_ev = thr_repo._decode_event(ev_m)
         parent_t = session.get(ThreadModel, dec_ev.thread_id)
-        p_subj = thr_repo._decode_thread(parent_t).subject if parent_t is not None else ""
-        ev_txt = (dec_ev.recap_highlights or dec_ev.normalized_text or "").strip()
-        if not ev_txt:
+        if parent_t is not None and parent_t.ui_zone == UiZone.AUTO_SWEPT.value:
             continue
+        p_thr_dto = thr_repo._decode_thread(parent_t) if parent_t is not None else None
+        p_subj = p_thr_dto.subject if p_thr_dto is not None else ""
+        p_sender_h = str(p_thr_dto.overlay_meta.get("sender_handle") or "") if p_thr_dto is not None else ""
+        if not p_sender_h and dec_ev.sender_contact_id:
+            s_cm = session.get(ContactModel, dec_ev.sender_contact_id)
+            if s_cm is not None:
+                p_sender_h = contact_repo._decode_contact(s_cm).primary_handle
+        if dec_ev.channel == ChannelKind.EMAIL and is_automated_system_notice_text(p_subj, p_sender_h):
+            continue
+
+        ev_txt = (dec_ev.recap_highlights or dec_ev.normalized_text or "").strip()
+        if not ev_txt or is_trivial_chat_ack_noise(ev_txt):
+            continue
+
+        # Exclude EMAIL threads explicitly bound to a DIFFERENT faceted situation under the same project
+        if (
+            dec_ev.channel == ChannelKind.EMAIL
+            and thread.situation_id is not None
+            and parent_t is not None
+            and parent_t.situation_id is not None
+            and parent_t.situation_id != thread.situation_id
+        ):
+            continue
+
         ev_facets = extract_topic_slot_facets(p_subj, ev_txt)
-        same_sit = bool(thread.situation_id and dec_ev.situation_id == thread.situation_id)
+        same_sit = bool(thread.situation_id and (dec_ev.situation_id == thread.situation_id or (parent_t is not None and parent_t.situation_id == thread.situation_id)))
         matched_facets = (
             ev_facets
             if is_general
             else tuple(f for f in ev_facets if f in target_facets)
         )
-        if not matched_facets and not (same_sit and dec_ev.channel != ChannelKind.EMAIL and ev_facets == ("general_alignment",)):
+        if not matched_facets and not (same_sit and ev_facets == ("general_alignment",)):
             continue
         bucket_key = matched_facets[0] if matched_facets else "general_alignment"
         facet_buckets.setdefault(bucket_key, []).append(dec_ev)
@@ -4734,8 +4745,8 @@ def assemble_four_leg_thread_evidence(
     corroborating_map: dict[str, InteractionEventRecord] = {}
     for b_evs in facet_buckets.values():
         b_evs.sort(key=lambda e: (e.occurred_at_utc, e.event_id))
-        # Always preserve earliest baseline (CNT), up to last 3 recent updates, and newest truth (REV)
-        selected_slice = [b_evs[0], *b_evs[-3:]] if len(b_evs) > 1 else b_evs
+        # Preserve earliest baseline (CNT) + up to last 5 recent updates including newest truth (REV)
+        selected_slice = [b_evs[0], *b_evs[-5:]] if len(b_evs) > 1 else b_evs
         for s_ev in selected_slice:
             ck = (s_ev.direction.value, s_ev.sender_contact_id or "", s_ev.root_claim_hash)
             norm_b = " ".join(s_ev.normalized_text.split()).casefold()

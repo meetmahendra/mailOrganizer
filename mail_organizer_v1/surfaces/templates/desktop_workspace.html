@@ -496,6 +496,9 @@
         <li class="stream-card" data-channel="{{ ev.channel }}">
           <div class="card-meta-row">
             <span class="badge badge--channel">{{ t('apps.mail_organizer.desktop.channel_dir_badge', channel=ev.channel, direction=ev.direction) }}</span>
+            {% if ev.source_subject %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.sibling_subject_badge', subject=ev.source_subject) }}</span>
+            {% endif %}
             {% if ev.speaker_tier %}
             <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=ev.speaker_tier) }}</span>
             {% endif %}
@@ -516,6 +519,9 @@
         <li class="stream-card" data-channel="{{ ev.channel }}">
           <div class="card-meta-row">
             <span class="badge badge--channel">{{ t('apps.mail_organizer.desktop.channel_dir_badge', channel=ev.channel, direction=ev.direction) }}</span>
+            {% if ev.source_subject %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.sibling_subject_badge', subject=ev.source_subject) }}</span>
+            {% endif %}
             {% if ev.speaker_tier %}
             <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=ev.speaker_tier) }}</span>
             {% endif %}

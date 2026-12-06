@@ -2071,5 +2071,432 @@ async def test_batch_remediation_5_issues_end_to_end(tmp_path: Path) -> None:
     await container.vault_pool.close_all_and_zero_ram()
 
 
+@pytest.mark.asyncio
+async def test_sibling_thread_separation_off_thread_resolution_and_nudge_guards(
+    tmp_path: Path,
+) -> None:
+    """Verify strict Leg-1 thread isolation, Leg-2 sibling/noise rules, 4-guard CONFIRMED_OFF_THREAD, and nudge dedup."""
+    from datetime import timedelta
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core_platform.app.auth.jwt_utils import create_jwt_token
+    from mail_organizer_v1.contracts.enums import (
+        ChannelKind,
+        DekScope,
+        EventDirection,
+        RecipientAction,
+        RelationshipTier,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+    from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
+        consolidate_duplicate_unanswered_nudges,
+        resolve_superseded_sibling_threads_on_outbound,
+    )
+    from mail_organizer_v1.plugin import MailOrganizerApplication
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        ProjectAndSituationRepo,
+        ThreadAndEventRepo,
+        VaultProfileAndConsentRepo,
+        assemble_four_leg_thread_evidence,
+    )
+    from mail_organizer_v1.surfaces.desktop_and_admin_routes import (
+        create_desktop_and_admin_router,
+    )
+
+    now = datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        tmp_path / "vaults_sib_root",
+        clock=clock,
+        mail_port=_RecordingMailPort(),
+    )
+    app_inst = MailOrganizerApplication(
+        container=container,
+        settings=container.settings,
+        clock=clock,
+    )
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+        s = h_seed.session
+        k = h_seed.keys
+        p_repo = VaultProfileAndConsentRepo(s, container.cipher, k, clock=clock)
+        c_repo = ContactAndIdentityRepo(s, container.cipher, k, clock=clock)
+        proj_repo = ProjectAndSituationRepo(s, container.cipher, k, clock=clock)
+        t_repo = ThreadAndEventRepo(s, container.cipher, k, clock=clock)
+
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        markus = c_repo.upsert_contact(
+            handle="markus@nordiccloud.se",
+            display_name="Markus Keller",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        lukas = c_repo.upsert_contact(
+            handle="+442079460004",
+            display_name="Lukas Holm",
+            relationship_tier=RelationshipTier.STAFF,
+            now_utc=now,
+        )
+        delhivery_c = c_repo.upsert_contact(
+            handle="noreply@delhivery.com",
+            display_name="Delhivery Alerts",
+            relationship_tier=RelationshipTier.VENDOR,
+            now_utc=now,
+        )
+        assert markus is not None and lukas is not None and delhivery_c is not None
+
+        proj = proj_repo.upsert_project(
+            project_name="Supply Chain Control Tower Blueprint",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit_sched = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint — Delivery Schedule",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            anchor_entities=("delivery_delay_days",),
+            sources_badge=(ChannelKind.EMAIL.value, ChannelKind.WHATSAPP.value),
+            last_activity_utc=now,
+        )
+        sit_hours = proj_repo.create_or_update_situation(
+            canonical_title="Supply Chain Control Tower Blueprint — Billable Effort",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            anchor_entities=("billable_hours",),
+            sources_badge=(ChannelKind.EMAIL.value,),
+            last_activity_utc=now,
+        )
+
+        # Older schedule thread (Aug 5: "Please push the delivery schedule by 29 days.")
+        thr_sched_old = t_repo.upsert_thread(
+            external_thread_id="ext_sched_old",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.READY_TO_SEND,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Supply Chain Control Tower Blueprint schedule",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(days=15),
+        )
+        t_repo.append_event(
+            thread_id=thr_sched_old.thread_id,
+            external_msg_id="m_sched_old_1",
+            root_claim_hash="rch_sched_old_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=15),
+            raw_body="Hello Priya,\n\nPlease push the delivery schedule by 29 days.\n\n-- Markus",
+            normalized_text="Hello Priya,\n\nPlease push the delivery schedule by 29 days.\n\n-- Markus",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        # Sibling schedule thread WITH an extra Finance CC stakeholder (must NEVER be auto-resolved off-thread!)
+        thr_sched_cc_guard = t_repo.upsert_thread(
+            external_thread_id="ext_sched_cc",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.READY_TO_SEND,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Supply Chain Control Tower Blueprint schedule — Finance review",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            overlay_meta={
+                "sender_handle": "markus@nordiccloud.se",
+                "cc_handles": ["finance@nordiccloud.se"],
+            },
+            now_utc=now - timedelta(days=14),
+        )
+        t_repo.append_event(
+            thread_id=thr_sched_cc_guard.thread_id,
+            external_msg_id="m_sched_cc_1",
+            root_claim_hash="rch_sched_cc_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=14),
+            raw_body="Looping Finance on the 29 days schedule adjustment.",
+            normalized_text="Looping Finance on the 29 days schedule adjustment.",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        # Newer schedule thread (Aug 14 inbound + Priya's 33-day outbound reply!)
+        thr_sched_new = t_repo.upsert_thread(
+            external_thread_id="ext_sched_new",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Supply Chain Control Tower Blueprint delivery timeline",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            overlay_meta={
+                "sender_handle": "markus@nordiccloud.se",
+                "to_handles": ["markus@nordiccloud.se"],
+                "cc_handles": [],
+            },
+            now_utc=now - timedelta(days=1),
+        )
+        t_repo.append_event(
+            thread_id=thr_sched_new.thread_id,
+            external_msg_id="m_sched_new_1",
+            root_claim_hash="rch_sched_new_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=6),
+            raw_body="Is the expected delivery delay on the Supply Chain Control Tower Blueprint going to stretch to 29 days?",
+            normalized_text="Is the expected delivery delay on the Supply Chain Control Tower Blueprint going to stretch to 29 days?",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+        t_repo.append_event(
+            thread_id=thr_sched_new.thread_id,
+            external_msg_id="m_sched_new_out",
+            root_claim_hash="rch_sched_new_out",
+            direction=EventDirection.OUTBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=1),
+            raw_body="Hello Markus,\n\nThe expected delivery delay is 33 days, rather than 29 days.",
+            normalized_text="Hello Markus,\n\nThe expected delivery delay is 33 days, rather than 29 days.",
+            sender_contact_id=None,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        # WhatsApp corroboration ("33 days") + 1-word chat ack noise ("Ok.", "*blueprint") + Delhivery notice noise
+        thr_wa = t_repo.upsert_thread(
+            external_thread_id="wa:+442079460004",
+            channel=ChannelKind.WHATSAPP,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="(no subject)",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            now_utc=now - timedelta(days=6),
+        )
+        for idx_w, w_txt in enumerate(
+            ("Ok.", "*blueprint", "Supply chain delivery is delayed by 33 days.")
+        ):
+            t_repo.append_event(
+                thread_id=thr_wa.thread_id,
+                external_msg_id=f"wamid_noise_{idx_w}",
+                root_claim_hash=f"rch_wa_{idx_w}",
+                direction=EventDirection.INBOUND,
+                channel=ChannelKind.WHATSAPP,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=now - timedelta(days=6, minutes=10 - idx_w),
+                raw_body=w_txt,
+                normalized_text=w_txt,
+                sender_contact_id=lukas.contact_id,
+                project_id=proj.project_id,
+                situation_id=sit_sched.situation_id,
+            )
+
+        thr_delhivery = t_repo.upsert_thread(
+            external_thread_id="ext_delhivery",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.LOW,
+            subject="Status Alert: Your Delhivery package 03754339993 is Picked up",
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+            overlay_meta={"sender_handle": "noreply@delhivery.com"},
+            now_utc=now - timedelta(days=2),
+        )
+        t_repo.append_event(
+            thread_id=thr_delhivery.thread_id,
+            external_msg_id="m_delhivery_1",
+            root_claim_hash="rch_delhivery_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(days=2),
+            raw_body="Dear Customer, activity update regarding your package booked through Delhivery delivery service.",
+            normalized_text="Dear Customer, activity update regarding your package booked through Delhivery delivery service.",
+            sender_contact_id=delhivery_c.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_sched.situation_id,
+        )
+
+        # Two duplicate unanswered nudges on Billable Hours ("450 hours?") — must NOT be touched by schedule reply,
+        # and nudge consolidator folds older one into BRIEFING_WAITING while keeping newest in ACTION_QUEUE!
+        thr_hrs_dup1 = t_repo.upsert_thread(
+            external_thread_id="ext_hrs_dup1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.READY_TO_SEND,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(hours=5),
+        )
+        t_repo.append_event(
+            thread_id=thr_hrs_dup1.thread_id,
+            external_msg_id="m_hrs_dup1",
+            root_claim_hash="rch_hrs_dup1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=5),
+            raw_body="Priya,\n\nThought we scoped this at 450 hours?",
+            normalized_text="Priya,\n\nThought we scoped this at 450 hours?",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+
+        thr_hrs_dup2 = t_repo.upsert_thread(
+            external_thread_id="ext_hrs_dup2",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.READY_TO_SEND,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+            overlay_meta={"sender_handle": "markus@nordiccloud.se", "cc_handles": []},
+            now_utc=now - timedelta(hours=3),
+        )
+        t_repo.append_event(
+            thread_id=thr_hrs_dup2.thread_id,
+            external_msg_id="m_hrs_dup2",
+            root_claim_hash="rch_hrs_dup2",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now - timedelta(hours=3),
+            raw_body="Priya,\n\nThought we scoped this at 450 hours?\n\nThanks,\nMarkus",
+            normalized_text="Priya,\n\nThought we scoped this at 450 hours?\n\nThanks,\nMarkus",
+            sender_contact_id=markus.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit_hours.situation_id,
+        )
+
+        # 1. Verify strict Leg 1 vs Leg 2 separation & noise filtering on `thr_sched_old`
+        ev4_old = assemble_four_leg_thread_evidence(
+            s,
+            container.cipher,
+            k,
+            thread_id=thr_sched_old.thread_id,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+            now_utc=now,
+        )
+        assert len(ev4_old.thread_events) == 1
+        assert all(e.thread_id == thr_sched_old.thread_id for e in ev4_old.thread_events)
+        assert "Please push the delivery schedule by 29 days" in ev4_old.thread_events[0].normalized_text
+
+        corr_texts = [e.normalized_text for e in ev4_old.corroborating_events]
+        # Sibling emails + 33-day WhatsApp ARE in corroborating_events (and all_scoped_events)
+        assert any("33 days, rather than 29 days" in t for t in corr_texts)
+        assert any("delayed by 33 days" in t for t in corr_texts)
+        # Noise ("Ok.", "*blueprint", Delhivery notice, and Billable Hours 450h email) is EXCLUDED!
+        assert not any(t in {"Ok.", "*blueprint"} for t in corr_texts)
+        assert not any("Delhivery" in t for t in corr_texts)
+        assert not any("450 hours" in t for t in corr_texts)
+
+        # 2. Verify 4-Guard `CONFIRMED_OFF_THREAD` resolves `thr_sched_old` while protecting `thr_sched_cc_guard` & `sit_hours`!
+        resolved_sibs = resolve_superseded_sibling_threads_on_outbound(
+            s,
+            container.cipher,
+            k,
+            replied_thread_id=thr_sched_new.thread_id,
+            outbound_utc=now - timedelta(days=1),
+            recipient_handles=("markus@nordiccloud.se",),
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        assert thr_sched_old.thread_id in resolved_sibs
+        assert thr_sched_cc_guard.thread_id not in resolved_sibs
+
+        old_after = t_repo.get_thread_by_id(thr_sched_old.thread_id)
+        cc_after = t_repo.get_thread_by_id(thr_sched_cc_guard.thread_id)
+        assert old_after is not None and cc_after is not None
+        assert old_after.ui_zone == UiZone.BRIEFING_WAITING
+        assert old_after.workflow_state == ThreadWorkflowState.RESOLVED
+        assert old_after.overlay_meta.get("resolved_by_sibling_thread_id") == thr_sched_new.thread_id
+        # Extra-CC sibling stayed safely in ACTION_QUEUE!
+        assert cc_after.ui_zone == UiZone.ACTION_QUEUE
+
+        # 3. Verify unanswered duplicate nudge consolidation on Billable Hours (`dup1` folded, `dup2` stays active)
+        folded = consolidate_duplicate_unanswered_nudges(
+            s,
+            container.cipher,
+            k,
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            clock=clock,
+        )
+        assert thr_hrs_dup1.thread_id in folded
+        assert thr_hrs_dup2.thread_id not in folded
+        dup1_after = t_repo.get_thread_by_id(thr_hrs_dup1.thread_id)
+        dup2_after = t_repo.get_thread_by_id(thr_hrs_dup2.thread_id)
+        assert dup1_after is not None and dup2_after is not None
+        assert dup1_after.ui_zone == UiZone.BRIEFING_WAITING
+        assert dup2_after.ui_zone == UiZone.ACTION_QUEUE
+
+    # 4. Verify Desktop Column 2 renders `Thread: Supply Chain Control Tower Blueprint delivery timeline` badge on sibling email
+    web_app = FastAPI()
+    web_app.include_router(create_desktop_and_admin_router(app_inst.desktop_service))
+    jwt_tok = create_jwt_token(
+        principal_id=str(uid),
+        roles=["inbox_user"],
+        permitted_apps=["mail_organizer"],
+        tenant_id=tid,
+    )
+    with TestClient(web_app) as client:
+        client.cookies.set("admin_token", jwt_tok)
+        ws_resp = client.get(
+            f"/admin/apps/mail-organizer/workspace?thread_id={thr_sched_cc_guard.thread_id}"
+        )
+        assert ws_resp.status_code == 200
+        assert "Linked Omnichannel &amp; Sibling Thread Evidence" in ws_resp.text
+        assert "Thread: Supply Chain Control Tower Blueprint delivery timeline" in ws_resp.text
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+
+
 
 

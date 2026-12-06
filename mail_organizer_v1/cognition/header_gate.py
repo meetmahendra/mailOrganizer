@@ -22,7 +22,10 @@ from mail_organizer_v1.contracts.enums import (
     UiZone,
     UrgencyTier,
 )
-from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope
+from mail_organizer_v1.contracts.envelopes import (
+    RawIngressEnvelope,
+    is_automated_system_notice_text,
+)
 from mail_organizer_v1.storage.repositories import canonicalize_handle
 
 _BULK_PRECEDENCE: frozenset[str] = frozenset({"bulk", "list", "junk"})
@@ -51,22 +54,12 @@ def is_automated_system_notice(
     sender_handle: str = "",
     headers_map: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return True for automated SaaS/portal expiry, filing, renewal, or login-alert notices."""
-    subj = (subject or "").strip()
-    sender_c = canonicalize_handle(sender_handle)
-    hdrs = {k.strip().lower(): v.strip().lower() for k, v in (headers_map or {}).items()}
-    is_noreply = sender_c.startswith(_NOREPLY_HANDLE_PREFIXES)
-    if _AUTOMATED_PORTAL_SUBJECT_RE.search(subj) is not None:
-        return True
-    if is_noreply and (
-        subj.lower().startswith(("notice:", "alert:", "security alert:"))
-        or "auto-submitted" in hdrs
-    ) and not any(
-        kw in subj.lower()
-        for kw in ("show cause", "summons", "subpoena", "assessment order", "demand notice")
-    ):
-        return True
-    return False
+    """Return True for automated SaaS/portal/courier/bank expiry, filing, renewal, or alert notices."""
+    return is_automated_system_notice_text(
+        subject,
+        canonicalize_handle(sender_handle),
+        headers_map,
+    )
 
 
 def domain_of(handle: str) -> str:
