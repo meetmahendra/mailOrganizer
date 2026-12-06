@@ -3007,6 +3007,245 @@ async def test_jev_situation_matching_sys2_evidence_pinning_and_objection_guard(
     await container.vault_pool.close_all_and_zero_ram()
 
 
+@pytest.mark.asyncio
+async def test_outbound_provider_timestamp_sync_outbox_deferral_and_echo_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """Verify outbox 503 deferral (`0` premature SENT rows), provider `internalDate` stamping, and echo reconciliation."""
+    import httpx
+    from core_platform.app.outbox.queue import PlatformOutboxQueue
+    from mail_organizer_v1.adapters.gmail_adapter import GmailRestAdapter
+    from mail_organizer_v1.contracts.enums import (
+        DraftMode,
+        DraftStatus,
+        RecipientAction,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.envelopes import StagedDraftDto
+    from mail_organizer_v1.storage.repositories import DraftAndChaseRepo
+
+    wall_now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    sim_inb_utc = datetime(2026, 8, 17, 10, 0, 0, tzinfo=timezone.utc)
+    sim_sent_utc = datetime(2026, 8, 20, 13, 37, 35, tzinfo=timezone.utc)
+    sim_sent_ms = str(int(sim_sent_utc.timestamp() * 1000))
+    sim_echo_utc = datetime(2026, 8, 20, 14, 15, 0, tzinfo=timezone.utc)
+
+    clock = ManualSteppingClock(initial_utc=wall_now)
+    outbox = PlatformOutboxQueue(db_path=tmp_path / "outbox_ts_sync.db")
+    fail_next_send = True
+
+    def _mock_sos_gmail(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_next_send
+        path = request.url.path
+        if path.endswith("/settings/sendAs"):
+            return httpx.Response(
+                200,
+                json={
+                    "sendAs": [
+                        {
+                            "sendAsEmail": "priya.kulkarni@meridianadvisory.in",
+                            "verificationStatus": "accepted",
+                            "isPrimary": True,
+                        }
+                    ]
+                },
+            )
+        if path.endswith("/messages/send") and request.method == "POST":
+            if fail_next_send:
+                return httpx.Response(503, json={"error": "Transient upstream 503"})
+            return httpx.Response(200, json={"id": "2e0c517f172d7060", "threadId": "ext_ts_1"})
+        if path.endswith("/messages/2e0c517f172d7060") and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "2e0c517f172d7060",
+                    "threadId": "ext_ts_1",
+                    "labelIds": ["SENT"],
+                    "internalDate": sim_sent_ms,
+                },
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_sos_gmail))
+    try:
+        gmail_adapter = GmailRestAdapter(
+            base_url="http://127.0.0.1:8090/gmail/v1/users/me",
+            http_client=http_client,
+            outbox=outbox,
+            clock=clock,
+        )
+        gmail_adapter.register_user_oauth("meridian_global_advisory", 4, "ya29.sos_tok")
+
+        settings = MailOrganizerSettings(
+            default_tenant_id="meridian_global_advisory",
+            vaults_root_dir=tmp_path / "ts_sync_vaults",
+            platform_master_key_hex="ef" * 32,
+            enable_background_daemons=False,
+        )
+        container = MailOrganizerContainer(
+            settings=settings,
+            clock=clock,
+            mail_port=gmail_adapter,
+            outbox=outbox,
+            inference_port=DeterministicOfflineInferenceAdapter(),
+        )
+        tid = "meridian_global_advisory"
+        uid = 4
+        container.ensure_user_vault(tid, uid)
+
+        async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_init:
+            prof_repo = VaultProfileAndConsentRepo(
+                h_init.session, container.cipher, h_init.keys, clock=clock
+            )
+            prof_repo.upsert_user_profile(
+                current_title="Managing Partner",
+                self_aliases=("priya.kulkarni@meridianadvisory.in",),
+                owned_domains=("meridianadvisory.in",),
+                bootstrap_completed_utc=sim_inb_utc,
+                user_id=uid,
+            )
+            t_repo = ThreadAndEventRepo(h_init.session, container.cipher, h_init.keys, clock=clock)
+            d_repo = DraftAndChaseRepo(h_init.session, container.cipher, h_init.keys, clock=clock)
+            thr1 = t_repo.upsert_thread(
+                external_thread_id="ext_ts_1",
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                ui_zone=UiZone.BRIEFING_WAITING,
+                workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+                recipient_action=RecipientAction.ANSWER_QUESTION,
+                urgency_tier=UrgencyTier.NORMAL,
+                subject="Supply Chain Control Tower Blueprint - billable effort",
+                now_utc=wall_now,
+            )
+            t_repo.append_event(
+                thread_id=thr1.thread_id,
+                external_msg_id="m_inb_aug17",
+                root_claim_hash="rch_inb_aug17",
+                direction=EventDirection.INBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=sim_inb_utc,
+                raw_body="Are we still working off 380 hours?",
+                normalized_text="Are we still working off 380 hours?",
+            )
+            staged = d_repo.stage_or_bump_draft(
+                StagedDraftDto(
+                    draft_id="drf_ts_1",
+                    thread_id=thr1.thread_id,
+                    draft_version=1,
+                    status=DraftStatus.QUEUED_OUTBOX,
+                    draft_mode=DraftMode.FULL_PROSE_DRAFT,
+                    dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                    to_handles=("markus@nordiccloud.se",),
+                    cc_handles=(),
+                    subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+                    body_text="Confirmed at 380 hours.",
+                    voice_gist_pills=(),
+                    track_changes_html_tokens=(),
+                    readback_chips=(),
+                    attached_vault_ids=(),
+                    mixed_domain_warning=False,
+                    unshared_cloud_link_warning=False,
+                    unshared_drive_urls=(),
+                ),
+                now_utc=wall_now,
+            )
+            thr1_id = thr1.thread_id
+            drf1_id = staged.draft_id
+
+        payload = {
+            "tenant_id": tid,
+            "user_id": uid,
+            "thread_id": thr1_id,
+            "external_thread_id": "ext_ts_1",
+            "draft_id": drf1_id,
+            "draft_version": 1,
+            "to_handles": ["markus@nordiccloud.se"],
+            "cc_handles": [],
+            "subject": "Re: Supply Chain Control Tower Blueprint - billable effort",
+            "body_text": "Confirmed at 380 hours.",
+        }
+
+        # 1. Transient 503 -> returns (False, ...), keeps QUEUED_OUTBOX, writes 0 premature OUTBOUND events!
+        ok_fail, err_msg = await container.outbox_dispatcher.transmit("gmail_api", payload)
+        assert ok_fail is False and "503" in err_msg
+        async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_chk1:
+            t_r1 = ThreadAndEventRepo(h_chk1.session, container.cipher, h_chk1.keys, clock=clock)
+            d_r1 = DraftAndChaseRepo(h_chk1.session, container.cipher, h_chk1.keys, clock=clock)
+            d_after_503 = d_r1.get_draft(drf1_id)
+            assert d_after_503 is not None and d_after_503.status == DraftStatus.QUEUED_OUTBOX
+            evs_after_503 = t_r1.list_thread_events(thr1_id)
+            assert [e.direction for e in evs_after_503] == [EventDirection.INBOUND]
+
+        # 2. Retry succeeds (200 OK) -> stamps provider `internalDate` (Aug 20), NOT local wall-clock (Dec 6)!
+        fail_next_send = False
+        ok_sent, sent_id = await container.outbox_dispatcher.transmit("gmail_api", payload)
+        assert ok_sent is True and sent_id == "2e0c517f172d7060"
+        async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_chk2:
+            t_r2 = ThreadAndEventRepo(h_chk2.session, container.cipher, h_chk2.keys, clock=clock)
+            d_r2 = DraftAndChaseRepo(h_chk2.session, container.cipher, h_chk2.keys, clock=clock)
+            d_after_ok = d_r2.get_draft(drf1_id)
+            assert d_after_ok is not None and d_after_ok.status == DraftStatus.SENT
+            evs_after_ok = t_r2.list_thread_events(thr1_id)
+            out_evs = [e for e in evs_after_ok if e.direction == EventDirection.OUTBOUND]
+            assert len(out_evs) == 1
+            assert out_evs[0].occurred_at_utc == sim_sent_utc
+            thr_after_ok = t_r2.get_thread_by_id(thr1_id)
+            assert thr_after_ok is not None
+            assert thr_after_ok.updated_at_utc == sim_sent_utc
+
+        # 3. Pre-existing optimistic Dec 6 OUTBOUND row reconciles to Aug 20 on delta-poll echo (`0` duplicates)
+        async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_opt:
+            t_ro = ThreadAndEventRepo(h_opt.session, container.cipher, h_opt.keys, clock=clock)
+            t_ro.append_event(
+                thread_id=thr1_id,
+                external_msg_id="echo_msg_999",
+                root_claim_hash="rch_echo_999",
+                direction=EventDirection.OUTBOUND,
+                channel=ChannelKind.EMAIL,
+                dek_scope=DekScope.WORK,
+                occurred_at_utc=wall_now,
+                raw_body="Follow-up note.",
+                normalized_text="Follow-up note.",
+            )
+        echo_res = await container.enrichment_worker.process_omnichannel_envelope(
+            RawIngressEnvelope(
+                tenant_id=tid,
+                user_id=uid,
+                channel=ChannelKind.EMAIL,
+                external_msg_id="echo_msg_999",
+                external_thread_id="ext_ts_1",
+                direction=EventDirection.OUTBOUND,
+                sender_handle="priya.kulkarni@meridianadvisory.in",
+                sender_display_name="Priya Kulkarni",
+                to_handles=("markus@nordiccloud.se",),
+                cc_handles=(),
+                bcc_detected=False,
+                headers_map={},
+                spf_dkim_status="PASS",
+                subject="Re: Supply Chain Control Tower Blueprint - billable effort",
+                body_text="Follow-up note.",
+                occurred_at_utc=sim_echo_utc,
+            )
+        )
+        assert echo_res["deduplicated"] is True
+        assert echo_res["timestamp_reconciled"] is True
+        async with container.vault_pool.acquire_user_session(tid, uid, write=False) as h_chk3:
+            t_r3 = ThreadAndEventRepo(h_chk3.session, container.cipher, h_chk3.keys, clock=clock)
+            evs_final = t_r3.list_thread_events(thr1_id)
+            out_final = [e for e in evs_final if e.direction == EventDirection.OUTBOUND]
+            assert len(out_final) == 2
+            assert [e.occurred_at_utc for e in out_final] == [sim_sent_utc, sim_echo_utc]
+            thr_final = t_r3.get_thread_by_id(thr1_id)
+            assert thr_final is not None and thr_final.updated_at_utc == sim_echo_utc
+
+        await container.vault_pool.close_all_and_zero_ram()
+    finally:
+        await http_client.aclose()
+
+
 
 
 

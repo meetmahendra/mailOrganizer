@@ -188,6 +188,7 @@ from mail_organizer_v1.drafting.cascade_composer import (
     compose_team_cascade_draft,
 )
 from mail_organizer_v1.drafting.occasion_composer import compose_occasion_note
+from mail_organizer_v1.platform_ext.vault_pool import format_utc_iso
 from mail_organizer_v1.drafting.safety_verifier import (
     extract_cloud_drive_urls,
     verify_outbound_draft_safety,
@@ -1755,18 +1756,34 @@ class AsyncEnrichmentWorker:
                 is_solo_operator = prof.is_solo_operator
             already_exists = thr_repo.exists_event_by_external_id(env.external_msg_id)
 
+        sender_canon = canonicalize_handle(env.sender_handle)
+        is_owner_outbound = env.direction in {
+            EventDirection.OUTBOUND,
+            EventDirection.SMB_ECHO,
+        } or bool(sender_canon and sender_canon in self_aliases)
+
         if already_exists and not allow_resynthesize_existing:
+            ts_reconciled = False
+            if is_owner_outbound:
+                async with self._vault_pool.acquire_user_session(
+                    clean_tid, uid, write=True
+                ) as rec_handle:
+                    rec_keys: UnlockedVaultKeys = getattr(rec_handle, "keys")
+                    rec_thr_repo = ThreadAndEventRepo(
+                        rec_handle.session, self._cipher, rec_keys, clock=self._clock
+                    )
+                    ts_reconciled = rec_thr_repo.reconcile_event_occurred_at_by_external_id(
+                        env.external_msg_id,
+                        env.occurred_at_utc,
+                    )
             return {
                 "external_msg_id": env.external_msg_id,
                 "deduplicated": True,
+                "timestamp_reconciled": ts_reconciled,
             }
 
-        sender_canon = canonicalize_handle(env.sender_handle)
-
         # ── Step C: Handle OUTBOUND / SMB_ECHO native owner messages ──────────────
-        if env.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO} or (
-            sender_canon and sender_canon in self_aliases
-        ):
+        if is_owner_outbound:
             return await self._ingest_owner_outbound_envelope(
                 env,
                 self_aliases=self_aliases,
@@ -4974,6 +4991,7 @@ class AsyncEnrichmentWorker:
 
             outbound_overlay: dict[str, Any] = {
                 "external_thread_id": env.external_thread_id,
+                "event_occurred_at_utc": format_utc_iso(env.occurred_at_utc),
             }
             if env.to_handles:
                 outbound_overlay.setdefault(
@@ -4991,7 +5009,7 @@ class AsyncEnrichmentWorker:
                 ball_in_court=BallInCourt.COUNTERPARTY,
                 allow_one_tap_approve=False,
                 overlay_meta=outbound_overlay,
-                now_utc=now_utc,
+                now_utc=env.occurred_at_utc,
             )
             invalidated = draft_repo.invalidate_if_external_sent(
                 thr.thread_id, now_utc=now_utc

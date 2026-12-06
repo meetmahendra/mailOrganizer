@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
+import inspect
 import logging
 import re
 from typing import Any, Final
@@ -464,6 +465,28 @@ class OutboxTransmitterDispatcher:
 
         tenant_id = str(payload.get("tenant_id", "default_tenant")).strip()
         user_id = int(payload.get("user_id", 1))
+        if (
+            str(payload.get("operation", "")).strip() == "send_message"
+            and isinstance(payload.get("body"), Mapping)
+        ):
+            raw_req_fn = getattr(self._mail_port, "_request_gmail", None)
+            if callable(raw_req_fn):
+                resp = await raw_req_fn(
+                    str(payload.get("method", "POST")),
+                    str(payload.get("path", "/messages/send")),
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    json_body=payload["body"],
+                )
+                resp.raise_for_status()
+                raw_data = resp.json()
+                sent_raw_id = (
+                    str(raw_data.get("id", "sent-ok")).strip()
+                    if isinstance(raw_data, Mapping)
+                    else "sent-ok"
+                )
+                return True, sent_raw_id
+
         thread_id = str(payload.get("thread_id", "")).strip()
         chase_id = str(payload.get("chase_id", "")).strip()
         draft_id = str(payload.get("draft_id", "")).strip()
@@ -537,7 +560,18 @@ class OutboxTransmitterDispatcher:
                     if meta is not None and blob is not None:
                         attachments_payload.append((meta.filename, meta.mime_type, blob))
 
-        sent_msg_id = await self._mail_port.send_mime_message(
+        send_fn = self._mail_port.send_mime_message
+        send_kwargs: dict[str, Any] = {
+            "in_reply_to_msg_id": in_reply_to,
+            "attachments": attachments_payload,
+        }
+        try:
+            if "enqueue_on_transient_error" in inspect.signature(send_fn).parameters:
+                send_kwargs["enqueue_on_transient_error"] = False
+        except (TypeError, ValueError):
+            pass
+
+        sent_msg_id = await send_fn(
             tenant_id,
             user_id,
             ext_thread_id,
@@ -545,11 +579,22 @@ class OutboxTransmitterDispatcher:
             cc_handles,
             subject,
             body_text,
-            in_reply_to_msg_id=in_reply_to,
-            attachments=attachments_payload,
+            **send_kwargs,
         )
+        if sent_msg_id.startswith("OUTBOX:"):
+            return False, f"DEFERRED_IN_OUTBOX:{sent_msg_id}"
+
+        provider_sent_utc: datetime | None = None
+        resolve_ts_fn = getattr(self._mail_port, "resolve_message_timestamp_utc", None)
+        if callable(resolve_ts_fn):
+            maybe_ts = await resolve_ts_fn(tenant_id, user_id, sent_msg_id)
+            if isinstance(maybe_ts, datetime):
+                provider_sent_utc = maybe_ts
 
         now_utc = self._clock.now_utc()
+        effective_sent_utc = (
+            provider_sent_utc if provider_sent_utc is not None else now_utc
+        )
         async with self._vault_pool.acquire_user_session(
             tenant_id, user_id, write=True
         ) as w_handle:
@@ -580,7 +625,7 @@ class OutboxTransmitterDispatcher:
                         expected_version=draft_row.draft_version,
                         new_status=DraftStatus.SENT,
                         clear_send_after=True,
-                        now_utc=now_utc,
+                        now_utc=effective_sent_utc,
                     )
 
             if thread_id:
@@ -593,12 +638,20 @@ class OutboxTransmitterDispatcher:
                         direction=EventDirection.OUTBOUND,
                         channel=ChannelKind.EMAIL,
                         dek_scope=thr.dek_scope,
-                        occurred_at_utc=now_utc,
+                        occurred_at_utc=effective_sent_utc,
                         raw_body=body_text,
                         normalized_text=body_text.strip(),
                         situation_id=thr.situation_id,
                         project_id=thr.project_id,
                     )
+                    thr_row_upd = session.get(ThreadModel, thr.thread_id)
+                    if thr_row_upd is not None:
+                        sent_iso = format_utc_iso(effective_sent_utc)
+                        thr_repo.update_thread_overlay_meta(
+                            thr.thread_id,
+                            {"event_occurred_at_utc": sent_iso},
+                        )
+                        thr_row_upd.updated_at_utc = sent_iso
                     # Fulfill open OWED_BY_ME commitments on this thread when reply dispatches
                     if not chase_id:
                         for cmt in cmt_repo.list_commitments_by_filter(thread_id=thr.thread_id):
@@ -616,10 +669,14 @@ class OutboxTransmitterDispatcher:
                             self._cipher,
                             keys,
                             replied_thread_id=thr.thread_id,
-                            outbound_utc=now_utc,
+                            outbound_utc=effective_sent_utc,
                             recipient_handles=(*to_handles, *cc_handles),
                             clock=self._clock,
                         )
+                elif thr is not None and provider_sent_utc is not None:
+                    thr_repo.reconcile_event_occurred_at_by_external_id(
+                        sent_msg_id, provider_sent_utc
+                    )
 
         return True, sent_msg_id
 

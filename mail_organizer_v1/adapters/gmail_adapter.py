@@ -247,6 +247,46 @@ def _extract_mime_parts(
     )
 
 
+def _extract_gmail_message_timestamp(msg_json: Mapping[str, Any]) -> datetime | None:
+    """Extract authoritative UTC delivery timestamp from Gmail `internalDate` or `Date` header."""
+    internal_ms = msg_json.get("internalDate")
+    if internal_ms is not None and str(internal_ms).strip().isdigit():
+        return datetime.fromtimestamp(
+            int(str(internal_ms).strip()) / 1000.0, tz=timezone.utc
+        )
+    raw_payload = msg_json.get("payload")
+    payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+    raw_hdr_list = payload.get("headers")
+    raw_headers: list[Any] = raw_hdr_list if isinstance(raw_hdr_list, list) else []
+    date_val: str | None = None
+    for h_item in raw_headers:
+        if isinstance(h_item, Mapping) and str(h_item.get("name", "")).strip().lower() == "date":
+            date_val = str(h_item.get("value", "")).strip()
+            if date_val:
+                break
+    if not date_val and isinstance(msg_json.get("date"), str):
+        date_val = str(msg_json["date"]).strip()
+    if date_val:
+        try:
+            dt_parsed = parsedate_to_datetime(date_val)
+            return (
+                dt_parsed.replace(tzinfo=timezone.utc)
+                if dt_parsed.tzinfo is None
+                else dt_parsed.astimezone(timezone.utc)
+            )
+        except Exception:
+            try:
+                dt_iso = datetime.fromisoformat(date_val.replace("Z", "+00:00"))
+                return (
+                    dt_iso.replace(tzinfo=timezone.utc)
+                    if dt_iso.tzinfo is None
+                    else dt_iso.astimezone(timezone.utc)
+                )
+            except Exception:
+                return None
+    return None
+
+
 def _parse_gmail_message_to_envelope(
     tenant_id: str,
     user_id: int,
@@ -309,22 +349,7 @@ def _parse_gmail_message_to_envelope(
     else:
         spf_dkim = "UNKNOWN"
 
-    internal_ms = msg_json.get("internalDate")
-    occurred_utc: datetime | None = None
-    if internal_ms is not None and str(internal_ms).strip().isdigit():
-        occurred_utc = datetime.fromtimestamp(
-            int(str(internal_ms).strip()) / 1000.0, tz=timezone.utc
-        )
-    elif "date" in lower_headers:
-        try:
-            dt_parsed = parsedate_to_datetime(lower_headers["date"])
-            occurred_utc = (
-                dt_parsed.replace(tzinfo=timezone.utc)
-                if dt_parsed.tzinfo is None
-                else dt_parsed.astimezone(timezone.utc)
-            )
-        except Exception:
-            occurred_utc = None
+    occurred_utc = _extract_gmail_message_timestamp(msg_json)
     if occurred_utc is None:
         occurred_utc = fallback_utc
 
@@ -387,6 +412,7 @@ class GmailRestAdapter:
 
         self._oauth_states: dict[tuple[str, int], _UserOAuthState] = {}
         self._verified_send_as: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._sent_message_timestamps: dict[tuple[str, int, str], datetime] = {}
 
     def _client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -1296,6 +1322,7 @@ class GmailRestAdapter:
         mime_rfc2822_bytes: bytes | None = None,
         access_token: str | None = None,
         channel_mode: StaffChaseChannel | None = None,
+        enqueue_on_transient_error: bool = True,
     ) -> str:
         """Send MIME message via `POST /messages/send`, enqueueing in PlatformOutbox on 429/5xx."""
         verified_from = await self.resolve_verified_send_as(
@@ -1341,6 +1368,8 @@ class GmailRestAdapter:
                 json_body=req_json,
             )
             if resp.status_code == 429 or resp.status_code >= 500:
+                if not enqueue_on_transient_error:
+                    resp.raise_for_status()
                 return self._enqueue_gmail_outbox(
                     operation="send_message",
                     tenant_id=tenant_id,
@@ -1352,8 +1381,16 @@ class GmailRestAdapter:
                 )
             resp.raise_for_status()
             data = resp.json()
-            return str(data.get("id", "sent-ok")) if isinstance(data, dict) else "sent-ok"
+            if isinstance(data, dict):
+                sent_id = str(data.get("id", "sent-ok")).strip() or "sent-ok"
+                parsed_ts = _extract_gmail_message_timestamp(data)
+                if parsed_ts is not None:
+                    self._sent_message_timestamps[(tenant_id.strip(), int(user_id), sent_id)] = parsed_ts
+                return sent_id
+            return "sent-ok"
         except httpx.TransportError:
+            if not enqueue_on_transient_error:
+                raise
             return self._enqueue_gmail_outbox(
                 operation="send_message",
                 tenant_id=tenant_id,
@@ -1363,6 +1400,44 @@ class GmailRestAdapter:
                 request_body=req_json,
                 idempotency_seed=seed,
             )
+
+    async def resolve_message_timestamp_utc(
+        self,
+        tenant_id: str,
+        user_id: int,
+        external_msg_id: str,
+        *,
+        access_token: str | None = None,
+    ) -> datetime | None:
+        """Resolve authoritative Gmail/simulator `internalDate` or `Date` for a sent message ID."""
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        clean_mid = external_msg_id.strip()
+        if not clean_mid or clean_mid.startswith("OUTBOX:"):
+            return None
+        cached = self._sent_message_timestamps.get((clean_tid, uid, clean_mid))
+        if cached is not None:
+            return cached
+        try:
+            resp = await self._request_gmail(
+                "GET",
+                f"/messages/{clean_mid}",
+                tenant_id=clean_tid,
+                user_id=uid,
+                access_token=access_token,
+                params={"format": "metadata", "metadataHeaders": "Date"},
+            )
+            if not resp.is_success:
+                return None
+            data = resp.json()
+            if isinstance(data, Mapping):
+                parsed_ts = _extract_gmail_message_timestamp(data)
+                if parsed_ts is not None:
+                    self._sent_message_timestamps[(clean_tid, uid, clean_mid)] = parsed_ts
+                return parsed_ts
+        except Exception:
+            return None
+        return None
 
     async def dispatch_internal_staff_email(
         self,

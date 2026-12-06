@@ -2401,6 +2401,50 @@ class ThreadAndEventRepo(_BaseEncryptedRepo):
         )
         return found is not None
 
+    def reconcile_event_occurred_at_by_external_id(
+        self,
+        external_msg_id: str,
+        authoritative_occurred_at_utc: datetime,
+        *,
+        tolerance_seconds: float = 2.0,
+    ) -> bool:
+        """Update `InteractionEventModel.occurred_at_utc` & parent thread clock from provider `internalDate`."""
+        msg_hmac = self._hmac(external_msg_id)
+        row = self._session.scalar(
+            select(InteractionEventModel).where(
+                InteractionEventModel.external_msg_hmac == msg_hmac
+            )
+        )
+        if row is None:
+            return False
+        scope = DekScope(row.dek_scope)
+        if scope == DekScope.PERSONAL and not self._personal_unlocked:
+            return False
+        auth_utc = parse_utc_iso(format_utc_iso(authoritative_occurred_at_utc))
+        curr_utc = parse_utc_iso(row.occurred_at_utc)
+        if abs((auth_utc - curr_utc).total_seconds()) <= tolerance_seconds:
+            return False
+        row.occurred_at_utc = format_utc_iso(auth_utc)
+        thr_row = self._session.get(ThreadModel, row.thread_id)
+        if thr_row is not None:
+            all_ev_ts = [
+                parse_utc_iso(ts_str)
+                for ts_str in self._session.scalars(
+                    select(InteractionEventModel.occurred_at_utc).where(
+                        InteractionEventModel.thread_id == row.thread_id
+                    )
+                ).all()
+            ]
+            latest_ev_utc = max(all_ev_ts) if all_ev_ts else auth_utc
+            latest_iso = format_utc_iso(latest_ev_utc)
+            self.update_thread_overlay_meta(
+                row.thread_id,
+                {"event_occurred_at_utc": latest_iso},
+            )
+            thr_row.updated_at_utc = latest_iso
+        self._session.flush()
+        return True
+
     def get_persisted_embedding_by_external_id(
         self, external_msg_id: str
     ) -> tuple[float, ...] | None:
