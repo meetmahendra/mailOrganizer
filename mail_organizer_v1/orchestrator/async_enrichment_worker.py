@@ -2025,26 +2025,35 @@ class AsyncEnrichmentWorker:
             persisted_dense_vec: tuple[float, ...] | None = (
                 t_repo.get_persisted_embedding_by_external_id(env.external_msg_id)
             )
+            ev_existing = None
+            if existing_event_id is not None:
+                from mail_organizer_v1.storage.vault_models import (
+                    InteractionEventModel as _EvLookupModel,
+                )
+
+                ev_existing = id_sess.get(_EvLookupModel, existing_event_id)
+                if (
+                    ev_existing is not None
+                    and persisted_dense_vec is None
+                    and ev_existing.dense_embedding_enc is not None
+                ):
+                    persisted_dense_vec = t_repo._decode_event(ev_existing).dense_embedding
+
             existing_thr = t_repo.get_thread_by_external_id(env.external_thread_id)
+            if existing_thr is None and ev_existing is not None:
+                existing_thr = t_repo.get_thread_by_id(ev_existing.thread_id)
+
             if existing_thr is not None:
                 existing_thread_id = existing_thr.thread_id
                 existing_situation_id = existing_thr.situation_id
                 existing_project_id = existing_thr.project_id
                 prior_wf_state = existing_thr.workflow_state
                 prior_mgr_mode = existing_thr.managerial_mode
-                if existing_event_id is not None:
-                    from mail_organizer_v1.storage.vault_models import (
-                        InteractionEventModel as _EvLookupModel,
-                    )
-
-                    ev_existing = id_sess.get(_EvLookupModel, existing_event_id)
-                    if ev_existing is not None:
-                        if ev_existing.situation_id is not None:
-                            existing_situation_id = ev_existing.situation_id
-                        if ev_existing.project_id is not None and existing_project_id is None:
-                            existing_project_id = ev_existing.project_id
-                        if persisted_dense_vec is None and ev_existing.dense_embedding_enc is not None:
-                            persisted_dense_vec = t_repo._decode_event(ev_existing).dense_embedding
+                if ev_existing is not None:
+                    if ev_existing.situation_id is not None:
+                        existing_situation_id = ev_existing.situation_id
+                    if ev_existing.project_id is not None and existing_project_id is None:
+                        existing_project_id = ev_existing.project_id
 
                 four_leg = assemble_four_leg_thread_evidence(
                     id_sess,
@@ -5476,6 +5485,25 @@ class AsyncEnrichmentWorker:
                     now_utc=cur_thr.updated_at_utc,
                 )
         return inserted_any
+
+    async def ensure_corroboration_atoms_fresh(
+        self,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> bool:
+        """Ensure internal (`STAFF`/`OWNER`) omnichannel corroboration atoms for `thread_id` are fresh (`0` LLM once stamped)."""
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        lock_key = (clean_tid, uid, thread_id)
+        lock = self._thread_synthesis_locks.setdefault(lock_key, asyncio.Lock())
+
+        async with lock:
+            if (clean_tid, uid) not in self._reconciled_users:
+                await self.reconcile_deterministic_situations_zero_llm(clean_tid, uid)
+            return await self._backfill_unsynthesized_internal_corroboration_atoms(
+                clean_tid, uid, thread_id
+            )
 
     async def synthesize_thread_with_omnichannel_context(
         self,

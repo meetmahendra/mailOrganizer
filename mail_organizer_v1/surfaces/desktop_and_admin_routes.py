@@ -105,6 +105,7 @@ from mail_organizer_v1.contracts.envelopes import (
     dedup_repeated_text_block,
     extract_decimal_safe_questions,
     extract_topic_slot_facets,
+    has_explicit_parameter_token,
     humanize_slot_label,
     parse_atom_citation_meta,
     select_winning_active_atoms,
@@ -482,6 +483,11 @@ def mail_error_to_json_response(exc: MailOrganizerError) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=exc.to_error_payload())
 
 
+def _is_partial_panes_request(request: Request) -> bool:
+    """Return True when the progressive-enhancement client requests an in-place partial HTML swap."""
+    return (request.headers.get("x-partial-panes") or "").strip() == "1"
+
+
 def prefers_html_redirect(request: Request) -> bool:
     """Return True for native browser form navigations (`Accept: text/html`) vs JSON API callers."""
     accept = (request.headers.get("accept") or "").lower()
@@ -779,6 +785,19 @@ class DesktopAndAdminSurfaceService:
     # 1. `PROC-U05`: Desktop 4-Pane Workspace & Thread JSON APIs
     # ------------------------------------------------------------------------
 
+    async def synthesize_thread_on_demand(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> bool:
+        """Execute non-blocking background 4-leg synthesis / corroboration backfill for `thread_id`."""
+        synth_fn = self._card_service.on_demand_synthesizer
+        if synth_fn is None:
+            return False
+        return bool(await synth_fn(tenant_id, user_id, thread_id))
+
     async def render_desktop_workspace(
         self,
         *,
@@ -786,6 +805,7 @@ class DesktopAndAdminSurfaceService:
         user_id: int,
         selected_zone: UiZone | None = None,
         selected_thread_id: str | None = None,
+        skip_column1_zones: bool = False,
     ) -> dict[str, Any]:
         """Assemble the 4-Pane Desktop Triage Workspace context (`STEP_05B` § 1 `GET /workspace`)."""
         keys = self._card_service.resolve_keys(tenant_id, user_id)
@@ -793,11 +813,15 @@ class DesktopAndAdminSurfaceService:
         waiting_threads: list[dict[str, Any]] = []
         resolved_threads: list[dict[str, Any]] = []
         rescued_forgotten: list[dict[str, Any]] = []
+        all_threads = []
 
-        self.vault_session_open_count += 1
-        async with self._card_service.open_vault_session(tenant_id, user_id, write=False) as session:
-            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
-            all_threads = thr_repo.list_threads_by_zone(None)
+        if not (skip_column1_zones and selected_thread_id):
+            self.vault_session_open_count += 1
+            async with self._card_service.open_vault_session(
+                tenant_id, user_id, write=False
+            ) as session:
+                thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+                all_threads = thr_repo.list_threads_by_zone(None)
 
         for thr in all_threads:
             item_summary = {
@@ -851,11 +875,16 @@ class DesktopAndAdminSurfaceService:
             "loss_aversion_banner": "",
         }
         etag = '"empty:v0"'
+        needs_background_synthesis = False
 
         if active_tid is not None:
             claims = self._claims_for(tenant_id, user_id, active_tid)
             try:
-                active_state = await self._card_service.render_card_state(claims)
+                active_state = await self._card_service.render_card_state(
+                    claims,
+                    skip_blocking_synthesis=True,
+                    skip_external_drift_rpc=True,
+                )
                 etag = str(active_state["etag"])
             except KeyError:
                 active_state = None
@@ -927,9 +956,71 @@ class DesktopAndAdminSurfaceService:
                         self._cipher,
                         keys,
                         thread_id=active_tid,
+                        ram_index=self._card_service.get_pooled_ram_index(tenant_id, user_id),
                         self_aliases=self_aliases,
                         clock=self._clock,
                     )
+                    if thr_rec_curr is not None and four_leg.thread_events:
+                        inb_own = [
+                            e
+                            for e in four_leg.thread_events
+                            if e.direction == EventDirection.INBOUND
+                        ]
+                        latest_own_ev = inb_own[-1] if inb_own else four_leg.thread_events[-1]
+                        synth_marker = str(
+                            thr_rec_curr.overlay_meta.get("sys2_synthesized_event_id") or ""
+                        )
+                        if (
+                            thr_rec_curr.workflow_state
+                            == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                            and synth_marker != latest_own_ev.event_id
+                        ):
+                            needs_background_synthesis = True
+                        elif thr_rec_curr.situation_id:
+                            prior_bf_raw = str(
+                                thr_rec_curr.overlay_meta.get(
+                                    "internal_corrob_backfilled_upto_utc"
+                                )
+                                or ""
+                            ).strip()
+                            prior_bf_utc = parse_utc_iso(prior_bf_raw) if prior_bf_raw else None
+                            sit_non_cmt_atoms = [
+                                a
+                                for a in (
+                                    *four_leg.primary_atoms,
+                                    *four_leg.related_project_atoms,
+                                )
+                                if a.situation_id == thr_rec_curr.situation_id
+                                and not a.entity_slot_key.startswith("cmt_slot:")
+                            ]
+                            latest_at_utc = max(
+                                (a.valid_from_utc for a in sit_non_cmt_atoms), default=None
+                            )
+                            for c_ev in four_leg.corroborating_events:
+                                if c_ev.channel not in {
+                                    ChannelKind.WHATSAPP,
+                                    ChannelKind.VOICE_CALL,
+                                    ChannelKind.MEETING_AUDIO,
+                                }:
+                                    continue
+                                if (
+                                    latest_at_utc is not None
+                                    and c_ev.occurred_at_utc <= latest_at_utc
+                                ):
+                                    continue
+                                if (
+                                    prior_bf_utc is not None
+                                    and c_ev.occurred_at_utc <= prior_bf_utc
+                                ):
+                                    continue
+                                c_txt = (c_ev.normalized_text or "").strip()
+                                if (
+                                    c_txt
+                                    and not c_txt.endswith("?")
+                                    and has_explicit_parameter_token(c_txt)
+                                ):
+                                    needs_background_synthesis = True
+                                    break
                     channel_by_actor_cid: dict[str, str] = {}
 
                     def _format_event_vm(ev: Any) -> dict[str, Any]:
@@ -1181,6 +1272,7 @@ class DesktopAndAdminSurfaceService:
             "commitments": commitments_list,
             "attachments": attachments_list,
             "k1_chunks": k1_list,
+            "needs_background_synthesis": needs_background_synthesis,
             "etag": etag,
         }
 
@@ -2467,6 +2559,44 @@ def create_desktop_and_admin_router(
     router = APIRouter(tags=["mail_desktop_and_admin"])
     router.state_service = svc  # type: ignore[attr-defined]
 
+    async def _render_partial_html(
+        request: Request,
+        *,
+        tid: str,
+        uid: int,
+        thread_id: str | None,
+        skip_column1_zones: bool,
+        flash_message: str = "",
+        error_code: str = "",
+        error_message: str = "",
+        http_status: int = 200,
+    ) -> Response:
+        ws_state = await svc.render_desktop_workspace(
+            tenant_id=tid,
+            user_id=uid,
+            selected_zone=None,
+            selected_thread_id=thread_id,
+            skip_column1_zones=skip_column1_zones,
+        )
+        csrf_tok = request.cookies.get("csrf_token") or generate_csrf_token()
+        etag_val = str(ws_state["etag"])
+        html_resp: Response = templates.TemplateResponse(
+            request,
+            "desktop_workspace.html",
+            context={
+                **ws_state,
+                "csrf_token": csrf_tok,
+                "admin_app_prefix": ADMIN_APP_PREFIX,
+                "flash_message": flash_message,
+                "error_code": error_code,
+                "error_message": error_message,
+            },
+            status_code=http_status,
+            headers={"ETag": etag_val},
+        )
+        html_resp.set_cookie("csrf_token", csrf_tok, httponly=False, samesite="lax")
+        return html_resp
+
     # ── 1. Desktop 4-Pane Workspace (`GET /admin/apps/mail-organizer/workspace`) ──
     @router.get(f"{ADMIN_APP_PREFIX}/workspace", response_class=HTMLResponse)
     async def get_desktop_workspace(
@@ -2478,6 +2608,7 @@ def create_desktop_and_admin_router(
         tid = resolve_effective_tenant_id(request, ctx)
         uid = resolve_principal_user_id(ctx)
         sel_zone = UiZone(zone.strip().upper()) if zone and zone.strip() else None
+        skip_col1 = _is_partial_panes_request(request) and bool(thread_id and thread_id.strip())
 
         try:
             ws_state = await svc.render_desktop_workspace(
@@ -2485,6 +2616,7 @@ def create_desktop_and_admin_router(
                 user_id=uid,
                 selected_zone=sel_zone,
                 selected_thread_id=thread_id,
+                skip_column1_zones=skip_col1,
             )
         except MailOrganizerError as exc:
             return mail_error_to_json_response(exc)
@@ -2534,6 +2666,50 @@ def create_desktop_and_admin_router(
         html_resp.set_cookie("csrf_token", csrf_tok, httponly=False, samesite="lax")
         return html_resp
 
+    # ── 1a. Non-Blocking Background Synthesis API (`/api/threads/{thread_id}/synthesize` + prefixed) ──
+    @router.post("/api/threads/{thread_id}/synthesize")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/synthesize")
+    async def post_synthesize_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:inbox:read")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            synthesized = await svc.synthesize_thread_on_demand(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+            )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    flash_message="SYNTHESIZED" if synthesized else "",
+                )
+            return JSONResponse(
+                status_code=200,
+                content={"thread_id": thread_id, "synthesized": synthesized},
+            )
+        except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
+            return mail_error_to_json_response(exc)
+
     # ── 1b. Revocation Choices Update (`/api/threads/{thread_id}/revocations` + prefixed) ──
     @router.post("/api/threads/{thread_id}/revocations")
     @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/revocations")
@@ -2558,6 +2734,15 @@ def create_desktop_and_admin_router(
                 thread_id=thread_id,
                 keep_ids=keep_ids,
             )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    flash_message="REVOCATIONS_UPDATED",
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2566,6 +2751,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=res)
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2638,6 +2833,16 @@ def create_desktop_and_admin_router(
                 expected_draft_version=exp_ver,
                 if_match=request.headers.get("If-Match"),
             )
+            if _is_partial_panes_request(request):
+                st_val = str(out.get("draft", {}).get("status") or "STAGED")
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    flash_message=st_val,
+                )
             if prefers_html_redirect(request):
                 st_val = str(out.get("draft", {}).get("status") or "STAGED")
                 return _build_prg_redirect(
@@ -2647,6 +2852,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=out, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2713,6 +2928,15 @@ def create_desktop_and_admin_router(
                 if_match=if_match,
             )
             http_code = int(outcome.get("http_status", 200))
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message=str(outcome.get("status") or "APPROVED"),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2721,6 +2945,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=http_code, content=outcome, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2772,6 +3006,15 @@ def create_desktop_and_admin_router(
                 draft_id=draft_id,
                 expected_draft_version=exp_ver,
             )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message="UNDO_RESTORED",
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2780,6 +3023,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=out, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2807,6 +3060,15 @@ def create_desktop_and_admin_router(
                 user_id=uid,
                 thread_id=thread_id,
             )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message="RESOLVED",
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2815,6 +3077,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=out)
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2867,6 +3139,15 @@ def create_desktop_and_admin_router(
                 ),
                 relationship_tier=rel_tier,
             )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    flash_message=str(res.get("status") or "EXPORTED"),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2875,6 +3156,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=res)
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2922,6 +3213,15 @@ def create_desktop_and_admin_router(
                 entity_slot_key=str(payload.get("entity_slot_key") or "manual_context_note"),
                 if_match=request.headers.get("If-Match"),
             )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    flash_message=str(res.get("mode") or "CLUE_INJECTED"),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
@@ -2930,6 +3230,16 @@ def create_desktop_and_admin_router(
                 )
             return JSONResponse(status_code=200, content=res, headers={"ETag": etag})
         except MailOrganizerError as exc:
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=resolve_effective_tenant_id(request, ctx),
+                    uid=resolve_principal_user_id(ctx),
+                    thread_id=thread_id,
+                    skip_column1_zones=True,
+                    error_code=exc.error_code,
+                    error_message=str(exc),
+                )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",

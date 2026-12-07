@@ -41,7 +41,9 @@
         "admin_tier2_org": "Tier 2: Organization Directory, Holidays, and Privacy Policy",
         "admin_tier3_handover": "Tier 3: Mode B Audited Continuity Handover",
         "connectors_overview": "Omnichannel and Enterprise Ecosystem Connectors",
-        "connectors_imports": "Directory CSV, Holiday CSV, and WhatsApp Archive Imports"
+        "connectors_imports": "Directory CSV, Holiday CSV, and WhatsApp Archive Imports",
+        "loading_progress": "Loading workspace action",
+        "synthesizing_progress": "Synthesizing omnichannel context"
       },
       "holds": {
         "undo_grace_heading": "Sending in {seconds}s grace window",
@@ -186,7 +188,8 @@
         "atom_item": "{slot}: {rev} — {citation}",
         "commitment_item": "[{direction} | {status}] {title}",
         "chip_item": "{kind}: {canonical} ({raw})",
-        "thread_list_item": "[{urgency}] {subject}"
+        "thread_list_item": "[{urgency}] {subject}",
+        "synthesizing_context_notice": "Refreshing deep omnichannel synthesis in the background…"
       },
       "admin": {
         "page_title": "Mail Organizer — Zero-Content Admin & Continuity Console",

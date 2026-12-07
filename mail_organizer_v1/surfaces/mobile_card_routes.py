@@ -441,6 +441,7 @@ class MobileCardSurfaceService:
         calendar_port: CalendarProviderPort | None = None,
         inference_port: TriEngineInferencePort | None = None,
         on_demand_synthesizer: Callable[[str, int, str], Awaitable[bool]] | None = None,
+        corroboration_backfiller: Callable[[str, int, str], Awaitable[bool]] | None = None,
         outbox: PlatformOutboxQueue | None = None,
         audit_engine: AuditEngine | None = None,
         clock: ClockPort | None = None,
@@ -457,6 +458,7 @@ class MobileCardSurfaceService:
         self._calendar_port = calendar_port
         self._inference_port = inference_port
         self._on_demand_synthesizer = on_demand_synthesizer
+        self._corroboration_backfiller = corroboration_backfiller
         self._outbox = outbox
         self._audit_engine = audit_engine
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
@@ -467,10 +469,18 @@ class MobileCardSurfaceService:
         self._mem_engines: dict[tuple[str, int], sessionmaker[Session]] = {}
         self._default_keys: dict[tuple[str, int], UnlockedVaultKeys] = {}
         self._overlays: dict[tuple[str, int, str], ThreadCardOverlayMeta] = {}
+        self._pooled_ram_indices: dict[tuple[str, int], Any] = {}
 
     @property
     def clock(self) -> ClockPort:
         return self._clock
+
+    @property
+    def on_demand_synthesizer(self) -> Callable[[str, int, str], Awaitable[bool]] | None:
+        return self._on_demand_synthesizer
+
+    def get_pooled_ram_index(self, tenant_id: str, user_id: int) -> Any:
+        return self._pooled_ram_indices.get((tenant_id.strip(), int(user_id)))
 
     def issue_card_token(
         self,
@@ -545,6 +555,9 @@ class MobileCardSurfaceService:
             async with self._vault_port.acquire_user_session(
                 tenant_id, user_id, write=write
             ) as handle:
+                self._pooled_ram_indices[(tenant_id.strip(), int(user_id))] = getattr(
+                    handle, "ram_index", None
+                )
                 sess: Session = handle.session
                 yield sess
                 if write:
@@ -1033,9 +1046,12 @@ class MobileCardSurfaceService:
     async def render_card_state(
         self,
         claims: VerifiedCardTokenClaims,
+        *,
+        skip_blocking_synthesis: bool = False,
+        skip_external_drift_rpc: bool = False,
     ) -> dict[str, Any]:
         """Execute `GET /mail/triage/{card_token}` live re-verification and assemble `DecisionCardViewModel`."""
-        if self._on_demand_synthesizer is not None:
+        if not skip_blocking_synthesis and self._on_demand_synthesizer is not None:
             try:
                 await self._on_demand_synthesizer(
                     claims.tenant_id, claims.user_id, claims.thread_id
@@ -1063,7 +1079,8 @@ class MobileCardSurfaceService:
             # 1. Check external sent reply drift (`has_external_sent_reply_since` — EMAIL threads only)
             superseded_external = False
             if (
-                self._mail_port is not None
+                not skip_external_drift_rpc
+                and self._mail_port is not None
                 and thread.channel == ChannelKind.EMAIL
                 and not overlay.external_thread_id.startswith(
                     ("wa:", "call:", "mtg:", "meeting:", "tr_thr:")
@@ -1274,9 +1291,14 @@ class MobileCardSurfaceService:
         if_match: str | None = None,
     ) -> tuple[StagedDraftDto, str]:
         """Execute `POST /mail/triage/{card_token}/stage` (`PROC-C06` + `PROC-C07` + bump `draft_version`)."""
-        if self._on_demand_synthesizer is not None:
+        stage_backfiller = (
+            self._corroboration_backfiller
+            if self._corroboration_backfiller is not None
+            else self._on_demand_synthesizer
+        )
+        if stage_backfiller is not None:
             try:
-                await self._on_demand_synthesizer(
+                await stage_backfiller(
                     claims.tenant_id, claims.user_id, claims.thread_id
                 )
             except Exception:
@@ -1387,6 +1409,7 @@ class MobileCardSurfaceService:
                 self_aliases=self_aliases,
                 owned_domains=owned_domains,
                 external_recipient=is_ext_rcpt,
+                ram_index=self.get_pooled_ram_index(claims.tenant_id, claims.user_id),
                 clock=self._clock,
                 now_utc=now_utc,
             )

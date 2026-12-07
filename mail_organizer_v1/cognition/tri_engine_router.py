@@ -624,7 +624,7 @@ class TriEngineSandwichRouter:
         msg_id: str,
         packed: PackedPromptContext,
     ) -> tuple[Sys2SituationStanceSchema, Sys2GapAndRedactorSchema]:
-        sit_res = await self._inference.run_structured_sys2(
+        sit_coro = self._inference.run_structured_sys2(
             call_id=f"sys2_sit_{msg_id}",
             schema_cls=Sys2SituationStanceSchema,
             temp=0.0,
@@ -632,7 +632,7 @@ class TriEngineSandwichRouter:
             trusted_ctx=packed.trusted_ctx_xml,
             untrusted_data=packed.untrusted_data_xml,
         )
-        gap_res = await self._inference.run_structured_sys2(
+        gap_coro = self._inference.run_structured_sys2(
             call_id=f"sys2_gap_{msg_id}",
             schema_cls=Sys2GapAndRedactorSchema,
             temp=0.0,
@@ -640,6 +640,7 @@ class TriEngineSandwichRouter:
             trusted_ctx=packed.trusted_ctx_xml,
             untrusted_data=packed.untrusted_data_xml,
         )
+        sit_res, gap_res = await asyncio.gather(sit_coro, gap_coro)
         return sit_res, gap_res
 
     @staticmethod

@@ -4546,6 +4546,269 @@ async def test_unified_four_leg_synthesis_and_interactive_critique_resynthesis(
     await container.vault_pool.close_all_and_zero_ram()
 
 
+@pytest.mark.asyncio
+async def test_desktop_workspace_nonblocking_navigation_and_partial_pane_restage(
+    tmp_path: Path,
+) -> None:
+    """Verify non-blocking `<100ms` workspace GET, parallel `SYS2` + embedding reuse on `/synthesize`, and 1-trip `/stage`."""
+    import asyncio
+    from collections.abc import Sequence
+
+    from fastapi import FastAPI
+    import httpx
+
+    from core_platform.app.auth.jwt_utils import create_jwt_token
+    from mail_organizer_v1.cognition.llm_schema_adapter import (
+        DeterministicOfflineInferenceAdapter,
+        Sys2GapAndRedactorSchema,
+        Sys2SituationStanceSchema,
+    )
+    from mail_organizer_v1.contracts.clock import ManualSteppingClock
+    from mail_organizer_v1.contracts.enums import (
+        ChannelKind,
+        DekScope,
+        EventDirection,
+        RecipientAction,
+        RelationshipTier,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.orchestrator.container import MailOrganizerContainer
+    from mail_organizer_v1.plugin import MailOrganizerApplication
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        ProjectAndSituationRepo,
+        ThreadAndEventRepo,
+        VaultProfileAndConsentRepo,
+    )
+    from mail_organizer_v1.surfaces.desktop_and_admin_routes import (
+        ADMIN_APP_PREFIX,
+        create_desktop_and_admin_router,
+    )
+
+    class _ParallelTimingInferencePort(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sys2_schema_names: list[str] = []
+            self._in_flight_sys2: int = 0
+            self.max_concurrent_sys2: int = 0
+
+        async def run_structured_sys2(
+            self,
+            call_id: str,
+            schema_cls: type[Any],
+            temp: float,
+            max_in_tokens: int,
+            trusted_ctx: str,
+            untrusted_data: str,
+        ) -> Any:
+            self.sys2_schema_names.append(schema_cls.__name__)
+            self._in_flight_sys2 += 1
+            self.max_concurrent_sys2 = max(self.max_concurrent_sys2, self._in_flight_sys2)
+            try:
+                if schema_cls in (Sys2SituationStanceSchema, Sys2GapAndRedactorSchema):
+                    await asyncio.sleep(0.02)
+                return await super().run_structured_sys2(
+                    call_id, schema_cls, temp, max_in_tokens, trusted_ctx, untrusted_data
+                )
+            finally:
+                self._in_flight_sys2 -= 1
+
+    class _CountingEmbeddingPort:
+        def __init__(self) -> None:
+            self.embed_calls: int = 0
+
+        async def embed_texts(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+            self.embed_calls += 1
+            return [(0.25,) * 256 for _ in texts]
+
+    inf_port = _ParallelTimingInferencePort()
+    emb_port = _CountingEmbeddingPort()
+    mail_port = _RecordingMailPort()
+    now = datetime(2026, 8, 22, 9, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        tmp_path / "vaults_partial_workspace",
+        clock=clock,
+        inference_port=inf_port,
+        embedding_port=emb_port,
+        mail_port=mail_port,
+    )
+    mo_app = MailOrganizerApplication(container=container)
+    tid = "meridian_global_advisory"
+    uid = 4
+    container.ensure_user_vault(tid, uid)
+
+    async with container.vault_pool.acquire_user_session(tid, uid, write=True) as h_seed:
+        s = h_seed.session
+        k = h_seed.keys
+        p_repo = VaultProfileAndConsentRepo(s, container.cipher, k, clock=clock)
+        c_repo = ContactAndIdentityRepo(s, container.cipher, k, clock=clock)
+        proj_repo = ProjectAndSituationRepo(s, container.cipher, k, clock=clock)
+        t_repo = ThreadAndEventRepo(s, container.cipher, k, clock=clock)
+
+        p_repo.upsert_user_profile(
+            current_title="Managing Partner & Founder",
+            self_aliases=("priya.kulkarni@meridianadvisory.in",),
+            owned_domains=("meridianadvisory.in",),
+            bootstrap_completed_utc=now,
+            user_id=uid,
+        )
+        client_c = c_repo.upsert_contact(
+            handle="suresh.verma@finbridgebank.com",
+            display_name="Suresh Verma",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        assert client_c is not None
+        proj = proj_repo.upsert_project(
+            project_name="FinBridge Treasury Platform",
+            dek_scope=DekScope.WORK,
+            now_utc=now,
+        )
+        sit = proj_repo.create_or_update_situation(
+            canonical_title="FinBridge Treasury Platform — UAT Signoff",
+            dek_scope=DekScope.WORK,
+            project_id=proj.project_id,
+            last_activity_utc=now,
+        )
+
+        # Day-0 bootstrapped thread with empty external_thread_id (`""`) + persisted 256-D dense embedding
+        thr_day0 = t_repo.upsert_thread(
+            external_thread_id="",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="FinBridge UAT cutover signoff",
+            project_id=proj.project_id,
+            situation_id=sit.situation_id,
+            overlay_meta={
+                "sender_handle": "suresh.verma@finbridgebank.com",
+                "sender_display_name": "Suresh Verma",
+                "recipient_tier": RelationshipTier.CLIENT.value,
+            },
+            now_utc=now,
+        )
+        t_repo.append_event(
+            thread_id=thr_day0.thread_id,
+            external_msg_id="m_day0_uat_1",
+            root_claim_hash="rch_day0_uat_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now,
+            raw_body="Can you confirm Friday 18:00 IST cutover signoff for UAT?",
+            normalized_text="Can you confirm Friday 18:00 IST cutover signoff for UAT?",
+            sender_contact_id=client_c.contact_id,
+            project_id=proj.project_id,
+            situation_id=sit.situation_id,
+            dense_embedding=(0.125,) * 256,
+        )
+
+        thr_other = t_repo.upsert_thread(
+            external_thread_id="ext_other_2",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.ANSWER_QUESTION,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Secondary Vendor SLA Check",
+            project_id=proj.project_id,
+            situation_id=sit.situation_id,
+            now_utc=now,
+        )
+
+    fast_app = FastAPI()
+    fast_app.include_router(create_desktop_and_admin_router(mo_app.desktop_service))
+    jwt_tok = create_jwt_token(
+        principal_id=f"user_{uid}",
+        roles=["inbox_user"],
+        permitted_apps=["mail_organizer"],
+        tenant_id=tid,
+    )
+    auth_hdrs = {"Authorization": f"Bearer {jwt_tok}"}
+
+    transport = httpx.ASGITransport(app=fast_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Full GET /workspace does NOT block on SYS2 (`0` SYS2 calls) and flags background synthesis
+        r_full = await client.get(
+            f"{ADMIN_APP_PREFIX}/workspace?zone=ACTION_QUEUE&thread_id={thr_day0.thread_id}",
+            headers=auth_hdrs,
+        )
+        assert r_full.status_code == 200
+        assert inf_port.sys2_schema_names == []
+        assert 'data-needs-synthesis="true"' in r_full.text
+        assert 'aria-current="true"' in r_full.text
+        assert "progress" in r_full.text and "loading-spinner" in r_full.text
+        assert "Secondary Vendor SLA Check" in r_full.text
+        csrf_tok = r_full.cookies.get("csrf_token") or ""
+        assert csrf_tok
+
+        # 2. Partial GET /workspace (`X-Partial-Panes: 1`) skips Column-1 decryption of unrelated threads
+        r_partial = await client.get(
+            f"{ADMIN_APP_PREFIX}/workspace?zone=ACTION_QUEUE&thread_id={thr_day0.thread_id}",
+            headers={**auth_hdrs, "X-Partial-Panes": "1"},
+        )
+        assert r_partial.status_code == 200
+        assert inf_port.sys2_schema_names == []
+        assert "FinBridge UAT cutover signoff" in r_partial.text
+        assert "Secondary Vendor SLA Check" not in r_partial.text
+        assert thr_other.thread_id not in r_partial.text
+
+        # 3. Async POST .../synthesize runs SYS2 pair concurrently via `asyncio.gather` (`max_concurrent_sys2 >= 2`)
+        #    and reuses persisted dense embedding (`0` embed_texts calls even with empty external_thread_id!)
+        r_synth = await client.post(
+            f"{ADMIN_APP_PREFIX}/api/threads/{thr_day0.thread_id}/synthesize",
+            headers={
+                **auth_hdrs,
+                "Accept": "text/html",
+                "X-Partial-Panes": "1",
+                "X-CSRF-Token": csrf_tok,
+            },
+            data={"csrf_token": csrf_tok},
+        )
+        assert r_synth.status_code == 200
+        assert "Sys2SituationStanceSchema" in inf_port.sys2_schema_names
+        assert "Sys2GapAndRedactorSchema" in inf_port.sys2_schema_names
+        assert inf_port.max_concurrent_sys2 >= 2
+        assert emb_port.embed_calls == 0
+        assert 'data-needs-synthesis="false"' in r_synth.text
+
+        # 4. Partial POST .../stage (`X-Partial-Panes: 1`) returns 200 OK HTML in 1 round-trip (`0` 303 redirect)
+        #    and runs ONLY VoiceComposer (`0` redundant thread re-triage SYS2 calls!)
+        inf_port.sys2_schema_names.clear()
+        r_stage = await client.post(
+            f"{ADMIN_APP_PREFIX}/api/threads/{thr_day0.thread_id}/stage",
+            headers={
+                **auth_hdrs,
+                "Accept": "text/html",
+                "X-Partial-Panes": "1",
+                "X-CSRF-Token": csrf_tok,
+            },
+            data={
+                "csrf_token": csrf_tok,
+                "raw_voice_gist": "Confirm Friday 18:00 IST cutover signoff.",
+                "reply_all": "false",
+            },
+            follow_redirects=False,
+        )
+        assert r_stage.status_code == 200
+        assert "Sys2SituationStanceSchema" not in inf_port.sys2_schema_names
+        assert "Sys2GapAndRedactorSchema" not in inf_port.sys2_schema_names
+        assert len(inf_port.sys2_schema_names) == 1
+        assert 'role="status"' in r_stage.text
+        assert 'id="desktop-draft-body"' in r_stage.text
+
+    await container.vault_pool.close_all_and_zero_ram()
+
+
+
 
 
 

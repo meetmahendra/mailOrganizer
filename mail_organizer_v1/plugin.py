@@ -244,6 +244,9 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             on_demand_synthesizer=(
                 c.enrichment_worker.synthesize_thread_with_omnichannel_context
             ),
+            corroboration_backfiller=(
+                c.enrichment_worker.ensure_corroboration_atoms_fresh
+            ),
             outbox=c._outbox,
             audit_engine=c._audit_engine,
             clock=c.clock,

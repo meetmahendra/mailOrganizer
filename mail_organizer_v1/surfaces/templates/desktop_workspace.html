@@ -367,6 +367,87 @@
       border: 1px solid var(--border);
       margin-top: 0.35rem;
     }
+    #pane-1-zones a[data-thread-link] {
+      display: inline-block;
+      padding: 0.2rem 0.45rem;
+      border-radius: 0.4rem;
+      text-decoration: none;
+      color: var(--primary);
+    }
+    #pane-1-zones a[data-thread-link][aria-current="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      font-weight: 700;
+    }
+    .pane--loading {
+      opacity: 0.68;
+      transition: opacity 120ms ease-out;
+    }
+    .inline-progress-row {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    progress.loading-spinner:indeterminate {
+      --spinner-size: 1.1rem;
+      --spinner-thickness: 0.17rem;
+      --spinner-color: currentColor;
+      --spinner-track: color-mix(in srgb, currentColor 24%, transparent);
+      appearance: none;
+      inline-size: var(--spinner-size);
+      block-size: var(--spinner-size);
+      border: var(--spinner-thickness) solid transparent;
+      border-radius: 50%;
+      padding: 0;
+      margin-inline-start: 0.35rem;
+      vertical-align: middle;
+      flex-shrink: 0;
+      background:
+        conic-gradient(from 0deg, var(--spinner-track) 0turn 0.72turn, var(--spinner-color) 0.72turn 1turn)
+        border-box;
+      background-clip: border-area;
+      animation: mo2-spinner-rotate 0.85s linear infinite;
+    }
+    progress.loading-spinner:indeterminate::-webkit-progress-bar {
+      background: transparent;
+    }
+    progress.loading-spinner:indeterminate::-webkit-progress-value {
+      background: transparent;
+    }
+    progress.loading-spinner:indeterminate::-moz-progress-bar {
+      background: transparent;
+    }
+    @supports not (background-clip: border-area) {
+      progress.loading-spinner:indeterminate {
+        border: 0;
+        background: conic-gradient(from 0deg, var(--spinner-track) 0turn 0.72turn, var(--spinner-color) 0.72turn 1turn);
+        -webkit-mask-image: radial-gradient(
+          farthest-side,
+          transparent calc(100% - var(--spinner-thickness) - 0.5px),
+          #000 calc(100% - var(--spinner-thickness) + 0.5px)
+        );
+        mask-image: radial-gradient(
+          farthest-side,
+          transparent calc(100% - var(--spinner-thickness) - 0.5px),
+          #000 calc(100% - var(--spinner-thickness) + 0.5px)
+        );
+      }
+    }
+    @media (forced-colors: active) {
+      progress.loading-spinner:indeterminate {
+        forced-color-adjust: none;
+        --spinner-color: CanvasText;
+        --spinner-track: GrayText;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      progress.loading-spinner:indeterminate {
+        animation-duration: 3.5s;
+      }
+    }
+    @keyframes mo2-spinner-rotate {
+      to { transform: rotate(1turn); }
+    }
   </style>
 </head>
 <body>
@@ -385,6 +466,11 @@
     data-etag="{{ etag }}"
     data-csrf-token="{{ csrf_token }}"
     data-selected-thread-id="{{ selected_thread_id or '' }}"
+    data-admin-prefix="{{ admin_app_prefix }}"
+    data-needs-synthesis="{{ 'true' if needs_background_synthesis else 'false' }}"
+    data-loading-label="{{ t('apps.mail_organizer.a11y.loading_progress') }}"
+    data-page-title-base="{{ t('apps.mail_organizer.desktop.page_title') }}"
+    data-active-subject="{{ active_state.subject if active_state else '' }}"
   >
     <aside class="pane" id="pane-1-zones" aria-label="{{ t('apps.mail_organizer.a11y.pane_zones') }}" data-ui-guard="pane-1-zones">
       <h2>{{ t('apps.mail_organizer.desktop.pane1_heading') }}</h2>
@@ -395,7 +481,11 @@
         <ul>
           {% for thr in zones.get("ACTION_QUEUE", []) %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?zone=ACTION_QUEUE&amp;thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=ACTION_QUEUE&amp;thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
             </a>
           </li>
@@ -413,7 +503,11 @@
         <ul>
           {% for thr in open_waiting_list %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
             </a>
           </li>
@@ -430,7 +524,11 @@
         <ul>
           {% for thr in resolved_threads %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.resolved_thread_list_item', subject=thr.subject) }}
             </a>
           </li>
@@ -447,7 +545,11 @@
         <ul>
           {% for thr in zones.get("AUTO_SWEPT", []) %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?zone=AUTO_SWEPT&amp;thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=AUTO_SWEPT&amp;thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
             </a>
           </li>
@@ -464,7 +566,11 @@
         <ul>
           {% for thr in zones.get("COLD_SCREENER", []) %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?zone=COLD_SCREENER&amp;thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=COLD_SCREENER&amp;thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
             </a>
           </li>
@@ -481,7 +587,11 @@
         <ul>
           {% for thr in rescued_forgotten %}
           <li>
-            <a href="{{ admin_app_prefix }}/workspace?thread_id={{ thr.thread_id }}">
+            <a
+              href="{{ admin_app_prefix }}/workspace?thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=thr.urgency_tier, subject=thr.subject) }}
             </a>
           </li>
@@ -593,6 +703,12 @@
     <section class="pane" id="pane-3-context-360" aria-label="{{ t('apps.mail_organizer.a11y.pane_context_360') }}" data-ui-guard="pane-3-context-360">
       <h2>{{ t('apps.mail_organizer.desktop.pane3_heading') }}</h2>
       {% if active_state %}
+        {% if needs_background_synthesis %}
+        <div class="banner banner--warn inline-progress-row" data-ui-guard="background-synthesis-progress">
+          <progress class="loading-spinner" aria-label="{{ t('apps.mail_organizer.a11y.synthesizing_progress') }}"></progress>
+          <span>{{ t('apps.mail_organizer.desktop.synthesizing_context_notice') }}</span>
+        </div>
+        {% endif %}
         {% if synthesis_brief and synthesis_brief.counterparty_name %}
         <div class="pills">
           <span class="badge">{{ t('apps.mail_organizer.desktop.brief_counterparty_strip', name=synthesis_brief.counterparty_name, tier=synthesis_brief.counterparty_tier, ball=synthesis_brief.ball_in_court) }}</span>
@@ -979,5 +1095,314 @@
       {% endif %}
     </section>
   </main>
+  <script>
+    (function () {
+      "use strict";
+      const mainEl = document.getElementById("mo2-desktop-4pane");
+      if (!mainEl || typeof window.fetch !== "function" || typeof window.DOMParser !== "function") {
+        return;
+      }
+
+      let activeNavController = null;
+      let activeSynthController = null;
+      let activeSynthThreadId = "";
+
+      function setDetailPanesLoading(isLoading) {
+        const paneIds = ["pane-2-stances", "pane-3-context-360", "pane-4-composer"];
+        for (const pid of paneIds) {
+          const el = document.getElementById(pid);
+          if (!el) continue;
+          el.classList.toggle("pane--loading", isLoading);
+          if (isLoading) {
+            el.setAttribute("aria-busy", "true");
+          } else {
+            el.removeAttribute("aria-busy");
+          }
+        }
+      }
+
+      function syncAriaCurrent(selectedId) {
+        const pane1 = document.getElementById("pane-1-zones");
+        if (!pane1) return;
+        const links = pane1.querySelectorAll("a[data-thread-link]");
+        for (const link of links) {
+          if (selectedId && link.getAttribute("data-thread-link") === selectedId) {
+            link.setAttribute("aria-current", "true");
+          } else {
+            link.removeAttribute("aria-current");
+          }
+        }
+      }
+
+      function syncDocumentTitle() {
+        const baseTitle = mainEl.getAttribute("data-page-title-base") || document.title;
+        const subj = (mainEl.getAttribute("data-active-subject") || "").trim();
+        document.title = subj ? baseTitle + " — " + subj : baseTitle;
+      }
+
+      function hasUnsavedComposerEdits() {
+        const gistEl = document.getElementById("desktop-voice-gist");
+        if (gistEl && gistEl.value.trim().length > 0) {
+          return true;
+        }
+        const draftEl = document.getElementById("desktop-draft-body");
+        if (draftEl && draftEl.value !== draftEl.defaultValue) {
+          return true;
+        }
+        return false;
+      }
+
+      function swapPaneChildren(targetId, nextDoc, preserveScroll) {
+        const currPane = document.getElementById(targetId);
+        const nextPane = nextDoc.getElementById(targetId);
+        if (!currPane || !nextPane) return;
+        const prevScroll = currPane.scrollTop;
+        currPane.replaceChildren(...Array.from(nextPane.childNodes));
+        currPane.scrollTop = preserveScroll ? prevScroll : 0;
+      }
+
+      function syncWorkspaceFromHtml(htmlText, options) {
+        const opts = options || {};
+        const parsed = new DOMParser().parseFromString(htmlText, "text/html");
+        const nextMain = parsed.getElementById("mo2-desktop-4pane");
+        if (!nextMain) {
+          if (opts.fallbackUrl) {
+            window.location.assign(opts.fallbackUrl);
+          }
+          return false;
+        }
+
+        const attrNames = [
+          "data-etag",
+          "data-csrf-token",
+          "data-selected-thread-id",
+          "data-needs-synthesis",
+          "data-active-subject"
+        ];
+        for (const attr of attrNames) {
+          if (nextMain.hasAttribute(attr)) {
+            mainEl.setAttribute(attr, nextMain.getAttribute(attr) || "");
+          }
+        }
+
+        if (opts.refreshPane1) {
+          swapPaneChildren("pane-1-zones", parsed, true);
+        }
+        swapPaneChildren("pane-2-stances", parsed, Boolean(opts.preserveDetailScroll));
+        swapPaneChildren("pane-3-context-360", parsed, Boolean(opts.preserveDetailScroll));
+        if (!opts.skipPane4) {
+          swapPaneChildren("pane-4-composer", parsed, false);
+        }
+
+        const selectedId = mainEl.getAttribute("data-selected-thread-id") || "";
+        syncAriaCurrent(selectedId);
+        syncDocumentTitle();
+
+        if (!opts.fromBackgroundSynthesis && mainEl.getAttribute("data-needs-synthesis") === "true" && selectedId) {
+          triggerBackgroundSynthesis(selectedId);
+        }
+        return true;
+      }
+
+      async function triggerBackgroundSynthesis(threadId) {
+        if (!threadId || activeSynthThreadId === threadId) {
+          return;
+        }
+        if (activeSynthController) {
+          activeSynthController.abort();
+        }
+        const ctrl = new AbortController();
+        activeSynthController = ctrl;
+        activeSynthThreadId = threadId;
+
+        const prefix = mainEl.getAttribute("data-admin-prefix") || "";
+        const csrfTok = mainEl.getAttribute("data-csrf-token") || "";
+        const synthUrl = prefix + "/api/threads/" + encodeURIComponent(threadId) + "/synthesize";
+        try {
+          const resp = await window.fetch(synthUrl, {
+            method: "POST",
+            headers: {
+              "Accept": "text/html",
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+              "X-Partial-Panes": "1",
+              "X-CSRF-Token": csrfTok
+            },
+            body: new URLSearchParams({ csrf_token: csrfTok }).toString(),
+            credentials: "same-origin",
+            signal: ctrl.signal
+          });
+          if (!resp.ok) {
+            return;
+          }
+          const htmlText = await resp.text();
+          if ((mainEl.getAttribute("data-selected-thread-id") || "") !== threadId) {
+            return;
+          }
+          syncWorkspaceFromHtml(htmlText, {
+            refreshPane1: false,
+            preserveDetailScroll: true,
+            skipPane4: hasUnsavedComposerEdits(),
+            fromBackgroundSynthesis: true
+          });
+        } catch (_err) {
+          // Ignore aborted or transient background synthesis requests
+        } finally {
+          if (activeSynthThreadId === threadId) {
+            activeSynthThreadId = "";
+          }
+        }
+      }
+
+      async function loadWorkspaceUrl(targetUrl, pushHistory) {
+        if (activeNavController) {
+          activeNavController.abort();
+        }
+        if (activeSynthController) {
+          activeSynthController.abort();
+          activeSynthThreadId = "";
+        }
+        const ctrl = new AbortController();
+        activeNavController = ctrl;
+        setDetailPanesLoading(true);
+
+        try {
+          const resp = await window.fetch(targetUrl, {
+            method: "GET",
+            headers: {
+              "Accept": "text/html",
+              "X-Partial-Panes": "1"
+            },
+            credentials: "same-origin",
+            signal: ctrl.signal
+          });
+          if (!resp.ok) {
+            window.location.assign(targetUrl);
+            return;
+          }
+          const htmlText = await resp.text();
+          const swapped = syncWorkspaceFromHtml(htmlText, {
+            refreshPane1: false,
+            fallbackUrl: targetUrl
+          });
+          if (swapped && pushHistory) {
+            window.history.pushState({ workspaceUrl: targetUrl }, "", targetUrl);
+          }
+        } catch (err) {
+          if (!err || err.name !== "AbortError") {
+            window.location.assign(targetUrl);
+          }
+        } finally {
+          if (activeNavController === ctrl) {
+            setDetailPanesLoading(false);
+            activeNavController = null;
+          }
+        }
+      }
+
+      mainEl.addEventListener("click", function (ev) {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
+          return;
+        }
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target) return;
+        const link = target.closest("#pane-1-zones a[data-thread-link]");
+        if (!link) return;
+        ev.preventDefault();
+        const tid = link.getAttribute("data-thread-link") || "";
+        if (tid) {
+          syncAriaCurrent(tid);
+        }
+        loadWorkspaceUrl(link.href, true);
+      });
+
+      window.addEventListener("popstate", function () {
+        loadWorkspaceUrl(window.location.href, false);
+      });
+
+      mainEl.addEventListener("submit", async function (ev) {
+        const form = ev.target instanceof HTMLFormElement ? ev.target : null;
+        if (!form || (form.getAttribute("method") || "").toLowerCase() !== "post") {
+          return;
+        }
+        if (!form.checkValidity()) {
+          form.reportValidity();
+          return;
+        }
+        ev.preventDefault();
+
+        if (activeSynthController) {
+          activeSynthController.abort();
+          activeSynthThreadId = "";
+        }
+
+        const submitter = ev.submitter instanceof HTMLElement ? ev.submitter : null;
+        const fd = new FormData(form);
+        if (submitter && "name" in submitter && submitter.name) {
+          fd.set(submitter.name, submitter.value || "");
+        }
+        const params = new URLSearchParams();
+        for (const [k, v] of fd.entries()) {
+          if (typeof v === "string") {
+            params.append(k, v);
+          }
+        }
+
+        const buttons = Array.from(form.querySelectorAll("button[type='submit']"));
+        const prevDisabled = buttons.map(function (btn) { return btn.disabled; });
+        for (const btn of buttons) {
+          btn.disabled = true;
+        }
+
+        const spinner = document.createElement("progress");
+        spinner.className = "loading-spinner";
+        spinner.setAttribute("aria-label", mainEl.getAttribute("data-loading-label") || "Working");
+        if (submitter) {
+          submitter.appendChild(spinner);
+        } else {
+          form.appendChild(spinner);
+        }
+
+        const actionPath = form.getAttribute("action") || "";
+        const mutatesZones = /\/(approve|undo|resolve)$/.test(actionPath);
+        const csrfTok = mainEl.getAttribute("data-csrf-token") || "";
+
+        try {
+          const resp = await window.fetch(form.action, {
+            method: "POST",
+            headers: {
+              "Accept": "text/html",
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+              "X-Partial-Panes": "1",
+              "X-CSRF-Token": csrfTok
+            },
+            body: params.toString(),
+            credentials: "same-origin"
+          });
+          const htmlText = await resp.text();
+          syncWorkspaceFromHtml(htmlText, {
+            refreshPane1: mutatesZones,
+            fallbackUrl: window.location.href
+          });
+        } catch (_err) {
+          form.submit();
+        } finally {
+          if (spinner.isConnected) {
+            spinner.remove();
+          }
+          buttons.forEach(function (btn, idx) {
+            if (btn.isConnected) {
+              btn.disabled = prevDisabled[idx];
+            }
+          });
+        }
+      });
+
+      syncDocumentTitle();
+      const initialTid = mainEl.getAttribute("data-selected-thread-id") || "";
+      if (initialTid && mainEl.getAttribute("data-needs-synthesis") === "true") {
+        triggerBackgroundSynthesis(initialTid);
+      }
+    })();
+  </script>
 </body>
 </html>

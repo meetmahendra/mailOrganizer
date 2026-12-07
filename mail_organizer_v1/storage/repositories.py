@@ -30,7 +30,7 @@ import uuid
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from core_platform.app.common.phone_validator import (
@@ -4712,12 +4712,54 @@ def assemble_four_leg_thread_evidence(
 
     query_str = f"{thread.subject}\n{combined_ask_context}".strip()[:400]
     q_sparse = extract_sparse_tokens(query_str)
-    owns_temp_idx = ram_index is None
-    eff_idx = ram_index if ram_index is not None else RamHybridSearchIndex(clock=clk)
+    owns_temp_idx = ram_index is None or bool(getattr(ram_index, "is_closed", False))
+    eff_idx = (
+        ram_index
+        if not owns_temp_idx and ram_index is not None
+        else RamHybridSearchIndex(clock=clk)
+    )
     raw_hits: list[HybridSearchHit] = []
     try:
         if owns_temp_idx:
             eff_idx.rebuild_from_vault(session, cipher, keys, now_utc=ref_now)
+        else:
+            ev_wm_row = session.execute(
+                select(
+                    func.count(InteractionEventModel.event_id),
+                    func.count(InteractionEventModel.situation_id),
+                    func.max(InteractionEventModel.occurred_at_utc),
+                )
+            ).one()
+            at_wm_row = session.execute(
+                select(
+                    func.count(SemanticAtomModel.atom_id),
+                    func.count(SemanticAtomModel.valid_until_utc),
+                    func.max(SemanticAtomModel.recorded_at_utc),
+                ).where(SemanticAtomModel.memory_tier != MemoryTier.CONDENSED_ARCHIVE.value)
+            ).one()
+            pc_cnt = (
+                int(
+                    session.scalar(
+                        select(func.count(PersonalKnowledgeChunkModel.pchunk_id))
+                    )
+                    or 0
+                )
+                if allow_personal
+                else 0
+            )
+            cur_wm = (
+                int(ev_wm_row[0] or 0),
+                int(ev_wm_row[1] or 0),
+                str(ev_wm_row[2] or ""),
+                int(at_wm_row[0] or 0),
+                int(at_wm_row[1] or 0),
+                str(at_wm_row[2] or ""),
+                pc_cnt,
+                allow_personal,
+            )
+            if getattr(eff_idx, "_vault_sync_watermark", None) != cur_wm:
+                eff_idx.rebuild_from_vault(session, cipher, keys, now_utc=ref_now)
+                setattr(eff_idx, "_vault_sync_watermark", cur_wm)
         raw_hits = eff_idx.search(
             query_str,
             query_embedding=eff_vec,
