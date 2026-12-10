@@ -520,3 +520,80 @@ async def test_meeting_ingress_normalization_and_workspace_capture_ram_zeroed(
         granted_flags = sorted(a.consent_granted for a in audits)
         assert 0 in granted_flags
         assert 1 in granted_flags
+
+
+@pytest.mark.asyncio
+async def test_gmail_403_skip_rate_limit_backoff_and_boot_local_0_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio as _asyncio
+
+    now = datetime(2026, 12, 11, 4, 30, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(_asyncio, "sleep", _fast_sleep)
+
+    attempts: dict[str, int] = {}
+
+    def _transport(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        attempts[path] = attempts.get(path, 0) + 1
+        if path.endswith("/profile"):
+            return httpx.Response(200, json={"emailAddress": "owner@co.in", "historyId": "9001"})
+        if path.endswith("/messages") and request.url.params.get("q") == "newer_than:2d":
+            return httpx.Response(200, json={"messages": [{"id": "m_ok_1"}, {"id": "m_403"}, {"id": "m_rate"}]})
+        if path.endswith("/messages/m_ok_1"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "m_ok_1",
+                    "threadId": "thr_1",
+                    "internalDate": str(int(now.timestamp() * 1000)),
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "client@acme.com"},
+                            {"name": "Subject", "value": "OK message"},
+                        ],
+                        "body": {"data": "SGVsbG8="},
+                    },
+                },
+            )
+        if path.endswith("/messages/m_403"):
+            return httpx.Response(403, json={"error": {"code": 403, "message": "Forbidden"}})
+        if path.endswith("/messages/m_rate"):
+            if attempts[path] == 1:
+                return httpx.Response(
+                    403,
+                    headers={"Retry-After": "0.1"},
+                    json={"error": {"code": 403, "errors": [{"reason": "userRateLimitExceeded"}]}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "m_rate",
+                    "threadId": "thr_2",
+                    "internalDate": str(int(now.timestamp() * 1000)),
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "vip@acme.com"},
+                            {"name": "Subject", "value": "Retried message"},
+                        ],
+                        "body": {"data": "V29ya2Vk"},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_transport)) as client:
+        gmail = GmailRestAdapter(http_client=client, clock=clock)
+        gmail.register_user_oauth("t1", 4, "tok_test")
+
+        # boot_local_0 skips invalid /history, recovers historyId=9001, skips m_403, retries m_rate
+        envs, new_hist = await gmail.fetch_history_delta("t1", 4, "boot_local_0")
+        assert new_hist == "9001"
+        assert [e.external_msg_id for e in envs] == ["m_ok_1", "m_rate"]
+        assert attempts["/gmail/v1/users/me/messages/m_rate"] == 2
+

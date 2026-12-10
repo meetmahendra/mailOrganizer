@@ -18,6 +18,7 @@ Capabilities:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,8 +27,11 @@ from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 import hashlib
 import html
+import logging
 import re
 from typing import Any, Final
+
+logger = logging.getLogger("mail_organizer_v1.adapters.gmail_adapter")
 
 import httpx
 
@@ -616,6 +620,23 @@ class GmailRestAdapter:
                 reauth_magic_link_url=magic_url,
             ) from exc
 
+    @staticmethod
+    def _is_rate_limit_response(resp: httpx.Response) -> bool:
+        if resp.status_code == 429:
+            return True
+        if resp.status_code == 403:
+            body_low = resp.text.lower()
+            return any(
+                marker in body_low
+                for marker in (
+                    "ratelimitexceeded",
+                    "userratelimitexceeded",
+                    "quotaexceeded",
+                    "too many requests",
+                )
+            )
+        return False
+
     async def _request_gmail(
         self,
         method: str,
@@ -630,19 +651,44 @@ class GmailRestAdapter:
         token = await self._resolve_access_token(tenant_id, user_id, access_token)
         url = f"{self._base_url}/{path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {token}"}
+        backoffs = (0.5, 1.5, 3.0)
         resp = await self._client().request(
             method, url, headers=headers, params=params, json=json_body
         )
         if resp.status_code == 401:
             refreshed_token = await self._handle_401_and_refresh(tenant_id, user_id)
+            headers = {"Authorization": f"Bearer {refreshed_token}"}
             resp = await self._client().request(
                 method,
                 url,
-                headers={"Authorization": f"Bearer {refreshed_token}"},
+                headers=headers,
                 params=params,
                 json=json_body,
             )
-        elif resp.is_success:
+
+        for delay in backoffs:
+            if not self._is_rate_limit_response(resp):
+                break
+            retry_after_raw = resp.headers.get("Retry-After", "").strip()
+            sleep_s = delay
+            if retry_after_raw:
+                try:
+                    sleep_s = max(0.1, min(float(retry_after_raw), 5.0))
+                except ValueError:
+                    sleep_s = delay
+            logger.warning(
+                "[GmailRestAdapter] Rate limited (%s) on %s %s; backing off %.2fs",
+                resp.status_code,
+                method,
+                path,
+                sleep_s,
+            )
+            await asyncio.sleep(sleep_s)
+            resp = await self._client().request(
+                method, url, headers=headers, params=params, json=json_body
+            )
+
+        if resp.is_success:
             if self.get_oauth_status(tenant_id, user_id) != OAuthHealthStatus.LINKED:
                 self._set_oauth_status(tenant_id, user_id, OAuthHealthStatus.LINKED)
         return resp
@@ -891,11 +937,14 @@ class GmailRestAdapter:
         now_utc = self._clock.now_utc()
         envelopes: list[RawIngressEnvelope] = []
         seen: set[str] = set()
-        for mid in msg_ids:
+        pace_burst = len(msg_ids) > 25 and not self._is_sos_simulator()
+        for idx, mid in enumerate(msg_ids):
             clean_mid = mid.strip()
             if not clean_mid or clean_mid in seen:
                 continue
             seen.add(clean_mid)
+            if pace_burst and idx > 0:
+                await asyncio.sleep(0.025)
             resp = await self._request_gmail(
                 "GET",
                 f"/messages/{clean_mid}",
@@ -904,7 +953,14 @@ class GmailRestAdapter:
                 access_token=access_token,
                 params={"format": "full"},
             )
-            if resp.status_code == 404:
+            if resp.status_code in (403, 404, 410):
+                logger.warning(
+                    "[GmailRestAdapter] Skipping inaccessible message %s (HTTP %s) for (%s, %s)",
+                    clean_mid,
+                    resp.status_code,
+                    tenant_id,
+                    user_id,
+                )
                 continue
             resp.raise_for_status()
             msg_json = resp.json()
@@ -1004,23 +1060,28 @@ class GmailRestAdapter:
         latest_history_id = start_history_id.strip()
         page_token: str | None = None
 
+        clean_start = start_history_id.strip()
         while True:
-            params: dict[str, Any] = {
-                "startHistoryId": start_history_id.strip(),
-                "historyTypes": "messageAdded",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = await self._request_gmail(
-                "GET",
-                "/history",
-                tenant_id=tenant_id,
-                user_id=user_id,
-                access_token=access_token,
-                params=params,
-            )
+            if clean_start == "boot_local_0":
+                # Local bootstrap sentinel cannot be passed to Gmail /history; jump straight to recovery.
+                resp = httpx.Response(404)
+            else:
+                params: dict[str, Any] = {
+                    "startHistoryId": clean_start,
+                    "historyTypes": "messageAdded",
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await self._request_gmail(
+                    "GET",
+                    "/history",
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    access_token=access_token,
+                    params=params,
+                )
 
-            if resp.status_code == 404:
+            if resp.status_code in (400, 404):
                 # Expired historyId fallback: newer_than:2d with external_msg_hmac dedup
                 prof_resp = await self._request_gmail(
                     "GET",
