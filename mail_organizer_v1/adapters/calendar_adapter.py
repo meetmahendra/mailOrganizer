@@ -114,6 +114,7 @@ class GoogleCalendarAdapter:
         http_client: httpx.AsyncClient | None = None,
         oauth_broker: ExternalOAuthAndWebhookPort | None = None,
         token_refresher: Callable[[str, int], Awaitable[str]] | None = None,
+        core_token_provider: Callable[[str, int, bool], Awaitable[str | None]] | None = None,
         outbox: PlatformOutboxQueue | None = None,
         clock: ClockPort | None = None,
     ) -> None:
@@ -122,6 +123,7 @@ class GoogleCalendarAdapter:
         self._shared_client: httpx.AsyncClient | None = None
         self._oauth_broker = oauth_broker
         self._token_refresher = token_refresher
+        self._core_token_provider = core_token_provider
         self._outbox = outbox
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
         self._tokens: dict[tuple[str, int], str] = {}
@@ -163,6 +165,11 @@ class GoogleCalendarAdapter:
         key = (tenant_id.strip(), user_id)
         if key in self._tokens and self._tokens[key]:
             return self._tokens[key]
+        if self._core_token_provider is not None:
+            core_tok = await self._core_token_provider(tenant_id.strip(), user_id, False)
+            if core_tok and core_tok.strip():
+                self._oauth_status[key] = OAuthHealthStatus.LINKED
+                return core_tok.strip()
         if self._oauth_broker is not None:
             tok = await self._oauth_broker.get_valid_access_token(
                 tenant_id,
@@ -198,6 +205,21 @@ class GoogleCalendarAdapter:
         key = (tenant_id.strip(), user_id)
         if resp.status_code == 401:
             self._oauth_status[key] = OAuthHealthStatus.TOKEN_EXPIRED
+            if self._core_token_provider is not None and key not in self._tokens:
+                try:
+                    fresh_core = await self._core_token_provider(tenant_id.strip(), user_id, True)
+                    if fresh_core and fresh_core.strip():
+                        self._oauth_status[key] = OAuthHealthStatus.LINKED
+                        return await self._client().request(
+                            method,
+                            url,
+                            headers={"Authorization": f"Bearer {fresh_core.strip()}"},
+                            params=params,
+                            json=json_body,
+                        )
+                except Exception as exc:
+                    self._oauth_status[key] = OAuthHealthStatus.REAUTH_REQUIRED
+                    raise PermissionError("Calendar OAuth refresh failed (`REAUTH_REQUIRED`).") from exc
             if self._token_refresher is not None:
                 try:
                     fresh = (await self._token_refresher(tenant_id.strip(), user_id)).strip()

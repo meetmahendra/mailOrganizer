@@ -193,10 +193,27 @@ class MailOrganizerSettings(BaseSettings):
         description="Target HIGH-lane preemption budget in milliseconds.",
     )
     sys2_timeout_seconds: float = Field(
-        default=15.0,
+        default=35.0,
         ge=0.05,
         le=120.0,
         description="Timeout in seconds for conditional System-2 deep synthesis.",
+    )
+    gemini_thinking_level: str = Field(
+        default="MEDIUM",
+        min_length=3,
+        max_length=16,
+        description="Default Gemini 3.x thinkingLevel for triage, synthesis, and drafting (LOW | MEDIUM | HIGH).",
+    )
+    gemini_voice_thinking_level: str = Field(
+        default="LOW",
+        min_length=3,
+        max_length=16,
+        description="Fast-path Gemini 3.x thinkingLevel for live interactive voice turns and STT (LOW | MEDIUM).",
+    )
+    audio_transcription_model: str = Field(
+        default="",
+        max_length=128,
+        description="Optional audio STT model override (defaults to GEMINI_MODEL, e.g. gemini-3.6-flash).",
     )
     connector_timeout_seconds: float = Field(
         default=3.5,
@@ -228,6 +245,25 @@ class MailOrganizerSettings(BaseSettings):
         default="http://localhost:8002",
         min_length=8,
         description="Public base URL used when minting signed mobile card and OAuth callback links.",
+    )
+    owner_whatsapp_phone_override: str = Field(
+        default="",
+        description=(
+            "Optional real E.164 WhatsApp number for the subscribed owner during hybrid "
+            "simulator testing (routes owner notifications via Meta Cloud API while keeping "
+            "simulated staff/counterparties on the local sandbox)."
+        ),
+    )
+    wa_cta_url_webview_mode: bool = Field(
+        default=True,
+        description=(
+            "Unified Option-A 1-tap Meta Cloud API cta_url In-App WebView button on all owner "
+            "WhatsApp cards (opens ResQ Deck directly inside WhatsApp without leaving the app)."
+        ),
+    )
+    whatsapp_business_phone: str = Field(
+        default="",
+        description="Display E.164 phone number of the WABA bot (e.g. +15551637561) for direct wa.me return links.",
     )
     meta_verify_token: str = Field(
         default="mo2_meta_verify_token",

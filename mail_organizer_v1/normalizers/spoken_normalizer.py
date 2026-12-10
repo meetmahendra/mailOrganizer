@@ -248,6 +248,16 @@ class SpokenNormalizationResult:
     bound_pronoun_links: dict[int, str]
 
 
+@dataclass(frozen=True, slots=True)
+class SpokenDictationEditResult:
+    """Pure result of applying a live spoken dictation or edit command onto a dictation buffer."""
+
+    lines: tuple[str, ...]
+    combined_text: str
+    applied_commands: tuple[str, ...]
+    last_cleaned_utterance: str
+
+
 # ============================================================================
 # Lexical Tables for Numeric & Temporal Parsing
 # ============================================================================
@@ -639,6 +649,157 @@ def _apply_single_repair_pass(text: str) -> tuple[str, bool]:
     return text, False
 
 
+_STRONG_LEXICAL_REPAIR_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?P<sep>\s*(?:[—–,;:]|--|\.\.\.)\s*|\s+)"
+    r"(?P<markers>(?:(?:uh|um|er|oh|wait)\s*,?\s*)*"
+    r"(?:no\s*,?\s*i\s+mean(?:t)?|wait\s*,?\s*no(?:\s*,?\s*i\s+mean(?:t)?)?|"
+    r"i\s+mean(?:t)|scratch\s+that|strike\s+that|cancel\s+that|disregard\s+that|"
+    r"make\s+(?:that|it)|correction))"
+    r"(?P<post>\s*[,;—–:]?\s*)",
+    re.IGNORECASE,
+)
+
+_LEXICAL_ANCHOR_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "tell",
+        "ask",
+        "email",
+        "send",
+        "copy",
+        "cc",
+        "to",
+        "for",
+        "with",
+        "from",
+        "about",
+        "on",
+        "by",
+        "at",
+        "in",
+        "is",
+        "are",
+        "was",
+        "be",
+        "mark",
+        "it",
+        "keep",
+        "hold",
+        "set",
+        "use",
+        "approve",
+        "confirm",
+        "share",
+        "and",
+        "or",
+        "that",
+        "the",
+        "a",
+        "an",
+    }
+)
+
+
+def _apply_lexical_phrase_repair_pass(text: str) -> tuple[str, bool]:
+    """Retract explicit word/name/short-phrase speech repairs (`'Tell Rajesh—no I mean Vikram—that...'`)."""
+    for match in _STRONG_LEXICAL_REPAIR_RE.finditer(text):
+        m_start, m_end = match.start(), match.end()
+        left_seg = text[:m_start]
+        right_seg = text[m_end:]
+        if not left_seg.strip() or not right_seg.strip():
+            continue
+
+        sent_break = max(left_seg.rfind(". "), left_seg.rfind("! "), left_seg.rfind("? "))
+        sent_offset = sent_break + 2 if sent_break != -1 else 0
+        left_clause = left_seg[sent_offset:].rstrip(" ,;—–-")
+        if not left_clause:
+            continue
+
+        # Bound replacement phrase up to trailing dash/comma/conjunction continuation or sentence break
+        cont_match = re.search(
+            r"(?:\s*(?:[—–]|--)\s*|\s*,\s+(?=(?:that|and|but|so|because|please|also)\b)|[.!?;])",
+            right_seg,
+            re.IGNORECASE,
+        )
+        rep_end = cont_match.start() if cont_match is not None else len(right_seg)
+        rep_phrase = right_seg[:rep_end].strip(" ,")
+        if not rep_phrase:
+            continue
+        rep_words = rep_phrase.split()
+        if len(rep_words) > 6:
+            continue
+
+        # Guard: if replacement starts with a full discourse verb like "let's", skip lexical slot retraction
+        if rep_words[0].lower() in {"let's", "lets", "we'll", "i'll", "please"} and len(rep_words) >= 4:
+            continue
+
+        left_words = left_clause.split()
+        if not left_words:
+            continue
+
+        retract_word_count = 0
+        first_rep_low = rep_words[0].lower()
+
+        # 1. Repeated leading anchor word ("send to legal, scratch that, to finance" / "copy Rohan, no I mean copy Priya")
+        for back_k in range(1, min(len(left_words), 6) + 1):
+            if left_words[-back_k].lower().strip(",;:") == first_rep_low:
+                retract_word_count = back_k
+                break
+
+        # 2. Proper-noun / capitalized name slot ("Tell Rajesh—no I mean Vikram—that...")
+        if retract_word_count == 0 and rep_words[0][0].isupper():
+            cap_count = 0
+            for w in reversed(left_words):
+                clean_w = w.strip(",;:")
+                if (
+                    clean_w
+                    and clean_w[0].isupper()
+                    and clean_w.lower() not in {"tell", "ask", "send", "copy", "email", "hi", "dear", "please"}
+                ):
+                    cap_count += 1
+                else:
+                    break
+            if 1 <= cap_count <= 3:
+                retract_word_count = cap_count
+
+        # 3. Short trailing noun/adjective slot after an anchor verb/preposition ("mark it urgent, no I mean high priority")
+        if retract_word_count == 0 and len(rep_words) <= 4:
+            slot_count = 0
+            for w in reversed(left_words):
+                clean_low = w.strip(",;:").lower()
+                if clean_low in _LEXICAL_ANCHOR_STOPWORDS:
+                    break
+                slot_count += 1
+                if slot_count >= max(len(rep_words), 2):
+                    break
+            if 1 <= slot_count <= min(len(left_words), 4):
+                retract_word_count = slot_count
+
+        if retract_word_count <= 0:
+            continue
+
+        # Locate exact character start of the last `retract_word_count` tokens in `left_clause`
+        token_spans = list(re.finditer(r"\S+", left_clause))
+        if len(token_spans) < retract_word_count:
+            continue
+        retract_local_start = token_spans[-retract_word_count].start()
+        abs_retract_start = sent_offset + retract_local_start
+
+        prefix_kept = text[:abs_retract_start].rstrip()
+        tail_after_rep = right_seg[rep_end:]
+        # Strip leading em-dash / double-dash separator after parenthetical repair ("—no I mean Vikram—that...")
+        tail_after_rep = re.sub(r"^\s*(?:[—–]|--)\s*", " ", tail_after_rep)
+
+        rebuilt_mid = f"{prefix_kept} {rep_phrase}".strip() if prefix_kept else rep_phrase
+        if tail_after_rep and not tail_after_rep.startswith((" ", ",", ".", "!", "?", ";", ":")):
+            rebuilt = f"{rebuilt_mid} {tail_after_rep}"
+        else:
+            rebuilt = f"{rebuilt_mid}{tail_after_rep}"
+        rebuilt = re.sub(r"[ \t]{2,}", " ", rebuilt).strip()
+        return rebuilt, True
+
+    return text, False
+
+
 def strip_self_corrections(text: str) -> str:
     """`PROC-N02` Step 1: Delete intra-sentence retracted spans before extraction (`STEP_04A` § 2.1)."""
     if not text or not text.strip():
@@ -646,6 +807,8 @@ def strip_self_corrections(text: str) -> str:
     current = text.strip()
     for _ in range(8):
         updated, changed = _apply_single_repair_pass(current)
+        if not changed:
+            updated, changed = _apply_lexical_phrase_repair_pass(current)
         current = updated
         if not changed:
             break
@@ -1264,11 +1427,240 @@ def normalize_spoken_transcript(
     )
 
 
+# ============================================================================
+# Step 5: Stateful On-the-Go Spoken Dictation Editor (`HTML5 Rambler Voice Box`)
+# ============================================================================
+
+_CMD_CLEAR_ALL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:clear\s+(?:all|everything|dictation|text)|delete\s+(?:all|everything)|"
+    r"start\s+over|reset\s+(?:all|dictation))\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_CMD_REMOVE_LAST_LINES_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:remove|delete|scratch|drop|erase|undo)\s+"
+    r"(?:the\s+|that\s+)?last\s+"
+    r"(?:(?P<count>\d+|one|two|three)\s+)?"
+    r"(?:lines?|sentences?|points?|items?|clauses?|parts?)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_CMD_CHANGE_WORD_TO_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:change|update|modify|correct|switch)\s+(?:the\s+(?:word|phrase|name|date|number|amount)\s+)?"
+    r"['\"]?(?P<old1>.+?)['\"]?\s+(?:to|into)\s+['\"]?(?P<new1>.+?)['\"]?|"
+    r"replace\s+(?:the\s+(?:word|phrase|name|date|number|amount)\s+)?"
+    r"['\"]?(?P<old2>.+?)['\"]?\s+(?:with|by)\s+['\"]?(?P<new2>.+?)['\"]?|"
+    r"instead\s+of\s+['\"]?(?P<old3>.+?)['\"]?\s*(?:,\s*)?(?:say|write|make\s+it|put|use)\s+"
+    r"['\"]?(?P<new3>.+?)['\"]?"
+    r")\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_CMD_DELETE_PHRASE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:remove|delete|drop|erase)\s+"
+    r"(?:the\s+(?:word|phrase)\s+)?['\"]?(?P<target>[^.!]+?)['\"]?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_CMD_FOLLOWUP_REPAIR_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:no\s*,?\s*i\s+mean(?:t)?|wait\s*,?\s*no(?:\s*,?\s*i\s+mean(?:t)?)?|"
+    r"i\s+mean(?:t)|scratch\s+that|strike\s+that|actually\s*,?\s*make\s+(?:it|that)|"
+    r"make\s+(?:it|that)|no\s*,?\s*make\s+(?:it|that)|correction)\s*[,;:\-—–]?\s*"
+    r"(?P<replacement>.+?)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_SPOKEN_COUNT_MAP: Final[dict[str, int]] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+}
+
+
+def _split_dictation_lines(existing: Sequence[str] | str) -> list[str]:
+    if isinstance(existing, str):
+        raw_items = [
+            seg.strip()
+            for line in existing.splitlines()
+            for seg in re.split(r"(?<=[.!?])\s+", line.strip())
+            if seg.strip()
+        ]
+        return raw_items
+    return [str(item).strip() for item in existing if str(item).strip()]
+
+
+def _replace_last_case_insensitive(source: str, old_span: str, new_span: str) -> tuple[str, bool]:
+    pattern = re.compile(re.escape(old_span.strip()), re.IGNORECASE)
+    matches = list(pattern.finditer(source))
+    if not matches:
+        return source, False
+    last_m = matches[-1]
+    updated = f"{source[: last_m.start()]}{new_span.strip()}{source[last_m.end() :]}"
+    updated = re.sub(r"[ \t]{2,}", " ", updated).strip()
+    return updated, True
+
+
+def _apply_followup_repair_to_last_line(last_line: str, replacement: str) -> str:
+    """Apply a standalone follow-up correction (`'no I mean Wednesday'` / `'make it $7,500'`) to `last_line`."""
+    rep_clean = strip_spoken_fillers(strip_self_corrections(replacement)).strip(" .")
+    if not rep_clean:
+        return last_line
+
+    # First try joining as an intra-sentence self-correction so typed TEMPORAL/QUANTITY/lexical repair runs!
+    base_no_punct = last_line.rstrip(" .!?")
+    combined_probe = f"{base_no_punct}—no, I mean {rep_clean}"
+    retracted_probe = strip_self_corrections(combined_probe)
+    if retracted_probe != combined_probe and "no, i mean" not in retracted_probe.lower():
+        punct = "." if last_line.rstrip().endswith(".") and not retracted_probe.endswith((".", "!", "?")) else ""
+        return f"{retracted_probe}{punct}"
+
+    # Next check if both replacement and last_line contain a typed span anywhere (even mid-sentence!)
+    rep_spans = _detect_typed_spans_for_repair(rep_clean)
+    line_spans = _detect_typed_spans_for_repair(last_line)
+    if rep_spans and line_spans and len(rep_clean.split()) <= 5:
+        rep_types = {kind for _, _, kind in rep_spans}
+        matching_line_spans = [sp for sp in line_spans if sp[2] in rep_types]
+        if matching_line_spans:
+            s_idx, e_idx, _ = matching_line_spans[-1]
+            rebuilt = f"{last_line[:s_idx]}{rep_clean}{last_line[e_idx:]}"
+            return re.sub(r"[ \t]{2,}", " ", rebuilt).strip()
+
+    # If replacement is a full sentence/clause (>= 5 words), replace the last line altogether
+    if len(rep_clean.split()) >= 5:
+        return rep_clean
+
+    # Otherwise replace trailing proper-noun or last word of `base_no_punct`
+    words = base_no_punct.split()
+    if words:
+        words[-1] = rep_clean
+        return " ".join(words)
+    return rep_clean
+
+
+def apply_spoken_dictation_edit(
+    existing_lines_or_text: Sequence[str] | str,
+    spoken_utterance: str,
+) -> SpokenDictationEditResult:
+    """Apply live spoken dictation or on-the-go voice edit commands onto an HTML5 dictation buffer.
+
+    Supports (`0` I/O, `100%` pure deterministic):
+    - Mid-sentence speech repairs (`'10th—no I mean 12th'`, `'tell Rajesh—no I mean Vikram'`).
+    - Structural line commands (`'remove last line'`, `'delete last 2 sentences'`, `'clear all'`).
+    - Targeted word/phrase edits (`'change Friday to Monday'`, `'replace urgent with priority'`,
+      `'remove the word urgent'`).
+    - Standalone follow-up repairs (`'no I mean 4:30 PM'`, `'scratch that, ask for SOW v3'`).
+    """
+    lines = _split_dictation_lines(existing_lines_or_text)
+    applied: list[str] = []
+    raw_utt = (spoken_utterance or "").strip()
+    if not raw_utt:
+        joined = "\n".join(lines)
+        return SpokenDictationEditResult(
+            lines=tuple(lines),
+            combined_text=joined,
+            applied_commands=(),
+            last_cleaned_utterance="",
+        )
+
+    # Split multi-sentence utterances so e.g. "Remove last line. Also ask him for the NDA." executes both!
+    clauses = [
+        seg.strip()
+        for seg in re.split(r"(?<=[.!?])\s+|\n+", raw_utt)
+        if seg.strip()
+    ]
+    last_cleaned = ""
+
+    for clause in clauses:
+        if _CMD_CLEAR_ALL_RE.match(clause):
+            lines.clear()
+            applied.append("CLEAR_ALL")
+            continue
+
+        rem_m = _CMD_REMOVE_LAST_LINES_RE.match(clause)
+        if rem_m is not None:
+            raw_cnt = (rem_m.group("count") or "1").strip().lower()
+            cnt = _SPOKEN_COUNT_MAP.get(raw_cnt, int(raw_cnt) if raw_cnt.isdigit() else 1)
+            removed = 0
+            for _ in range(max(1, cnt)):
+                if lines:
+                    lines.pop()
+                    removed += 1
+            applied.append(f"REMOVED_LAST_{removed}_LINE")
+            continue
+
+        chg_m = _CMD_CHANGE_WORD_TO_RE.match(clause)
+        if chg_m is not None and lines:
+            old_val = (chg_m.group("old1") or chg_m.group("old2") or chg_m.group("old3") or "").strip()
+            new_val = (chg_m.group("new1") or chg_m.group("new2") or chg_m.group("new3") or "").strip()
+            new_clean = strip_spoken_fillers(strip_self_corrections(new_val))
+            replaced_any = False
+            if old_val:
+                for rev_idx in range(len(lines) - 1, -1, -1):
+                    upd_line, ok = _replace_last_case_insensitive(lines[rev_idx], old_val, new_clean)
+                    if ok:
+                        lines[rev_idx] = upd_line
+                        replaced_any = True
+                        break
+            if replaced_any:
+                applied.append(f"REPLACED:{old_val}->{new_clean}")
+                last_cleaned = new_clean
+                continue
+
+        del_m = _CMD_DELETE_PHRASE_RE.match(clause)
+        if del_m is not None and lines:
+            target_span = del_m.group("target").strip()
+            if target_span and not re.search(r"\blast\s+(?:line|sentence|point)\b", target_span, re.IGNORECASE):
+                deleted_any = False
+                for rev_idx in range(len(lines) - 1, -1, -1):
+                    upd_line, ok = _replace_last_case_insensitive(lines[rev_idx], target_span, "")
+                    if ok:
+                        cleaned_line = re.sub(r"\s+([,.;:?!])", r"\1", upd_line).strip(" ,;-")
+                        if cleaned_line:
+                            lines[rev_idx] = cleaned_line
+                        else:
+                            lines.pop(rev_idx)
+                        deleted_any = True
+                        break
+                if deleted_any:
+                    applied.append(f"DELETED:{target_span}")
+                    continue
+
+        fup_m = _CMD_FOLLOWUP_REPAIR_RE.match(clause)
+        if fup_m is not None and lines:
+            rep_body = fup_m.group("replacement").strip()
+            lines[-1] = _apply_followup_repair_to_last_line(lines[-1], rep_body)
+            applied.append("FOLLOWUP_SELF_CORRECTION")
+            last_cleaned = lines[-1]
+            continue
+
+        # Standard spoken dictation sentence (with inline self-corrections & filler stripping)
+        retracted = strip_self_corrections(clause)
+        cleaned = strip_spoken_fillers(retracted)
+        if cleaned:
+            if retracted != clause:
+                applied.append("INLINE_SELF_CORRECTION")
+            else:
+                applied.append("APPENDED_LINE")
+            lines.append(cleaned)
+            last_cleaned = cleaned
+
+    combined = "\n".join(lines)
+    return SpokenDictationEditResult(
+        lines=tuple(lines),
+        combined_text=combined,
+        applied_commands=tuple(applied),
+        last_cleaned_utterance=last_cleaned,
+    )
+
+
 proc_n02_normalize_spoken = normalize_spoken_utterances
 
 __all__ = [
+    "SpokenDictationEditResult",
     "SpokenNormalizationResult",
     "UtteranceTurn",
+    "apply_spoken_dictation_edit",
     "extract_canonical_quantities",
     "normalize_spoken_transcript",
     "normalize_spoken_utterances",

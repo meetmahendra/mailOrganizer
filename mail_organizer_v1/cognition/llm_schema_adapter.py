@@ -46,7 +46,10 @@ from mail_organizer_v1.contracts.enums import (
     UrgencyTier,
 )
 from mail_organizer_v1.contracts.ports import QuestionSpecPort, TriEngineInferencePort
-from mail_organizer_v1.platform_ext.media_and_embedding_bridge import MediaAndEmbeddingBridge
+from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
+    MediaAndEmbeddingBridge,
+    upgrade_gateway_with_gemini3_provider,
+)
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -401,6 +404,8 @@ class GatewayTriEngineInferenceAdapter(TriEngineInferencePort):
         sovereignty_mode: SovereigntyMode = SovereigntyMode.PLATFORM_MANAGED,
         allow_shared_system1: bool = True,
         byok_api_key_configured: bool = True,
+        sys2_timeout_seconds: float = 35.0,
+        thinking_level: str = "MEDIUM",
     ) -> None:
         self._gateway = gateway
         self._limiter = (
@@ -411,19 +416,29 @@ class GatewayTriEngineInferenceAdapter(TriEngineInferencePort):
         self._embedding_bridge = (
             embedding_bridge
             if embedding_bridge is not None
-            else MediaAndEmbeddingBridge(sovereignty_mode=sovereignty_mode)
+            else MediaAndEmbeddingBridge(
+                sovereignty_mode=sovereignty_mode,
+                thinking_level=thinking_level,
+            )
         )
         self._tenant_id = tenant_id
         self._sovereignty_mode = sovereignty_mode
         self._allow_shared_system1 = allow_shared_system1
         self._byok_api_key_configured = byok_api_key_configured
+        self._sys2_timeout_seconds = max(1.0, float(sys2_timeout_seconds))
+        self._thinking_level = thinking_level
 
     @property
     def priority_limiter(self) -> TwoLanePriorityLimiter:
         return self._limiter
 
     def _gw(self) -> LLMGateway:
-        return self._gateway if self._gateway is not None else get_platform_llm_gateway()
+        gw = self._gateway if self._gateway is not None else get_platform_llm_gateway()
+        return upgrade_gateway_with_gemini3_provider(
+            gw,
+            timeout_seconds=self._sys2_timeout_seconds,
+            thinking_level=self._thinking_level,
+        )
 
     def _enforce_byok_guard(self) -> None:
         if (

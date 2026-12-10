@@ -2,65 +2,112 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="text-scale" content="scale">
   <title>{{ t('apps.mail_organizer.vocal_brief.page_title', episode_kind=episode.episode_kind.value) }}</title>
   <style>
     :root {
       color-scheme: dark light;
+      --target-size: 24px;
       --bg: #0b1120;
       --surface: #1e293b;
       --text: #f8fafc;
-      --muted: #94a3b8;
+      --muted: #cbd5e1;
       --accent: #38bdf8;
       --danger: #ef4444;
       --confirm: #22c55e;
       --border: #334155;
     }
+    @media (pointer: coarse) {
+      :root {
+        --target-size: 48px;
+      }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 1.25rem;
+      padding-top: max(0.85rem, env(safe-area-inset-top, 0px));
+      padding-right: max(0.85rem, env(safe-area-inset-right, 0px));
+      padding-bottom: max(2rem, env(safe-area-inset-bottom, 0px));
+      padding-left: max(0.85rem, env(safe-area-inset-left, 0px));
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 1.0625rem;
+      line-height: 1.55;
+      text-align: start;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.5;
+      overflow-wrap: break-word;
+    }
+    h1, h2 {
+      text-wrap: balance;
+      margin-top: 0;
+    }
+    h1 {
+      font-size: clamp(1.32rem, 1.12rem + 1.2vw, 1.7rem);
+      line-height: 1.28;
+      margin: 0.55rem 0 0.45rem;
+    }
+    h2 {
+      font-size: clamp(1.12rem, 1.02rem + 0.6vw, 1.3rem);
+      line-height: 1.32;
+      margin-bottom: 0.5rem;
+    }
+    p {
+      text-wrap: pretty;
+      max-inline-size: 60ch;
+    }
+    :where(a, code) {
+      overflow-wrap: anywhere;
     }
     main {
-      max-width: 38rem;
-      margin: 0 auto;
+      inline-size: 100%;
+      max-inline-size: 33rem;
+      margin-inline: auto;
       display: flex;
       flex-direction: column;
-      gap: 1rem;
+      gap: 0.95rem;
+    }
+    :where(main > *, .panel, .controls-grid, .controls-grid > *, .episode-nav, .chips) {
+      min-inline-size: 0;
+      max-inline-size: 100%;
     }
     .panel {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 1rem;
-      padding: 1.25rem;
+      border-radius: 0.95rem;
+      padding: 1.1rem;
     }
     .state-pill {
-      display: inline-block;
-      padding: 0.3rem 0.75rem;
+      display: inline-flex;
+      align-items: center;
+      padding: 0.35rem 0.8rem;
       border-radius: 999px;
-      font-size: 0.85rem;
+      font-size: 0.9rem;
       font-weight: 700;
       border: 1px solid var(--accent);
       color: var(--accent);
+      max-inline-size: 100%;
     }
     .controls-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 0.85rem;
-      margin-top: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+      gap: 0.75rem;
+      margin-top: 0.9rem;
     }
     button.eyes-free-btn {
-      min-height: 4.5rem;
+      inline-size: 100%;
+      min-block-size: 4rem;
+      min-inline-size: var(--target-size);
       border-radius: 0.85rem;
       border: 2px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      font-size: 1.05rem;
+      font: inherit;
+      font-size: 1.04rem;
       font-weight: 700;
+      line-height: 1.35;
+      white-space: normal;
+      overflow-wrap: break-word;
       cursor: pointer;
       padding: 0.75rem 1rem;
     }
@@ -69,7 +116,7 @@
       border-color: var(--accent);
       background: #0369a1;
       color: #ffffff;
-      font-size: 1.2rem;
+      font-size: 1.12rem;
     }
     button.btn-confirm {
       border-color: var(--confirm);
@@ -85,13 +132,49 @@
       display: flex;
       flex-wrap: wrap;
       gap: 0.5rem;
-      margin-top: 0.5rem;
+      margin-top: 0.55rem;
     }
     .chip {
-      padding: 0.25rem 0.65rem;
+      padding: 0.32rem 0.75rem;
       border-radius: 999px;
       border: 1px solid var(--border);
-      font-size: 0.85rem;
+      font-size: 0.92rem;
+      max-inline-size: 100%;
+      overflow-wrap: break-word;
+    }
+    .episode-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      margin-top: 0.65rem;
+    }
+    .episode-link {
+      justify-content: center;
+      text-decoration: none;
+      padding: 0.5rem 0.85rem;
+      min-block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      display: inline-flex;
+      align-items: center;
+      border-radius: 0.7rem;
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 0.94rem;
+      font-weight: 600;
+      flex: 1 1 auto;
+    }
+    .episode-link[aria-current="page"] {
+      border-color: var(--accent);
+      background: #0369a1;
+      color: #ffffff;
+    }
+    :where(button, a):focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 2px;
+    }
+    [hidden] {
+      display: none !important;
     }
   </style>
 </head>
@@ -104,20 +187,98 @@
     data-ram-only-audio="true"
   >
     <header class="panel" aria-label="{{ t('apps.mail_organizer.a11y.vocal_header') }}">
-      <span id="fsm-state-badge" class="state-pill" role="status" aria-live="polite">{{ fsm_state }}</span>
-      <h1>{{ episode.title }}</h1>
+      <span
+        id="fsm-state-badge"
+        class="state-pill"
+        role="status"
+        aria-live="polite"
+        data-label-opener="{{ t('apps.mail_organizer.vocal_brief.state_opener') }}"
+        data-label-reading="{{ t('apps.mail_organizer.vocal_brief.state_reading') }}"
+        data-label-listening="{{ t('apps.mail_organizer.vocal_brief.state_listening') }}"
+        data-label-readback="{{ t('apps.mail_organizer.vocal_brief.state_readback') }}"
+        data-label-committed="{{ t('apps.mail_organizer.vocal_brief.state_committed') }}"
+      >
+        {% if fsm_state == "OPENER_12S" %}
+          {{ t('apps.mail_organizer.vocal_brief.state_opener') }}
+        {% elif fsm_state == "ITEM_READ_FIRST" %}
+          {{ t('apps.mail_organizer.vocal_brief.state_reading') }}
+        {% elif fsm_state == "BARGE_IN_CAPTURE" %}
+          {{ t('apps.mail_organizer.vocal_brief.state_listening') }}
+        {% elif fsm_state == "MANDATORY_READBACK" %}
+          {{ t('apps.mail_organizer.vocal_brief.state_readback') }}
+        {% elif fsm_state == "COMMIT_DISPATCH" %}
+          {{ t('apps.mail_organizer.vocal_brief.state_committed') }}
+        {% else %}
+          {{ fsm_state }}
+        {% endif %}
+      </span>
+      <h1>
+        {% if episode.episode_kind.value == "MORNING_COMMUTE_3M" %}
+          {{ t('apps.mail_organizer.vocal_brief.ep_title_morning') }}
+        {% elif episode.episode_kind.value == "PRE_MEETING_90S" %}
+          {{ t('apps.mail_organizer.vocal_brief.ep_title_pre_meeting') }}
+        {% elif episode.episode_kind.value == "WEEKLY_COMMITMENT_RADAR" %}
+          {{ t('apps.mail_organizer.vocal_brief.ep_title_weekly') }}
+        {% else %}
+          {{ t('apps.mail_organizer.vocal_brief.ep_title_adhoc') }}
+        {% endif %}
+      </h1>
       <p id="episode-opener-text">{{ episode.opener_text }}</p>
       <p><small>{{ t('apps.mail_organizer.vocal_brief.meta_strip', seconds=episode.target_duration_seconds, count=episode.items | length) }}</small></p>
+      {% if episode_switcher_urls %}
+      <nav class="episode-nav" aria-label="{{ t('apps.mail_organizer.a11y.vocal_episode_switcher') }}" data-ui-guard="vocal-episode-switcher">
+        {% if whatsapp_chat_url %}
+        <a class="episode-link" href="{{ whatsapp_chat_url }}" data-nav="back-to-whatsapp">{{ t('apps.mail_organizer.vocal_brief.back_to_wa_link') }}</a>
+        {% endif %}
+        <a
+          class="episode-link"
+          href="{{ episode_switcher_urls.get('MORNING_COMMUTE_3M', '#') }}"
+          {% if episode.episode_kind.value == "MORNING_COMMUTE_3M" %}aria-current="page"{% endif %}
+        >{{ t('apps.mail_organizer.vocal_brief.ep_morning_btn') }}</a>
+        <a
+          class="episode-link"
+          href="{{ episode_switcher_urls.get('PRE_MEETING_90S', '#') }}"
+          {% if episode.episode_kind.value == "PRE_MEETING_90S" %}aria-current="page"{% endif %}
+        >{{ t('apps.mail_organizer.vocal_brief.ep_pre_meeting_btn') }}</a>
+        <a
+          class="episode-link"
+          href="{{ episode_switcher_urls.get('WEEKLY_COMMITMENT_RADAR', '#') }}"
+          {% if episode.episode_kind.value == "WEEKLY_COMMITMENT_RADAR" %}aria-current="page"{% endif %}
+        >{{ t('apps.mail_organizer.vocal_brief.ep_weekly_radar_btn') }}</a>
+        <a
+          class="episode-link"
+          href="{{ episode_switcher_urls.get('ADHOC_CATCHUP', '#') }}"
+          {% if episode.episode_kind.value == "ADHOC_CATCHUP" %}aria-current="page"{% endif %}
+        >{{ t('apps.mail_organizer.vocal_brief.ep_adhoc_btn') }}</a>
+        {% if visual_resq_url %}
+        <a class="episode-link" href="{{ visual_resq_url }}" data-nav="back-to-resq">{{ t('apps.mail_organizer.vocal_brief.back_to_resq_link') }}</a>
+        {% endif %}
+      </nav>
+      {% endif %}
     </header>
 
     <section class="panel" aria-label="{{ t('apps.mail_organizer.a11y.vocal_active_card') }}" aria-live="polite">
       <h2>{{ t('apps.mail_organizer.vocal_brief.now_reading_heading') }}</h2>
+      <div class="controls-grid">
+        <button
+          type="button"
+          class="eyes-free-btn btn-confirm"
+          id="btn-unlock-audio"
+          data-action="unlock-mobile-audio"
+          data-active-label="{{ t('apps.mail_organizer.vocal_brief.audio_active_badge') }}"
+        >{{ t('apps.mail_organizer.vocal_brief.unlock_audio_btn') }}</button>
+      </div>
       {% if current_item %}
       <p><strong id="active-item-headline">{{ current_item.headline }}</strong></p>
       <p id="active-item-brief">{{ current_item.spoken_summary }}</p>
       {% else %}
       <p id="active-item-brief">{{ t('apps.mail_organizer.vocal_brief.all_caught_up') }}</p>
       {% endif %}
+    </section>
+
+    <section id="live-transcript-panel" class="panel" aria-live="polite" hidden>
+      <h2>{{ t('apps.mail_organizer.vocal_brief.live_transcript_heading') }}</h2>
+      <p id="live-transcript-text"></p>
     </section>
 
     <section
@@ -173,25 +334,82 @@
       const readbackPanel = document.getElementById("mandatory-readback-panel");
       const readbackSummary = document.getElementById("readback-summary-text");
       const readbackChips = document.getElementById("readback-chips");
+      const transcriptPanel = document.getElementById("live-transcript-panel");
+      const transcriptText = document.getElementById("live-transcript-text");
       const activeHeadline = document.getElementById("active-item-headline");
       const activeBrief = document.getElementById("active-item-brief");
       const wsPath = root.dataset.wsPath || "";
       let ws = null;
       let latestNonce = "";
       let mediaRecorder = null;
+      let activeRecordedMime = "audio/webm";
       let activeStream = null;
       let vadRafId = 0;
+      let audioUnlocked = false;
+      let pendingTtsChunk = null;
+
+      function unlockMobileSpeechAndPlay() {
+        audioUnlocked = true;
+        const unlockBtn = document.getElementById("btn-unlock-audio");
+        if (unlockBtn) {
+          unlockBtn.textContent = unlockBtn.dataset.activeLabel || unlockBtn.textContent;
+          unlockBtn.hidden = true;
+        }
+        if (pendingTtsChunk && pendingTtsChunk.text) {
+          const chunk = pendingTtsChunk;
+          pendingTtsChunk = null;
+          speakChunk(chunk.text, chunk.chunkIndex);
+        } else if (activeBrief && activeBrief.textContent) {
+          speakChunk(activeBrief.textContent, 0);
+        }
+      }
+
+      function pickSupportedAudioMime() {
+        if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) {
+          return "audio/webm";
+        }
+        const opts = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/mp4",
+          "audio/ogg;codecs=opus",
+        ];
+        for (const candidate of opts) {
+          if (MediaRecorder.isTypeSupported(candidate)) return candidate;
+        }
+        return "";
+      }
+
+      function humanizeFsmState(code) {
+        if (!stateBadge) return code;
+        const map = {
+          "OPENER_12S": stateBadge.dataset.labelOpener,
+          "ITEM_READ_FIRST": stateBadge.dataset.labelReading,
+          "BARGE_IN_CAPTURE": stateBadge.dataset.labelListening,
+          "MANDATORY_READBACK": stateBadge.dataset.labelReadback,
+          "COMMIT_DISPATCH": stateBadge.dataset.labelCommitted,
+        };
+        return map[code] || code;
+      }
 
       function setState(nextState) {
         root.dataset.fsmState = nextState;
-        if (stateBadge) stateBadge.textContent = nextState;
+        if (stateBadge) stateBadge.textContent = humanizeFsmState(nextState);
         if (readbackPanel) readbackPanel.hidden = (nextState !== "MANDATORY_READBACK");
       }
 
       function speakChunk(text, chunkIndex) {
-        if (!window.speechSynthesis || !text) return;
+        if (!text) return;
+        pendingTtsChunk = { text: text, chunkIndex: chunkIndex || 0 };
+        if (!window.speechSynthesis) return;
         window.speechSynthesis.cancel();
         const utt = new SpeechSynthesisUtterance(text);
+        utt.onstart = function () {
+          audioUnlocked = true;
+          pendingTtsChunk = null;
+          const unlockBtn = document.getElementById("btn-unlock-audio");
+          if (unlockBtn) unlockBtn.hidden = true;
+        };
         utt.onend = function () {
           if (ws && ws.readyState === WebSocket.OPEN && root.dataset.fsmState === "ITEM_READ_FIRST") {
             ws.send(JSON.stringify({ type: "request_next_tts_chunk", chunk_index: (chunkIndex || 0) + 1 }));
@@ -214,7 +432,7 @@
           activeStream = null;
         }
         if (finalize && ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "finalize_utterance", mime_type: "audio/webm" }));
+          ws.send(JSON.stringify({ type: "finalize_utterance", mime_type: activeRecordedMime || "audio/webm" }));
         }
       }
 
@@ -232,7 +450,11 @@
         }
         try {
           activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          mediaRecorder = new MediaRecorder(activeStream);
+          const preferredMime = pickSupportedAudioMime();
+          mediaRecorder = preferredMime
+            ? new MediaRecorder(activeStream, { mimeType: preferredMime })
+            : new MediaRecorder(activeStream);
+          activeRecordedMime = mediaRecorder.mimeType || preferredMime || "audio/webm";
           mediaRecorder.ondataavailable = function (ev) {
             if (!ev.data || ev.data.size === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
             const reader = new FileReader();
@@ -309,6 +531,10 @@
             }
           } else if (msg.type === "mandatory_readback") {
             latestNonce = msg.readback_nonce || "";
+            if (transcriptPanel && transcriptText && msg.retracted_clean_gist) {
+              transcriptText.textContent = msg.retracted_clean_gist;
+              transcriptPanel.hidden = false;
+            }
             if (readbackSummary) readbackSummary.textContent = msg.readback_text || "";
             if (readbackChips) {
               readbackChips.textContent = "";
@@ -326,7 +552,12 @@
 
       connectWs();
 
+      document.getElementById("btn-unlock-audio")?.addEventListener("click", function () {
+        unlockMobileSpeechAndPlay();
+      });
+
       document.getElementById("btn-vad-barge-in")?.addEventListener("click", function () {
+        audioUnlocked = true;
         void startBargeInCapture();
       });
 

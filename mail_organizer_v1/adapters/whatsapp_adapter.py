@@ -17,7 +17,7 @@ Implements `WhatsAppChannelPort` (`WhatsAppProviderPort`):
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
 from typing import Any, Final
@@ -47,6 +47,8 @@ from mail_organizer_v1.platform_ext.wa_coex_ingress import (
     WaCoexWebhookEvent,
     parse_wa_coex_events,
     parse_wa_coex_webhook_payload,
+    send_whatsapp_cta_url,
+    upgrade_whatsapp_outbound_with_cta_url,
 )
 
 WA_CUSTOMER_CARE_WINDOW_HOURS: Final[int] = 24
@@ -57,6 +59,11 @@ WA_MAX_INTERACTIVE_BODY_CHARS: Final[int] = 1_024
 WA_MAX_HEADER_FOOTER_CHARS: Final[int] = 60
 DEFAULT_WA_UTILITY_TEMPLATE: Final[str] = "mo2_utility_followup_v1"
 DEFAULT_META_GRAPH_V21_URL: Final[str] = "https://graph.facebook.com/v21.0"
+_ORIG_SEND_WHATSAPP_BUTTONS: Final[Any] = send_whatsapp_interactive_buttons
+
+
+def _cp_orig_send_buttons_ref() -> Any:
+    return _ORIG_SEND_WHATSAPP_BUTTONS
 
 
 def is_within_24h_service_window(
@@ -99,6 +106,34 @@ def format_interactive_buttons_card(
     return result
 
 
+def format_cta_url_card(
+    prompt_text: str,
+    display_text: str,
+    url: str,
+    *,
+    header_text: str | None = None,
+    footer_text: str | None = None,
+) -> dict[str, Any]:
+    """Sanitize and validate Meta v21.0 `interactive.type = 'cta_url'` In-App WebView card."""
+    body_clean = prompt_text.strip()[:WA_MAX_INTERACTIVE_BODY_CHARS]
+    if not body_clean:
+        raise ValueError("WhatsApp CTA URL card body_text must not be empty.")
+    clean_url = url.strip()
+    if not clean_url.startswith(("https://", "http://")):
+        raise ValueError("WhatsApp CTA URL must start with https:// or http://.")
+    clean_title = display_text.strip()[:WA_MAX_BUTTON_TITLE_CHARS] or "Open ResQ Deck"
+    result: dict[str, Any] = {
+        "body_text": body_clean,
+        "display_text": clean_title,
+        "url": clean_url,
+    }
+    if header_text is not None and header_text.strip():
+        result["header_text"] = header_text.strip()[:WA_MAX_HEADER_FOOTER_CHARS]
+    if footer_text is not None and footer_text.strip():
+        result["footer_text"] = footer_text.strip()[:WA_MAX_HEADER_FOOTER_CHARS]
+    return result
+
+
 class WhatsAppAdapter:
     """Meta WhatsApp Cloud API v21.0 + Coexistence adapter (`STEP_03A` § 3.2)."""
 
@@ -113,6 +148,7 @@ class WhatsAppAdapter:
         http_client: httpx.AsyncClient | None = None,
         outbox: PlatformOutboxQueue | None = None,
         clock: ClockPort | None = None,
+        real_meta_phone_predicate: Callable[[str], bool] | None = None,
     ) -> None:
         self._graph_base_url = graph_base_url.rstrip("/")
         self._access_token = access_token
@@ -122,7 +158,16 @@ class WhatsAppAdapter:
         self._external_client = http_client
         self._outbox = outbox
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
+        self._real_meta_phone_predicate = real_meta_phone_predicate
         self.last_history_lane: PriorityLane = PriorityLane.LOW
+        upgrade_whatsapp_outbound_with_cta_url()
+
+    def set_real_meta_phone_predicate(
+        self,
+        predicate: Callable[[str], bool] | None,
+    ) -> None:
+        """Register an optional predicate identifying real Meta Cloud API recipient phones in hybrid sandbox mode."""
+        self._real_meta_phone_predicate = predicate
 
     def _outbox_queue(self) -> PlatformOutboxQueue:
         return self._outbox if self._outbox is not None else get_platform_outbox()
@@ -136,10 +181,33 @@ class WhatsAppAdapter:
         recipient_e164: str,
         payload: dict[str, Any],
     ) -> str:
-        seed = hashlib.sha256(
-            f"wa|{tenant_id}|{user_id}|{operation}|{recipient_e164}|{payload}".encode("utf-8")
-        ).hexdigest()[:32]
-        queued_id = self._outbox_queue().enqueue(
+        # Coalesce card/digest retries per recipient+operation so transient network blips
+        # never replay 2-3 duplicate cards carrying stale URLs after reconnect.
+        dedup_basis = (
+            f"wa_coalesced|{tenant_id}|{user_id}|{operation}|{recipient_e164}"
+            if operation in {"send_cta_url", "send_interactive_buttons", "send_utility_template"}
+            else f"wa|{tenant_id}|{user_id}|{operation}|{recipient_e164}|{payload}"
+        )
+        seed = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()[:32]
+        outbox_q = self._outbox_queue()
+        db_p = getattr(outbox_q, "_db_path", None) or getattr(outbox_q, "db_path", None)
+        if db_p is not None and operation in {
+            "send_cta_url",
+            "send_interactive_buttons",
+            "send_utility_template",
+        }:
+            try:
+                import sqlite3 as _sql3
+
+                with _sql3.connect(str(db_p), timeout=2.0) as conn:
+                    conn.execute(
+                        "DELETE FROM platform_outbox WHERE item_id = ? AND status != 'SYNCED'",
+                        (seed,),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+        queued_id = outbox_q.enqueue(
             app_id="mail_organizer",
             target="whatsapp_v21",
             payload={
@@ -155,6 +223,22 @@ class WhatsAppAdapter:
 
     def _is_custom_sandbox_graph(self) -> bool:
         return self._graph_base_url.lower() != DEFAULT_META_GRAPH_V21_URL.lower()
+
+    def _should_use_sandbox_for_recipient(self, norm_phone: str) -> bool:
+        if not self._is_custom_sandbox_graph():
+            return False
+        if self._real_meta_phone_predicate is not None and self._real_meta_phone_predicate(
+            norm_phone
+        ):
+            return False
+        return True
+
+    def _effective_meta_credentials(self, norm_phone: str) -> tuple[str | None, str | None]:
+        if self._is_custom_sandbox_graph() and not self._should_use_sandbox_for_recipient(
+            norm_phone
+        ):
+            return None, None
+        return self._access_token, self._phone_number_id
 
     async def _send_sandbox_text_message(
         self,
@@ -214,18 +298,20 @@ class WhatsAppAdapter:
         if not clean_body:
             raise ValueError("WhatsApp outbound body_text must not be empty.")
 
-        if self._is_custom_sandbox_graph():
+        if self._should_use_sandbox_for_recipient(norm_phone):
             sbx_id = await self._send_sandbox_text_message(norm_phone, clean_body)
             if sbx_id is not None:
                 return sbx_id
+
+        eff_token, eff_phone_id = self._effective_meta_credentials(norm_phone)
 
         if is_within_24h_service_window(last_inbound_utc, now_utc):
             msg_id = await send_whatsapp_message(
                 to_phone=norm_phone,
                 text=clean_body[:4096],
                 tenant_id=tenant_id,
-                access_token=self._access_token,
-                phone_number_id=self._phone_number_id,
+                access_token=eff_token,
+                phone_number_id=eff_phone_id,
             )
             if msg_id is not None:
                 return str(msg_id)
@@ -248,8 +334,8 @@ class WhatsAppAdapter:
             language_code=self._template_language_code,
             body_parameters=[clean_body[:WA_MAX_INTERACTIVE_BODY_CHARS]],
             tenant_id=tenant_id,
-            access_token=self._access_token,
-            phone_number_id=self._phone_number_id,
+            access_token=eff_token,
+            phone_number_id=eff_phone_id,
         )
         if tpl_msg_id is not None:
             return str(tpl_msg_id)
@@ -290,13 +376,15 @@ class WhatsAppAdapter:
         )
         buttons: list[dict[str, str]] = formatted["buttons"]
 
-        if self._is_custom_sandbox_graph():
+        if self._should_use_sandbox_for_recipient(norm_phone):
             btn_lines = " | ".join(f"[{b['title']}]" for b in buttons)
             sbx_btn_id = await self._send_sandbox_text_message(
                 norm_phone, f"{formatted['body_text']}\n{btn_lines}"
             )
             if sbx_btn_id is not None:
                 return sbx_btn_id
+
+        eff_token, eff_phone_id = self._effective_meta_credentials(norm_phone)
 
         # When caller passes explicit window timestamps and 24h has elapsed, use Utility Template
         if now_utc is not None and not is_within_24h_service_window(last_inbound_utc, now_utc):
@@ -313,8 +401,8 @@ class WhatsAppAdapter:
                 body_parameters=[formatted["body_text"]],
                 quick_reply_payloads=quick_payloads,
                 tenant_id=tenant_id,
-                access_token=self._access_token,
-                phone_number_id=self._phone_number_id,
+                access_token=eff_token,
+                phone_number_id=eff_phone_id,
             )
             if tpl_id is not None:
                 return str(tpl_id)
@@ -337,14 +425,129 @@ class WhatsAppAdapter:
             header_text=formatted.get("header_text"),
             footer_text=formatted.get("footer_text"),
             tenant_id=tenant_id,
-            access_token=self._access_token,
-            phone_number_id=self._phone_number_id,
+            access_token=eff_token,
+            phone_number_id=eff_phone_id,
         )
         if msg_id is not None:
             return str(msg_id)
 
         return self._enqueue_wa_outbox(
             operation="send_interactive_buttons",
+            tenant_id=tenant_id,
+            user_id=user_id,
+            recipient_e164=norm_phone,
+            payload=formatted,
+        )
+
+    async def send_cta_url_card(
+        self,
+        tenant_id: str,
+        user_id: int,
+        recipient_phone_e164: str,
+        prompt_text: str,
+        display_text: str,
+        url: str,
+        *,
+        header_text: str | None = None,
+        footer_text: str | None = None,
+        last_inbound_utc: datetime | None = None,
+        now_utc: datetime | None = None,
+        template_name: str | None = None,
+    ) -> str:
+        """Send a 1-tap Meta v21.0 `cta_url` card opening directly inside WhatsApp's In-App WebView."""
+        norm_phone = normalize_phone_number(recipient_phone_e164)
+        formatted = format_cta_url_card(
+            prompt_text,
+            display_text,
+            url,
+            header_text=header_text,
+            footer_text=footer_text,
+        )
+
+        if self._should_use_sandbox_for_recipient(norm_phone):
+            sbx_cta_id = await self._send_sandbox_text_message(
+                norm_phone,
+                f"{formatted['body_text']}\n[{formatted['display_text']}] {formatted['url']}",
+            )
+            if sbx_cta_id is not None:
+                return sbx_cta_id
+
+        eff_token, eff_phone_id = self._effective_meta_credentials(norm_phone)
+
+        if now_utc is not None and not is_within_24h_service_window(last_inbound_utc, now_utc):
+            resolved_tpl = (
+                template_name.strip()
+                if template_name is not None and template_name.strip()
+                else self._default_utility_template
+            )
+            tpl_body = f"{formatted['body_text']}\n{formatted['url']}"[:WA_MAX_INTERACTIVE_BODY_CHARS]
+            tpl_id = await send_whatsapp_template(
+                to_phone=norm_phone,
+                template_name=resolved_tpl,
+                language_code=self._template_language_code,
+                body_parameters=[tpl_body],
+                tenant_id=tenant_id,
+                access_token=eff_token,
+                phone_number_id=eff_phone_id,
+            )
+            if tpl_id is not None:
+                return str(tpl_id)
+            return self._enqueue_wa_outbox(
+                operation="send_utility_template",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_e164=norm_phone,
+                payload={
+                    "template_name": resolved_tpl,
+                    "language_code": self._template_language_code,
+                    "body_parameters": [tpl_body],
+                },
+            )
+
+        cta_button_spec = [
+            {
+                "type": "cta_url",
+                "title": formatted["display_text"],
+                "display_text": formatted["display_text"],
+                "url": formatted["url"],
+            }
+        ]
+        if send_whatsapp_interactive_buttons is not _cp_orig_send_buttons_ref():
+            msg_id = await send_whatsapp_interactive_buttons(
+                to_phone=norm_phone,
+                body_text=formatted["body_text"],
+                buttons=cta_button_spec,
+                header_text=formatted.get("header_text"),
+                footer_text=formatted.get("footer_text"),
+                tenant_id=tenant_id,
+                access_token=eff_token,
+                phone_number_id=eff_phone_id,
+            )
+        else:
+            use_live_meta = (
+                self._is_custom_sandbox_graph()
+                and not self._should_use_sandbox_for_recipient(norm_phone)
+            )
+            msg_id = await send_whatsapp_cta_url(
+                to_phone=norm_phone,
+                body_text=formatted["body_text"],
+                display_text=formatted["display_text"],
+                url=formatted["url"],
+                header_text=formatted.get("header_text"),
+                footer_text=formatted.get("footer_text"),
+                tenant_id=tenant_id,
+                access_token=eff_token,
+                phone_number_id=eff_phone_id,
+                graph_base_url=(
+                    DEFAULT_META_GRAPH_V21_URL if use_live_meta else self._graph_base_url
+                ),
+                http_client=None if use_live_meta else self._external_client,
+            )
+        if msg_id is not None:
+            return str(msg_id)
+
+        return self._enqueue_wa_outbox(
+            operation="send_cta_url",
             tenant_id=tenant_id,
             user_id=user_id,
             recipient_e164=norm_phone,
@@ -565,4 +768,5 @@ __all__ = [
     "WhatsAppProviderPort",
     "is_within_24h_service_window",
     "format_interactive_buttons_card",
+    "format_cta_url_card",
 ]

@@ -194,6 +194,19 @@ from mail_organizer_v1.domain.situation_lineage import (
     link_signal_to_best_situation,
     proc_d02_evaluate_situation,
 )
+from mail_organizer_v1.domain.situation_coverage_policy import (
+    CorroborationFoldReason,
+    SiblingEmailCoverageSnapshot,
+    SituationCorroborationFoldDecision,
+    SituationCorroborationFoldInput,
+    evaluate_situation_corroboration_fold,
+    find_causal_covering_sibling,
+    has_actionable_inbound_ask,
+    is_designated_keeper_card,
+    resolve_fsm_automated_sweep_state,
+    resolve_fsm_corroboration_fold_state,
+    resolve_fsm_outbound_posture_state,
+)
 from mail_organizer_v1.domain.thread_state_machine import (
     ALLOWED_THREAD_WORKFLOW_TRANSITIONS,
     InvalidThreadStateTransitionError,
@@ -365,6 +378,17 @@ __all__ = [
     "is_ack_storm_non_reentry",
     "advance_thread_workflow_state",
     "proc_d09_advance_thread_state",
+    "CorroborationFoldReason",
+    "SiblingEmailCoverageSnapshot",
+    "SituationCorroborationFoldInput",
+    "SituationCorroborationFoldDecision",
+    "has_actionable_inbound_ask",
+    "find_causal_covering_sibling",
+    "is_designated_keeper_card",
+    "evaluate_situation_corroboration_fold",
+    "resolve_fsm_corroboration_fold_state",
+    "resolve_fsm_automated_sweep_state",
+    "resolve_fsm_outbound_posture_state",
     # PROC-U01: Notification Pacing, Marathon Preemption & Complexity Breaker
     "PRE_MEETING_WINDOW_MINUTES",
     "PRE_MEETING_DOSSIER_SECONDS",

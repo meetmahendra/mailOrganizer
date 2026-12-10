@@ -64,6 +64,17 @@ from mail_organizer_v1.platform_ext.wa_coex_ingress import (
     parse_wa_coex_webhook_payload,
     verify_meta_hub_signature,
 )
+from mail_organizer_v1.platform_ext.core_google_oauth import (
+    CoreGoogleLinkStatus,
+    CoreGoogleOAuthBridge,
+    CoreGoogleReauthRequiredError,
+    CoreGoogleTokenError,
+)
+from mail_organizer_v1.platform_ext.meeting_ingress import (
+    NormalizedMeetingIngress,
+    detect_meeting_webhook_provider,
+    normalize_meeting_webhook_payload,
+)
 
 __all__ = [
     # Cipher & Key Lifecycle
@@ -120,4 +131,13 @@ __all__ = [
     "ExternalOAuthAndWebhookBroker",
     "OAuthAndWebhookBroker",
     "compute_atlassian_qsh",
+    # Core-Delta Google OAuth Bridge
+    "CoreGoogleLinkStatus",
+    "CoreGoogleOAuthBridge",
+    "CoreGoogleReauthRequiredError",
+    "CoreGoogleTokenError",
+    # Horizontal Meeting Webhook Normalization
+    "NormalizedMeetingIngress",
+    "detect_meeting_webhook_provider",
+    "normalize_meeting_webhook_payload",
 ]

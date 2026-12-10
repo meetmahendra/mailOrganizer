@@ -15,15 +15,20 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import logging
 from typing import Any, Final, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
 from core_platform.app.common.phone_validator import normalize_phone_number
 from core_platform.app.config import settings
+import core_platform.app.ingress.whatsapp_outbound as _cp_wa_outbound
 
 from mail_organizer_v1.contracts.enums import ChannelKind, EventDirection
 from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope
+
+logger = logging.getLogger("mail_organizer_v1.platform_ext.wa_coex")
 
 WA_REVOKE_CANCEL_WINDOW_SECONDS: Final[float] = 900.0  # 15 minutes per STEP_03A § 3.1
 WA_COEX_HISTORY_WINDOW_DAYS: Final[int] = 180  # 6-month lookback per STEP_03A § 3.2
@@ -693,6 +698,171 @@ class WaCoexWebhookNormalizer:
         )
 
 
+_CTA_URL_BRIDGE_INSTALLED: bool = False
+
+
+async def send_whatsapp_cta_url(
+    to_phone: str,
+    body_text: str,
+    display_text: str,
+    url: str,
+    *,
+    header_media_id: str | None = None,
+    header_text: str | None = None,
+    footer_text: str | None = None,
+    tenant_id: str | None = None,
+    access_token: str | None = None,
+    phone_number_id: str | None = None,
+    graph_base_url: str = "https://graph.facebook.com/v21.0",
+    http_client: httpx.AsyncClient | None = None,
+) -> str | None:
+    """Send a Meta Cloud API v21.0 `interactive.type = 'cta_url'` card opening WhatsApp's In-App WebView."""
+    try:
+        norm_phone = normalize_phone_number(to_phone)
+        clean_to = norm_phone.lstrip("+")
+    except Exception as exc:
+        logger.error("[WhatsApp CTA] Invalid destination phone '%s': %s", to_phone, exc)
+        return None
+
+    clean_url = (url or "").strip()
+    if not clean_url.startswith(("https://", "http://")):
+        logger.error("[WhatsApp CTA] Invalid CTA URL '%s'", clean_url)
+        return None
+
+    waba_token, waba_phone_id = _cp_wa_outbound.resolve_whatsapp_credentials(
+        tenant_id=tenant_id,
+        access_token=access_token,
+        phone_number_id=phone_number_id,
+    )
+    if not (waba_token and waba_phone_id):
+        return None
+
+    interactive_obj: dict[str, Any] = {
+        "type": "cta_url",
+        "body": {"text": (body_text or "").strip()[:1024] or "Open ResQ Decision Deck"},
+        "action": {
+            "name": "cta_url",
+            "parameters": {
+                "display_text": (display_text or "Open ResQ Deck").strip()[:20] or "Open ResQ Deck",
+                "url": clean_url,
+            },
+        },
+    }
+    if header_media_id:
+        interactive_obj["header"] = {"type": "image", "image": {"id": header_media_id}}
+    elif header_text and header_text.strip():
+        interactive_obj["header"] = {"type": "text", "text": header_text.strip()[:60]}
+    if footer_text and footer_text.strip():
+        interactive_obj["footer"] = {"text": footer_text.strip()[:60]}
+
+    payload: dict[str, Any] = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": clean_to,
+        "type": "interactive",
+        "interactive": interactive_obj,
+    }
+
+    own_client = http_client is None
+    client = http_client if http_client is not None else httpx.AsyncClient(timeout=10.0)
+    try:
+        endpoint = f"{graph_base_url.rstrip('/')}/{waba_phone_id}/messages"
+        resp = await client.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {waba_token}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        if resp.is_success:
+            resp_data = resp.json()
+            msgs = resp_data.get("messages", [{}]) if isinstance(resp_data, dict) else [{}]
+            first = msgs[0] if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict) else {}
+            outbound_id = str(first.get("id") or "SENT")
+            logger.info(
+                "[WhatsApp CTA] Delivered interactive cta_url ('%s') to +%s (ID: %s)",
+                interactive_obj["action"]["parameters"]["display_text"],
+                clean_to,
+                outbound_id,
+            )
+            return outbound_id
+        logger.error("[WhatsApp CTA] Meta API returned %d: %s", resp.status_code, resp.text)
+        return None
+    except Exception as exc:
+        logger.error("[WhatsApp CTA] Dispatch exception: %s", exc)
+        return None
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+def upgrade_whatsapp_outbound_with_cta_url() -> None:
+    """Idempotently extend `core_platform.app.ingress.whatsapp_outbound.send_whatsapp_interactive_buttons` for `cta_url`."""
+    global _CTA_URL_BRIDGE_INSTALLED
+    if _CTA_URL_BRIDGE_INSTALLED:
+        return
+    orig_fn = _cp_wa_outbound.send_whatsapp_interactive_buttons
+    if getattr(orig_fn, "_mo2_cta_url_upgraded", False):
+        _CTA_URL_BRIDGE_INSTALLED = True
+        return
+
+    async def _send_buttons_or_cta_url(
+        to_phone: str,
+        body_text: str,
+        buttons: list[dict[str, str]],
+        *,
+        header_media_id: str | None = None,
+        header_text: str | None = None,
+        footer_text: str | None = None,
+        tenant_id: str | None = None,
+        access_token: str | None = None,
+        phone_number_id: str | None = None,
+    ) -> str | None:
+        if (
+            isinstance(buttons, list)
+            and len(buttons) >= 1
+            and isinstance(buttons[0], Mapping)
+            and (
+                str(buttons[0].get("type") or "").strip().lower() == "cta_url"
+                or bool(str(buttons[0].get("url") or "").strip())
+            )
+        ):
+            first_btn = buttons[0]
+            cta_url = str(first_btn.get("url") or "").strip()
+            cta_label = str(
+                first_btn.get("display_text") or first_btn.get("title") or "Open ResQ Deck"
+            ).strip()
+            return await send_whatsapp_cta_url(
+                to_phone=to_phone,
+                body_text=body_text,
+                display_text=cta_label,
+                url=cta_url,
+                header_media_id=header_media_id,
+                header_text=header_text,
+                footer_text=footer_text,
+                tenant_id=tenant_id,
+                access_token=access_token,
+                phone_number_id=phone_number_id,
+            )
+        res = await orig_fn(
+            to_phone=to_phone,
+            body_text=body_text,
+            buttons=buttons,
+            header_media_id=header_media_id,
+            header_text=header_text,
+            footer_text=footer_text,
+            tenant_id=tenant_id,
+            access_token=access_token,
+            phone_number_id=phone_number_id,
+        )
+        return str(res) if res is not None else None
+
+    setattr(_send_buttons_or_cta_url, "_mo2_cta_url_upgraded", True)
+    _cp_wa_outbound.send_whatsapp_interactive_buttons = _send_buttons_or_cta_url
+    _CTA_URL_BRIDGE_INSTALLED = True
+
+
 __all__ = [
     "WA_REVOKE_CANCEL_WINDOW_SECONDS",
     "WA_COEX_HISTORY_WINDOW_DAYS",
@@ -703,4 +873,6 @@ __all__ = [
     "compute_wa_webhook_idempotency_key",
     "parse_wa_coex_events",
     "parse_wa_coex_webhook_payload",
+    "send_whatsapp_cta_url",
+    "upgrade_whatsapp_outbound_with_cta_url",
 ]

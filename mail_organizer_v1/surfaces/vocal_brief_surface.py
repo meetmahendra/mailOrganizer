@@ -67,25 +67,76 @@ from mail_organizer_v1.normalizers.spoken_normalizer import (
     normalize_spoken_transcript,
     strip_self_corrections,
 )
-from mail_organizer_v1.platform_ext.media_and_embedding_bridge import zero_ram_audio_buffer
+from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
+    override_gemini_thinking_level,
+    zero_ram_audio_buffer,
+)
 from mail_organizer_v1.storage.repositories import (
     CommitmentAndOccasionRepo,
     ThreadAndEventRepo,
     canonicalize_handle,
 )
 from mail_organizer_v1.surfaces.mobile_card_routes import (
+    LIVE_QUEUE_HEAD_SENTINEL,
     MobileCardSurfaceService,
     VerifiedCardTokenClaims,
+    _derive_clean_sender_display,
+    _truncate_word_safe,
     build_mail_organizer_templates,
+    build_whatsapp_chat_deep_link,
+    build_whatsapp_refresh_deep_link,
     has_promised_attachment_cue,
+    lookup_durable_short_ticket,
+    persist_durable_short_ticket,
+    sanitize_executive_prose,
 )
 
 TEMPLATES_DIR: Final[Path] = Path(__file__).resolve().parent / "templates"
 VOCAL_JWT_PURPOSE: Final[str] = "mo2_vocal_brief"
-DEFAULT_VOCAL_TOKEN_TTL_SECONDS: Final[int] = 1_800
+DEFAULT_VOCAL_TOKEN_TTL_SECONDS: Final[int] = 86_400
 MAX_VAD_BARGE_IN_ACK_MS: Final[float] = 500.0
 MAX_RAM_AUDIO_BUFFER_BYTES: Final[int] = 10 * 1024 * 1024
 MAX_CACHED_VOCAL_SESSIONS: Final[int] = 128
+MAX_SHORT_VOCAL_TICKETS: Final[int] = 2_048
+_SHORT_VOCAL_TICKET_REGISTRY: dict[str, tuple[str, int]] = {}
+
+
+def register_short_vocal_ticket(
+    jwt_token: str,
+    *,
+    now_utc: datetime,
+    ttl_seconds: int = DEFAULT_VOCAL_TOKEN_TTL_SECONDS,
+) -> str:
+    """Register a mobile-WhatsApp-safe short ticket `v_<12hex>` backed by a signed vocal-brief JWT."""
+    now_ts = int(now_utc.astimezone(timezone.utc).timestamp())
+    exp_ts = now_ts + max(1, int(ttl_seconds))
+    for code in [k for k, (_, exp) in list(_SHORT_VOCAL_TICKET_REGISTRY.items()) if exp <= now_ts]:
+        _SHORT_VOCAL_TICKET_REGISTRY.pop(code, None)
+    while len(_SHORT_VOCAL_TICKET_REGISTRY) >= MAX_SHORT_VOCAL_TICKETS:
+        _SHORT_VOCAL_TICKET_REGISTRY.pop(next(iter(_SHORT_VOCAL_TICKET_REGISTRY)), None)
+    short_code = f"v_{uuid.uuid4().hex[:12]}"
+    while short_code in _SHORT_VOCAL_TICKET_REGISTRY:
+        short_code = f"v_{uuid.uuid4().hex[:12]}"
+    _SHORT_VOCAL_TICKET_REGISTRY[short_code] = (jwt_token, exp_ts)
+    persist_durable_short_ticket(short_code, jwt_token, exp_ts=exp_ts, now_ts=now_ts)
+    return short_code
+
+
+def resolve_vocal_token_or_short_ticket(token: str) -> str:
+    """Resolve `v_<12hex>` short vocal ticket to its signed HS256 JWT (RAM first, then SQLite across restarts)."""
+    cleaned = (token or "").strip()
+    if not cleaned:
+        raise MissingApprovalSignatureError("Missing vocal briefing token.")
+    if cleaned.startswith("v_") and "." not in cleaned:
+        entry = _SHORT_VOCAL_TICKET_REGISTRY.get(cleaned)
+        if entry is None:
+            entry = lookup_durable_short_ticket(cleaned)
+            if entry is not None:
+                _SHORT_VOCAL_TICKET_REGISTRY[cleaned] = entry
+        if entry is None:
+            raise MissingApprovalSignatureError("Vocal briefing short ticket is invalid or expired.")
+        return entry[0]
+    return cleaned
 
 
 class VocalFsmState(StrEnum):
@@ -201,11 +252,10 @@ def verify_vocal_brief_token(
     secret_key: str | None = None,
 ) -> VerifiedVocalBriefClaims:
     """Verify vocal-brief JWT signature, blacklist & `ClockPort` expiry (`HTTP 403` on fail)."""
-    if not token or not token.strip():
-        raise MissingApprovalSignatureError("Missing vocal briefing token.")
+    resolved_jwt = resolve_vocal_token_or_short_ticket(token)
     try:
         payload: dict[str, Any] = jwt.decode(
-            token.strip(),
+            resolved_jwt,
             _jwt_signing_key(secret_key),
             algorithms=["HS256"],
             options={
@@ -258,6 +308,7 @@ def build_vocal_brief_url(
     base_url: str | None = None,
     ttl_seconds: int = DEFAULT_VOCAL_TOKEN_TTL_SECONDS,
     secret_key: str | None = None,
+    short_ticket: bool = True,
 ) -> str:
     tok = generate_vocal_brief_token(
         tenant_id=tenant_id,
@@ -268,12 +319,17 @@ def build_vocal_brief_url(
         ttl_seconds=ttl_seconds,
         secret_key=secret_key,
     )
+    url_tok = (
+        register_short_vocal_ticket(tok, now_utc=now_utc, ttl_seconds=ttl_seconds)
+        if short_ticket
+        else tok
+    )
     eff_base = (
         base_url
         or getattr(settings, "ORCHESTRATOR_BASE_URL", "")
         or "http://localhost:8000"
     ).rstrip("/")
-    return f"{eff_base}/mail/voice-brief/{tok}"
+    return f"{eff_base}/mail/voice-brief/{url_tok}"
 
 
 # ============================================================================
@@ -407,6 +463,50 @@ class VocalBriefSurfaceService:
             secret_key=self._jwt_secret,
         )
 
+    def issue_short_vocal_ticket(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        episode_kind: VocalEpisodeKind = VocalEpisodeKind.MORNING_COMMUTE_3M,
+        meeting_participants: Sequence[str] = (),
+        ttl_seconds: int = DEFAULT_VOCAL_TOKEN_TTL_SECONDS,
+    ) -> str:
+        now_utc = self._clock.now_utc()
+        jwt_tok = generate_vocal_brief_token(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            episode_kind=episode_kind,
+            meeting_participants=meeting_participants,
+            now_utc=now_utc,
+            ttl_seconds=ttl_seconds,
+            secret_key=self._jwt_secret,
+        )
+        return register_short_vocal_ticket(jwt_tok, now_utc=now_utc, ttl_seconds=ttl_seconds)
+
+    def build_vocal_url(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        episode_kind: VocalEpisodeKind = VocalEpisodeKind.MORNING_COMMUTE_3M,
+        meeting_participants: Sequence[str] = (),
+        base_url: str | None = None,
+        ttl_seconds: int = DEFAULT_VOCAL_TOKEN_TTL_SECONDS,
+        short_ticket: bool = True,
+    ) -> str:
+        return build_vocal_brief_url(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            episode_kind=episode_kind,
+            meeting_participants=meeting_participants,
+            now_utc=self._clock.now_utc(),
+            base_url=base_url,
+            ttl_seconds=ttl_seconds,
+            secret_key=self._jwt_secret,
+            short_ticket=short_ticket,
+        )
+
     def verify_token(self, token: str) -> VerifiedVocalBriefClaims:
         return verify_vocal_brief_token(
             token,
@@ -431,7 +531,11 @@ class VocalBriefSurfaceService:
             cmt_repo = CommitmentAndOccasionRepo(
                 session, self._card_service._cipher, keys, clock=self._clock
             )
-            action_threads = thr_repo.list_threads_by_zone(UiZone.ACTION_QUEUE)
+            action_threads = [
+                thr
+                for thr in thr_repo.list_threads_by_zone(None)
+                if self._card_service._is_thread_active_in_resq_deck(session, thr, now_utc)
+            ]
             open_commitments = cmt_repo.list_commitments_by_filter(
                 status=(
                     CommitmentStatus.COMMITTED,
@@ -527,13 +631,30 @@ class VocalBriefSurfaceService:
 
     def _thread_to_item(self, tenant_id: str, user_id: int, thr: Any) -> VocalBriefItem:
         ov = self._card_service.get_thread_overlay(tenant_id, user_id, thr.thread_id)
-        summary = thr.card_summary or f"Decision needed on {thr.subject}."
-        spoken = f"From {ov.sender_display_name}: {thr.subject}. {summary}"
+        clean_sender, _ = _derive_clean_sender_display(ov.sender_display_name, ov.sender_handle)
+        raw_summary = sanitize_executive_prose(thr.card_summary)
+        body_lines = [
+            ln.strip()
+            for ln in re.split(r"[\r\n]+", raw_summary)
+            if ln.strip()
+            and not re.match(
+                r"^(?:dear|hi|hello|good\s+(?:morning|afternoon|evening)|regards|best(?:\s+regards)?|warm\s+regards|sincerely|thanks|thank\s+you|--)\b",
+                ln.strip(),
+                re.IGNORECASE,
+            )
+        ]
+        concise_summary = _truncate_word_safe(" ".join(body_lines), max_chars=240)
+        if not concise_summary and ov.sender_asks:
+            concise_summary = _truncate_word_safe(
+                sanitize_executive_prose(ov.sender_asks[0]), max_chars=240
+            )
+        summary = concise_summary or f"Decision needed on {thr.subject}."
+        spoken = f"From {clean_sender}: {thr.subject}. {summary}"
         return VocalBriefItem(
             item_id=f"vitem_{thr.thread_id}",
             thread_id=thr.thread_id,
             urgency_tier=thr.urgency_tier,
-            headline=f"{ov.sender_display_name} — {thr.subject}",
+            headline=f"{clean_sender} — {thr.subject}",
             spoken_summary=spoken,
             tts_chunks=_split_tts_chunks(spoken),
             sender_handle=ov.sender_handle,
@@ -577,6 +698,8 @@ class VocalBriefSurfaceService:
 
         existing = self._sessions.get(claims.jti)
         if existing is not None:
+            if existing.fsm_state == VocalFsmState.OPENER_12S and existing.current_index == 0:
+                existing.episode = await self.build_episode(claims)
             return existing
         if len(self._sessions) >= MAX_CACHED_VOCAL_SESSIONS:
             oldest_jti = next(iter(self._sessions))
@@ -796,10 +919,11 @@ class VocalBriefSurfaceService:
             issued_at_utc=sess.claims.issued_at_utc,
             expires_at_utc=sess.claims.expires_at_utc,
         )
-        staged, _ = await self._card_service.stage_draft_update(
-            card_claims,
-            raw_voice_gist=cleaned_gist,
-        )
+        with override_gemini_thinking_level("LOW"):
+            staged, _ = await self._card_service.stage_draft_update(
+                card_claims,
+                raw_voice_gist=cleaned_gist,
+            )
         card_state = await self._card_service.render_card_state(card_claims)
         card_vm = card_state["card"]
 
@@ -941,10 +1065,23 @@ def create_vocal_brief_router(
 
     @router.get("/mail/voice-brief/{token}", response_class=HTMLResponse)
     async def get_vocal_brief_player(token: str, request: Request) -> Response:
+        accept_low = (request.headers.get("accept") or "").lower()
+        browser_html_open = ("text/html" in accept_low) and ("application/json" not in accept_low)
         try:
             claims = svc.verify_token(token)
             sess = await svc.get_or_create_session(claims)
         except MailOrganizerError as exc:
+            if browser_html_open and (exc.http_status or 403) == 403:
+                return templates.TemplateResponse(
+                    request,
+                    "mobile_card.html",
+                    context={
+                        "expired_link_view": True,
+                        "subject": "Session Expired",
+                        "whatsapp_refresh_url": build_whatsapp_refresh_deep_link(),
+                    },
+                    status_code=403,
+                )
             return JSONResponse(
                 status_code=exc.http_status or 403,
                 content=exc.to_error_payload(),
@@ -960,6 +1097,29 @@ def create_vocal_brief_router(
                 },
             )
 
+        episode_switcher_urls: dict[str, str] = {}
+        for ep_k in VocalEpisodeKind:
+            ep_short = svc.issue_short_vocal_ticket(
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                episode_kind=ep_k,
+                meeting_participants=claims.meeting_participants,
+            )
+            episode_switcher_urls[ep_k.value] = f"/mail/voice-brief/{ep_short}"
+
+        visual_resq_url = ""
+        lead_tid = (
+            sess.current_item.thread_id
+            if sess.current_item is not None and sess.current_item.thread_id
+            else next((it.thread_id for it in sess.episode.items if it.thread_id), None)
+        )
+        short_card = svc.card_service.issue_short_card_ticket(
+            tenant_id=claims.tenant_id,
+            user_id=claims.user_id,
+            thread_id=lead_tid or LIVE_QUEUE_HEAD_SENTINEL,
+        )
+        visual_resq_url = f"/mail/triage/{short_card}"
+
         html_resp: Response = templates.TemplateResponse(
             request,
             "vocal_brief.html",
@@ -968,6 +1128,12 @@ def create_vocal_brief_router(
                 "episode": sess.episode,
                 "fsm_state": sess.fsm_state.value,
                 "current_item": sess.current_item,
+                "episode_switcher_urls": episode_switcher_urls,
+                "visual_resq_url": visual_resq_url,
+                "whatsapp_chat_url": build_whatsapp_chat_deep_link(),
+            },
+            headers={
+                "Permissions-Policy": "camera=(self), geolocation=(self), microphone=(self)"
             },
         )
         return html_resp

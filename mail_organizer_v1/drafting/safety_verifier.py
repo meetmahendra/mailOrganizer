@@ -275,6 +275,81 @@ class SafetyVerificationReport(BaseModel):
     gate7_mixed_domain_warning: bool = False
 
 
+_GENERIC_PROJECT_SLOT_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "data",
+        "enterprise",
+        "project",
+        "client",
+        "modernization",
+        "lakehouse",
+        "diagnostic",
+        "optimization",
+        "global",
+        "advisory",
+        "meridian",
+        "item",
+        "primary",
+        "statement",
+        "general",
+        "update",
+        "current",
+        "revised",
+        "baseline",
+    }
+)
+
+
+def _rev_value_reflected_in_body(rev_val: str, body: str) -> bool:
+    """Return True when `rev_val` appears literally or with equivalent numeric + unit semantics in `body`."""
+    clean_rev = (rev_val or "").strip()
+    if not clean_rev:
+        return True
+    body_low = body.casefold()
+    if clean_rev.casefold() in body_low:
+        return True
+
+    rev_nums = _extract_normalized_numbers(clean_rev)
+    if rev_nums:
+        body_nums = _extract_normalized_numbers(body)
+        if not rev_nums.issubset(body_nums):
+            return False
+        unit_stems = [
+            stem
+            for stem in (
+                "day",
+                "week",
+                "month",
+                "hour",
+                "hr",
+                "usd",
+                "inr",
+                "eur",
+                "gbp",
+                "lakh",
+                "crore",
+            )
+            if stem in clean_rev.casefold()
+        ]
+        if not unit_stems:
+            return True
+        return any(stem in body_low for stem in unit_stems)
+
+    ver_tokens = [
+        m.group(0).casefold()
+        for m in re.finditer(r"\bv\d+(?:\.\d+)*\b", clean_rev, re.IGNORECASE)
+    ]
+    if ver_tokens:
+        return all(vt in body_low for vt in ver_tokens)
+
+    rev_words = [
+        w.casefold()
+        for w in re.findall(r"[A-Za-z0-9]+", clean_rev)
+        if len(w) >= 3 and w.casefold() not in _STOPWORDS
+    ]
+    return bool(rev_words) and all(rw in body_low for rw in rev_words)
+
+
 def _evaluate_seven_gates_pure(
     draft: StagedDraftDto,
     *,
@@ -345,7 +420,15 @@ def _evaluate_seven_gates_pure(
             for a in active_atoms
             if a.valid_until_utc is None
         ]
-        grounding_blob = "\n".join([*source_grounding_texts, *enabled_pill_texts, *chip_texts, *atom_texts])
+        grounding_parts = [
+            *source_grounding_texts,
+            *enabled_pill_texts,
+            *chip_texts,
+            *atom_texts,
+        ]
+        if owner_override_text and owner_override_text.strip():
+            grounding_parts.append(owner_override_text.strip())
+        grounding_blob = "\n".join(grounding_parts)
         grounding_low = grounding_blob.casefold()
 
         allowed_nums = _extract_normalized_numbers(grounding_blob)
@@ -452,8 +535,9 @@ def _evaluate_seven_gates_pure(
     # ── GATE-4: DQ5 Bi-Temporal REV Grounding (0 Superseded CNT) & Completeness
     superseded_cnt_leaks: list[str] = []
     missing_rev_values: list[str] = []
+    clean_override_low = (owner_override_text or "").strip().casefold()
     override_has_param = bool(
-        owner_override_text.strip() and has_explicit_parameter_token(owner_override_text)
+        clean_override_low and has_explicit_parameter_token(owner_override_text)
     )
     override_facets = (
         set(extract_topic_slot_facets("", owner_override_text)) - {"general_alignment"}
@@ -462,6 +546,14 @@ def _evaluate_seven_gates_pure(
     )
     for atom in active_atoms:
         if atom.valid_until_utc is not None:
+            continue
+        cnt_val = (atom.cnt_baseline_value or "").strip()
+        rev_val = atom.rev_current_value.strip()
+        # Honor explicit owner choice when holding a baseline or confirming a parameter
+        if clean_override_low and (
+            (cnt_val and cnt_val.casefold() in clean_override_low)
+            or (rev_val and rev_val.casefold() in clean_override_low)
+        ):
             continue
         if override_has_param and (
             not override_facets
@@ -472,18 +564,20 @@ def _evaluate_seven_gates_pure(
             )
         ):
             continue
-        cnt_val = (atom.cnt_baseline_value or "").strip()
-        rev_val = atom.rev_current_value.strip()
         if cnt_val and cnt_val.casefold() != rev_val.casefold():
             if cnt_val.casefold() in body_low:
                 superseded_cnt_leaks.append(cnt_val)
+            # When owner gave an explicit spoken/pill instruction targeting one topic,
+            # do not force unrelated sibling situation atoms into the reply.
+            if clean_override_low:
+                continue
             slot_words = [
                 w.casefold()
                 for w in re.findall(r"[A-Za-z0-9]+", atom.entity_slot_key)
-                if len(w) >= 3
+                if len(w) >= 3 and w.casefold() not in _GENERIC_PROJECT_SLOT_WORDS
             ]
             if slot_words and any(sw in body_low for sw in slot_words):
-                if rev_val and rev_val.casefold() not in body_low:
+                if rev_val and not _rev_value_reflected_in_body(rev_val, body):
                     missing_rev_values.append(rev_val)
 
     completeness_issues: list[str] = []

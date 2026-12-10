@@ -26,20 +26,22 @@ Safety & Concurrency Invariants:
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Final, cast
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 import uuid
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 import jinja2
 import jwt
@@ -63,8 +65,11 @@ from mail_organizer_v1.contracts.enums import (
     AttachmentSourceKind,
     BallInCourt,
     ChannelKind,
+    CommitmentDirection,
+    CommitmentStatus,
     ComplexityMode,
     DekScope,
+    DpdpConsentMode,
     DraftDispatchMode,
     DraftMode,
     DraftStatus,
@@ -74,9 +79,11 @@ from mail_organizer_v1.contracts.enums import (
     ManagerialMode,
     MemoryTier,
     Polarity,
+    PreT0Bucket,
     PrivacyMode,
     RecipientAction,
     RelationshipTier,
+    ResolutionChannelTag,
     StaffChaseChannel,
     StaffChaseStatus,
     ThreadWorkflowState,
@@ -95,10 +102,13 @@ from mail_organizer_v1.contracts.envelopes import (
     StagedDraftDto,
     VoiceGistPill,
     canonicalize_slot_family_within_situation,
+    dedup_repeated_text_block,
     extract_decimal_safe_questions,
     extract_topic_slot_facets,
     format_trusted_atoms_xml,
     has_explicit_parameter_token,
+    humanize_slot_label,
+    parse_atom_citation_meta,
     select_winning_active_atoms,
     slot_matches_facets,
     transcript_has_facet_parameter,
@@ -115,13 +125,15 @@ from mail_organizer_v1.contracts.errors import (
 from mail_organizer_v1.contracts.ports import (
     CalendarProviderPort,
     CloudDrivePort,
+    EphemeralAudioPort,
     MailProviderPort,
     SovereignVaultPort,
     TriEngineInferencePort,
     VaultCipherPort,
     WhatsAppChannelPort,
 )
-from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
+from mail_organizer_v1.contracts.privacy import ConsentProofEnvelope, UnlockedVaultKeys
+from mail_organizer_v1.domain.commitment_machine import fulfill_commitment_cross_channel
 from mail_organizer_v1.domain.gap_one_tap_chase import format_internal_email_o1_subject
 from mail_organizer_v1.domain.multi_actor_stance import reverify_on_open
 from mail_organizer_v1.domain.pacing_and_breaker import evaluate_complexity_circuit_breaker
@@ -130,6 +142,10 @@ from mail_organizer_v1.domain.semantic_atom_graph import (
     SemanticAtomGraph,
     extract_cnt_rev_diff_rows,
     mutate_slot_atoms,
+)
+from mail_organizer_v1.domain.thread_state_machine import (
+    ThreadFsmSignal,
+    advance_thread_workflow_state,
 )
 from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import (
@@ -141,22 +157,30 @@ from mail_organizer_v1.drafting.voice_gist_composer import (
     compose_voice_gist_draft,
     is_meta_critique_or_recheck_directive,
 )
+from mail_organizer_v1.normalizers.spoken_normalizer import apply_spoken_dictation_edit
+from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
+    override_gemini_thinking_level,
+    zero_ram_audio_buffer,
+)
 from mail_organizer_v1.platform_ext.vault_cipher import VaultCipher
 from mail_organizer_v1.platform_ext.vault_pool import (
     SovereignVaultPool,
     format_utc_iso,
     parse_utc_iso,
 )
+from mail_organizer_v1.storage.ram_search_index import RamHybridSearchIndex
 from mail_organizer_v1.storage.repositories import (
     AttachmentAndExtLinkRepo,
     CommitmentAndOccasionRepo,
     ContactAndIdentityRepo,
     DraftAndChaseRepo,
+    ProjectAndSituationRepo,
     SemanticAtomAndFactRepo,
     StaleCardVersionError,
     ThreadAndEventRepo,
     ThreadRecord,
     VaultProfileAndConsentRepo,
+    assemble_four_leg_thread_evidence,
     canonicalize_handle,
     load_four_leg_drafting_bundle,
 )
@@ -173,14 +197,266 @@ TEMPLATES_DIR: Final[Path] = Path(__file__).resolve().parent / "templates"
 LOCALES_DIR: Final[Path] = Path(__file__).resolve().parents[1] / "locales"
 ENTITLEMENTS_MANIFEST_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "entitlements.json"
 CARD_JWT_PURPOSE: Final[str] = "mo2_mobile_card"
-DEFAULT_CARD_TOKEN_TTL_SECONDS: Final[int] = 1_800
+DEFAULT_CARD_TOKEN_TTL_SECONDS: Final[int] = 86_400
+LIVE_QUEUE_HEAD_SENTINEL: Final[str] = "__queue__"
 UndoSendWindowSeconds: Final[int] = UndoHoldSeconds  # 30s per SHARED_01 § 5
+
+_CALL_WITH_NAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:Call|Meeting|Discussion|Sync|Conversation)\s+with\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3})",
+)
+
+
+class InvalidDraftRecipientError(InvalidHandoverPayloadError):
+    """Raised (`HTTP 422`) when an email draft targets a non-RFC-email speaker handle (e.g. `actor:act-12`)."""
+
+
+def _is_valid_rfc_email_handle(handle: str | None) -> bool:
+    cleaned = (handle or "").strip()
+    if not cleaned or "@" not in cleaned or cleaned.lower().startswith("actor:"):
+        return False
+    local, _, domain = cleaned.partition("@")
+    return bool(local.strip() and "." in domain and not any(ch.isspace() for ch in cleaned))
+
+
+def _resolve_email_handle_for_participant(
+    contact_repo: ContactAndIdentityRepo,
+    raw_handle: str | None,
+    *,
+    display_name: str | None = None,
+    subject: str | None = None,
+) -> str:
+    """Upgrade synthetic call/speaker handles (e.g. `actor:act-12`) to a known vault email contact when unambiguous."""
+    cleaned = (raw_handle or "").strip()
+    if _is_valid_rfc_email_handle(cleaned):
+        return cleaned
+
+    candidate_names: list[str] = []
+    if display_name and display_name.strip():
+        dn = display_name.strip()
+        if not dn.lower().startswith(("actor:", "+", "counterparty", "recorded call")):
+            candidate_names.append(dn)
+    if subject:
+        m_subj = _CALL_WITH_NAME_RE.search(subject)
+        if m_subj is not None:
+            subj_name = m_subj.group(1).strip()
+            if subj_name and subj_name not in candidate_names:
+                candidate_names.append(subj_name)
+
+    for cand_name in candidate_names:
+        cands = contact_repo.find_homonym_candidates(cand_name, exclude_contact_id=None)
+        email_cands = [c for c in cands if _is_valid_rfc_email_handle(c.primary_handle)]
+        exact_email_cands = [
+            c
+            for c in email_cands
+            if c.display_name.strip().casefold() == cand_name.casefold()
+        ]
+        if len(exact_email_cands) == 1:
+            return exact_email_cands[0].primary_handle
+        if len(email_cands) == 1:
+            return email_cands[0].primary_handle
+    return cleaned
+
+
+def _resolve_waba_phone_digits() -> str:
+    """Resolve digits-only WhatsApp Business phone number for direct `https://wa.me/<digits>` return links."""
+    candidates: list[str] = [
+        os.environ.get("MO2_WHATSAPP_BUSINESS_PHONE", ""),
+        os.environ.get("WHATSAPP_BUSINESS_PHONE", ""),
+        str(getattr(settings, "WHATSAPP_BUSINESS_PHONE", "") or ""),
+    ]
+    dotenv_path = Path(".env")
+    if dotenv_path.is_file():
+        try:
+            for raw_ln in dotenv_path.read_text(encoding="utf-8").splitlines():
+                ln = raw_ln.strip()
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                if k.strip() in {"MO2_WHATSAPP_BUSINESS_PHONE", "WHATSAPP_BUSINESS_PHONE"}:
+                    candidates.append(v.strip().strip('"').strip("'"))
+        except Exception:
+            pass
+    for candidate in candidates:
+        digits = "".join(ch for ch in candidate.strip() if ch.isdigit())
+        if len(digits) >= 10:
+            return digits
+    return ""
+
+
+def build_whatsapp_chat_deep_link() -> str:
+    """Build a 1-tap `https://wa.me/<waba_digits>` deep-link returning straight to the Mail Organizer chat."""
+    digits = _resolve_waba_phone_digits()
+    if digits:
+        return f"https://wa.me/{digits}"
+    return "whatsapp://"
+
+
+def build_whatsapp_refresh_deep_link() -> str:
+    """Build a 1-tap `https://wa.me/<waba_digits>?text=triage` deep-link."""
+    digits = _resolve_waba_phone_digits()
+    if digits:
+        return f"https://wa.me/{digits}?text=triage"
+    return "whatsapp://send?text=triage"
+
+
+def _truncate_word_safe(text: str, max_chars: int = 68) -> str:
+    """Truncate `text` cleanly at a word boundary without cutting words mid-token."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[: max(12, max_chars - 1)].rstrip()
+    if " " in window:
+        word_cut = window.rsplit(" ", 1)[0].rstrip(" ,;:-—·")
+        if len(word_cut) >= max(10, int(max_chars * 0.55)):
+            return f"{word_cut}…"
+    return f"{window.rstrip(' ,;:-—·')}…"
+
+
+def _derive_clean_sender_display(
+    raw_name: str | None,
+    raw_handle: str | None,
+) -> tuple[str, str]:
+    """Return `(clean_display_name, distinct_handle)` so `From:` never prints `email (email)`."""
+    name_clean = (raw_name or "").strip()
+    handle_clean = (raw_handle or "").strip()
+    if (
+        not name_clean
+        or name_clean.casefold() in {"counterparty", handle_clean.casefold()}
+    ) and "@" in handle_clean:
+        local_part = handle_clean.partition("@")[0]
+        tokens = [
+            tok.capitalize()
+            for tok in re.split(r"[._+\-]+", local_part)
+            if tok and not tok.isdigit()
+        ]
+        if tokens:
+            name_clean = " ".join(tokens)
+    if not name_clean:
+        name_clean = handle_clean or "Counterparty"
+    distinct_handle = (
+        ""
+        if not handle_clean or handle_clean.casefold() == name_clean.casefold()
+        else handle_clean
+    )
+    return name_clean, distinct_handle
+MAX_SHORT_CARD_TICKETS: Final[int] = 4_096
+_SHORT_CARD_TICKET_REGISTRY: dict[str, tuple[str, int]] = {}
+_JWT_TO_SHORT_CARD_TICKET: dict[str, tuple[str, int]] = {}
+
+
+def _short_ticket_db_path() -> Path:
+    env_override = os.environ.get("MO2_SHORT_TICKETS_DB_PATH", "").strip()
+    if env_override:
+        return Path(env_override)
+    return Path("logs") / "mo2_short_tickets.db"
+
+
+def persist_durable_short_ticket(
+    short_code: str,
+    jwt_token: str,
+    *,
+    exp_ts: int,
+    now_ts: int,
+) -> None:
+    """Persist `r_<12hex>` / `v_<12hex>` short ticket in SQLite so WhatsApp CTA links survive restarts."""
+    try:
+        db_path = _short_ticket_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS mo2_short_tickets ("
+                "short_code TEXT PRIMARY KEY, "
+                "jwt_token TEXT NOT NULL, "
+                "exp_ts INTEGER NOT NULL)"
+            )
+            conn.execute("DELETE FROM mo2_short_tickets WHERE exp_ts <= ?", (int(now_ts),))
+            conn.execute(
+                "INSERT OR REPLACE INTO mo2_short_tickets (short_code, jwt_token, exp_ts) "
+                "VALUES (?, ?, ?)",
+                (short_code, jwt_token, int(exp_ts)),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def lookup_durable_short_ticket(short_code: str) -> tuple[str, int] | None:
+    """Look up a persisted short ticket from SQLite after a process restart."""
+    try:
+        db_path = _short_ticket_db_path()
+        if not db_path.is_file():
+            return None
+        with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+            row = conn.execute(
+                "SELECT jwt_token, exp_ts FROM mo2_short_tickets WHERE short_code = ?",
+                (short_code,),
+            ).fetchone()
+            if row is not None and isinstance(row[0], str):
+                return str(row[0]), int(row[1])
+    except Exception:
+        return None
+    return None
+
+
+def register_short_card_ticket(
+    jwt_token: str,
+    *,
+    now_utc: datetime,
+    ttl_seconds: int = DEFAULT_CARD_TOKEN_TTL_SECONDS,
+) -> str:
+    """Register or reuse a mobile-WhatsApp-safe short ticket `r_<12hex>` backed by `jwt_token` (RAM + SQLite)."""
+    now_ts = int(now_utc.astimezone(timezone.utc).timestamp())
+    exp_ts = now_ts + max(1, int(ttl_seconds))
+    existing = _JWT_TO_SHORT_CARD_TICKET.get(jwt_token)
+    if existing is not None and existing[1] > now_ts:
+        return existing[0]
+
+    expired_codes = [k for k, (_, exp) in list(_SHORT_CARD_TICKET_REGISTRY.items()) if exp <= now_ts]
+    for code in expired_codes:
+        old_pair = _SHORT_CARD_TICKET_REGISTRY.pop(code, None)
+        if old_pair is not None:
+            _JWT_TO_SHORT_CARD_TICKET.pop(old_pair[0], None)
+
+    while len(_SHORT_CARD_TICKET_REGISTRY) >= MAX_SHORT_CARD_TICKETS:
+        oldest_code = next(iter(_SHORT_CARD_TICKET_REGISTRY))
+        old_pair = _SHORT_CARD_TICKET_REGISTRY.pop(oldest_code, None)
+        if old_pair is not None:
+            _JWT_TO_SHORT_CARD_TICKET.pop(old_pair[0], None)
+
+    short_code = f"r_{uuid.uuid4().hex[:12]}"
+    while short_code in _SHORT_CARD_TICKET_REGISTRY:
+        short_code = f"r_{uuid.uuid4().hex[:12]}"
+    _SHORT_CARD_TICKET_REGISTRY[short_code] = (jwt_token, exp_ts)
+    _JWT_TO_SHORT_CARD_TICKET[jwt_token] = (short_code, exp_ts)
+    persist_durable_short_ticket(short_code, jwt_token, exp_ts=exp_ts, now_ts=now_ts)
+    return short_code
+
+
+def resolve_card_token_or_short_ticket(card_token: str) -> str:
+    """Resolve `r_<12hex>` short ticket to its signed HS256 JWT (RAM first, then durable SQLite across restarts)."""
+    cleaned = (card_token or "").strip()
+    if not cleaned:
+        raise MissingApprovalSignatureError("Missing mobile card magic-link token.")
+    if cleaned.startswith("r_") and "." not in cleaned:
+        entry = _SHORT_CARD_TICKET_REGISTRY.get(cleaned)
+        if entry is None:
+            entry = lookup_durable_short_ticket(cleaned)
+            if entry is not None:
+                _SHORT_CARD_TICKET_REGISTRY[cleaned] = entry
+        if entry is None:
+            raise MissingApprovalSignatureError("Mobile card short ticket is invalid or expired.")
+        return entry[0]
+    return cleaned
 
 
 def ensure_mail_organizer_locales_loaded() -> None:
     """Idempotently register `mail_organizer_v1/locales/*.json` into `core_platform` `I18nCatalog`."""
     cat = get_catalog()
-    if "apps.mail_organizer.app.title" not in cat.keys("en_US") and LOCALES_DIR.is_dir():
+    existing_keys = cat.keys("en_US")
+    if (
+        "apps.mail_organizer.app.title" not in existing_keys
+        or "apps.mail_organizer.mobile_card.deck_progress" not in existing_keys
+    ) and LOCALES_DIR.is_dir():
         cat.load_app("mail_organizer", LOCALES_DIR)
 
 
@@ -228,6 +504,170 @@ _POSITIVE_ATTACHMENT_CUE_RE: Final[re.Pattern[str]] = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_RAW_PROVENANCE_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s*\[(?:ATOM|K1|SOP|EVENT|REF)[:\s_][^\]]*\]",
+    re.IGNORECASE,
+)
+_COUNTERPARTY_DELIVERABLE_PROMISE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:I(?:'ll|’ll|\s+will)|we(?:'ll|’ll|\s+will))\s+"
+    r"(?:send|share|email|forward|submit|deliver|upload|get\s+that(?:\s+over)?)\b",
+    re.IGNORECASE,
+)
+VOICE_SURFACE_PERMISSIONS_POLICY_STR: Final[str] = (
+    "camera=(self), geolocation=(self), microphone=(self)"
+)
+
+
+def _format_clean_event_display_text(ev: Any) -> str:
+    """Format event body/recap cleanly, unwrapping JSON-list transcripts & preferring full call dialogue."""
+    norm_txt = (getattr(ev, "normalized_text", None) or "").strip()
+    recap_txt = (getattr(ev, "recap_highlights", None) or "").strip()
+    raw_txt = (getattr(ev, "raw_body", None) or "").strip()
+    ch_val = getattr(getattr(ev, "channel", None), "value", str(getattr(ev, "channel", "")))
+
+    candidate = (
+        norm_txt
+        if ch_val in {"VOICE_CALL", "MEETING_AUDIO"} and norm_txt
+        else (recap_txt or norm_txt or raw_txt)
+    )
+    if candidate.startswith("[") and candidate.endswith("]"):
+        try:
+            parsed_arr = json.loads(candidate)
+            if isinstance(parsed_arr, list) and all(isinstance(x, str) for x in parsed_arr):
+                candidate = "\n".join(x.strip() for x in parsed_arr if x.strip())
+        except Exception:
+            pass
+    return sanitize_executive_prose(dedup_repeated_text_block(candidate))
+
+
+def detect_newer_counterparty_deliverable_promise(
+    *,
+    thread_id: str,
+    scoped_events: Sequence[Any],
+    counterparty_name: str,
+    counterparty_handle: str,
+    self_aliases: Iterable[str] = (),
+) -> dict[str, Any] | None:
+    """Detect if a newer cross-channel call/meeting/chat with the counterparty left the deliverable in THEIR court."""
+    thread_ev_times = [
+        ev.occurred_at_utc
+        for ev in scoped_events
+        if getattr(ev, "thread_id", None) == thread_id
+        and getattr(ev, "occurred_at_utc", None) is not None
+    ]
+    if not thread_ev_times:
+        return None
+    latest_thread_utc = max(thread_ev_times)
+
+    cp_name_clean = (counterparty_name or "").strip()
+    cp_first = cp_name_clean.split()[0].casefold() if cp_name_clean else ""
+    cp_handle_low = (counterparty_handle or "").strip().casefold()
+    cp_local = cp_handle_low.partition("@")[0].replace(".", " ") if "@" in cp_handle_low else ""
+    alias_tokens = {
+        canonicalize_handle(a).partition("@")[0].replace(".", " ").casefold()
+        for a in self_aliases
+        if a and a.strip()
+    }
+
+    newer_cross = [
+        ev
+        for ev in scoped_events
+        if getattr(ev, "occurred_at_utc", None) is not None
+        and ev.occurred_at_utc > latest_thread_utc
+        and getattr(getattr(ev, "channel", None), "value", "")
+        in {"VOICE_CALL", "MEETING_AUDIO", "WHATSAPP", "WHATSAPP_ZIP"}
+    ]
+    if not newer_cross:
+        return None
+    newer_cross.sort(key=lambda e: e.occurred_at_utc)
+
+    for cross_ev in reversed(newer_cross):
+        # If counterparty already sent an inbound email AFTER this call/chat, promise may be fulfilled
+        has_subsequent_inbound_email = any(
+            getattr(getattr(e, "channel", None), "value", "") == "EMAIL"
+            and getattr(getattr(e, "direction", None), "value", "") == "INBOUND"
+            and e.occurred_at_utc > cross_ev.occurred_at_utc
+            for e in scoped_events
+        )
+        if has_subsequent_inbound_email:
+            continue
+
+        dialogue = _format_clean_event_display_text(cross_ev)
+        if not dialogue:
+            continue
+
+        lines = [ln.strip() for ln in dialogue.splitlines() if ln.strip()]
+        matched_promise = ""
+        counterparty_participated = False
+        for ln in lines:
+            if ":" in ln:
+                spk_raw, _, utterance = ln.partition(":")
+                spk_low = spk_raw.strip().casefold()
+                utt_clean = utterance.strip().lstrip("-— ")
+                is_owner_spk = spk_low in {"you", "owner"} or any(
+                    at and at in spk_low for at in alias_tokens if len(at) >= 3
+                )
+                is_cp_spk = not is_owner_spk and (
+                    (cp_first and len(cp_first) >= 3 and cp_first in spk_low)
+                    or (cp_local and len(cp_local) >= 3 and cp_local in spk_low)
+                )
+                if is_cp_spk:
+                    counterparty_participated = True
+                    if _COUNTERPARTY_DELIVERABLE_PROMISE_RE.search(utt_clean):
+                        matched_promise = utt_clean
+            elif (
+                getattr(getattr(cross_ev, "direction", None), "value", "") == "INBOUND"
+                and _COUNTERPARTY_DELIVERABLE_PROMISE_RE.search(ln)
+            ):
+                counterparty_participated = True
+                matched_promise = ln
+
+        if counterparty_participated and matched_promise:
+            ch_raw = getattr(getattr(cross_ev, "channel", None), "value", "VOICE_CALL")
+            ch_human = {
+                "VOICE_CALL": "Voice Call",
+                "MEETING_AUDIO": "Meeting",
+                "WHATSAPP": "WhatsApp",
+                "WHATSAPP_ZIP": "WhatsApp",
+            }.get(ch_raw, "Call")
+            return {
+                "channel": ch_raw,
+                "channel_human": ch_human,
+                "occurred_at_utc": cross_ev.occurred_at_utc,
+                "date_short": cross_ev.occurred_at_utc.strftime("%b %d"),
+                "promise_quote": _truncate_word_safe(matched_promise, max_chars=140),
+                "dialogue_excerpt": dialogue[:1200],
+            }
+    return None
+
+
+def sanitize_executive_prose(text: str | None) -> str:
+    """Strip internal `[ATOM atom_...]` / `[K1 ...]` provenance tokens for executive display."""
+    if not text:
+        return ""
+    cleaned = _RAW_PROVENANCE_TAG_RE.sub("", text)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def humanize_citation_badge(raw_citation: str | None) -> str:
+    """Convert raw `[ATOM atom_xxx | AFFIRMED | VOICE_CALL 2026-08-14 | Speaker]` into clean executive provenance."""
+    cleaned = (raw_citation or "").strip()
+    if not cleaned:
+        return "Verified Vault Record"
+    if "[ATOM " in cleaned or cleaned.startswith("ATOM "):
+        meta = parse_atom_citation_meta(cleaned)
+        ch_raw = (meta.get("channel") or "").strip().upper()
+        ch_map = {
+            "VOICE_CALL": "Voice Call",
+            "MEETING_AUDIO": "Meeting",
+            "WHATSAPP": "WhatsApp",
+            "EMAIL": "Email",
+        }
+        ch_lbl = ch_map.get(ch_raw, ch_raw.replace("_", " ").title() if ch_raw else "Verified")
+        parts = [p for p in (ch_lbl, meta.get("date", ""), meta.get("speaker", "")) if p]
+        if parts:
+            return " · ".join(parts)
+    return sanitize_executive_prose(cleaned) or "Verified Vault Record"
 
 
 def _jwt_secret(override: str | None = None) -> str:
@@ -329,11 +769,10 @@ def verify_card_magic_token(
     secret_key: str | None = None,
 ) -> VerifiedCardTokenClaims:
     """Verify HS256 signature, purpose, blacklist & `ClockPort` expiry (`HTTP 403` on failure)."""
-    if not card_token or not card_token.strip():
-        raise MissingApprovalSignatureError("Missing mobile card magic-link token.")
+    resolved_jwt = resolve_card_token_or_short_ticket(card_token)
     try:
         payload: dict[str, Any] = jwt.decode(
-            card_token.strip(),
+            resolved_jwt,
             _jwt_signing_key(secret_key),
             algorithms=["HS256"],
             options={
@@ -380,8 +819,9 @@ def build_mobile_card_url(
     base_url: str | None = None,
     ttl_seconds: int = DEFAULT_CARD_TOKEN_TTL_SECONDS,
     secret_key: str | None = None,
+    short_ticket: bool = True,
 ) -> str:
-    """Construct full `/mail/triage/{card_token}` ResQ link URL."""
+    """Construct clean `/mail/triage/{r_short_or_jwt}` ResQ link URL."""
     token = generate_card_magic_token(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -390,12 +830,17 @@ def build_mobile_card_url(
         ttl_seconds=ttl_seconds,
         secret_key=secret_key,
     )
+    url_token = (
+        register_short_card_ticket(token, now_utc=now_utc, ttl_seconds=ttl_seconds)
+        if short_ticket
+        else token
+    )
     eff_base = (
         base_url
         or getattr(settings, "ORCHESTRATOR_BASE_URL", "")
         or "http://localhost:8000"
     ).rstrip("/")
-    return f"{eff_base}/mail/triage/{token}"
+    return f"{eff_base}/mail/triage/{url_token}"
 
 
 # ============================================================================
@@ -439,6 +884,7 @@ class MobileCardSurfaceService:
         cloud_drive_port: CloudDrivePort | None = None,
         whatsapp_port: WhatsAppChannelPort | None = None,
         calendar_port: CalendarProviderPort | None = None,
+        audio_port: EphemeralAudioPort | None = None,
         inference_port: TriEngineInferencePort | None = None,
         on_demand_synthesizer: Callable[[str, int, str], Awaitable[bool]] | None = None,
         corroboration_backfiller: Callable[[str, int, str], Awaitable[bool]] | None = None,
@@ -456,6 +902,7 @@ class MobileCardSurfaceService:
         self._cloud_drive_port = cloud_drive_port
         self._whatsapp_port = whatsapp_port
         self._calendar_port = calendar_port
+        self._audio_port = audio_port
         self._inference_port = inference_port
         self._on_demand_synthesizer = on_demand_synthesizer
         self._corroboration_backfiller = corroboration_backfiller
@@ -499,6 +946,25 @@ class MobileCardSurfaceService:
             secret_key=self._jwt_secret,
         )
 
+    def issue_short_card_ticket(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+        ttl_seconds: int = DEFAULT_CARD_TOKEN_TTL_SECONDS,
+    ) -> str:
+        now_utc = self._clock.now_utc()
+        jwt_tok = generate_card_magic_token(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=thread_id,
+            now_utc=now_utc,
+            ttl_seconds=ttl_seconds,
+            secret_key=self._jwt_secret,
+        )
+        return register_short_card_ticket(jwt_tok, now_utc=now_utc, ttl_seconds=ttl_seconds)
+
     def build_card_url(
         self,
         *,
@@ -507,6 +973,7 @@ class MobileCardSurfaceService:
         thread_id: str,
         base_url: str | None = None,
         ttl_seconds: int = DEFAULT_CARD_TOKEN_TTL_SECONDS,
+        short_ticket: bool = True,
     ) -> str:
         return build_mobile_card_url(
             tenant_id=tenant_id,
@@ -516,6 +983,7 @@ class MobileCardSurfaceService:
             base_url=base_url,
             ttl_seconds=ttl_seconds,
             secret_key=self._jwt_secret,
+            short_ticket=short_ticket,
         )
 
     def verify_token(self, card_token: str) -> VerifiedCardTokenClaims:
@@ -848,6 +1316,207 @@ class MobileCardSurfaceService:
             return cached
         return ThreadCardOverlayMeta(external_thread_id=f"ext:{thread_id}")
 
+    @staticmethod
+    def _is_thread_active_in_resq_deck(
+        session: Session,
+        candidate_thr: Any,
+        now_utc: datetime,
+    ) -> bool:
+        """Return True iff `candidate_thr` is genuinely pending an owner decision in the mobile ResQ Deck."""
+        excluded_wf = {
+            ThreadWorkflowState.RESOLVED,
+            ThreadWorkflowState.SWEPT,
+            ThreadWorkflowState.SENT_WAITING_THEM,
+            ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
+        }
+        if candidate_thr.workflow_state in excluded_wf:
+            return False
+        if candidate_thr.ball_in_court == BallInCourt.DELEGATEE:
+            return False
+        if (
+            candidate_thr.desktop_staged_slot_utc is not None
+            and candidate_thr.desktop_staged_slot_utc > now_utc
+        ):
+            return False
+        if (
+            candidate_thr.resurface_at_utc is not None
+            and candidate_thr.resurface_at_utc > now_utc
+        ):
+            return False
+        if not (
+            candidate_thr.ui_zone in {UiZone.ACTION_QUEUE, UiZone.COLD_SCREENER}
+            or candidate_thr.pre_t0_bucket
+            == PreT0Bucket.BURIED_UNCLOSED_FORGOTTEN_15_TO_90D
+        ):
+            return False
+        latest_draft_row = session.scalars(
+            select(StagedDraftModel)
+            .where(StagedDraftModel.thread_id == candidate_thr.thread_id)
+            .order_by(StagedDraftModel.draft_version.desc())
+        ).first()
+        if latest_draft_row is not None and latest_draft_row.status in {
+            DraftStatus.UNDO_HOLD.value,
+            DraftStatus.QUEUED_OUTBOX.value,
+            DraftStatus.SENT.value,
+            DraftStatus.NATIVE_DRAFT_STAGED.value,
+        }:
+            return False
+        return True
+
+    def _resolve_next_unhandled_deck_url(
+        self,
+        session: Session,
+        thr_repo: ThreadAndEventRepo,
+        *,
+        tenant_id: str,
+        user_id: int,
+        exclude_thread_id: str,
+        now_utc: datetime,
+    ) -> tuple[str | None, int]:
+        """Return `(next_short_card_url, remaining_count)` across remaining unhandled deck threads."""
+        urgency_rank = {
+            UrgencyTier.CRITICAL_CUTOFF: 4,
+            UrgencyTier.HIGH: 3,
+            UrgencyTier.NORMAL: 2,
+            UrgencyTier.LOW: 1,
+        }
+        remaining = [
+            t
+            for t in thr_repo.list_threads_by_zone(None)
+            if t.thread_id != exclude_thread_id
+            and self._is_thread_active_in_resq_deck(session, t, now_utc)
+        ]
+        remaining.sort(
+            key=lambda t: (
+                -urgency_rank.get(t.urgency_tier, 0),
+                t.sla_due_utc or (now_utc + timedelta(days=365)),
+                t.thread_id,
+            )
+        )
+        if not remaining:
+            return None, 0
+        next_ticket = self.issue_short_card_ticket(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=remaining[0].thread_id,
+        )
+        return f"/mail/triage/{next_ticket}", len(remaining)
+
+    async def resolve_queue_head_or_staged_summary(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+    ) -> dict[str, Any]:
+        """Resolve dynamic `__queue__` head plus Desktop-staged, Native-Draft, and Awaiting-Staff counts."""
+        now_utc = self._clock.now_utc()
+        keys = self.resolve_keys(tenant_id, user_id)
+        urgency_rank = {
+            UrgencyTier.CRITICAL_CUTOFF: 4,
+            UrgencyTier.HIGH: 3,
+            UrgencyTier.NORMAL: 2,
+            UrgencyTier.LOW: 1,
+        }
+        desktop_staged_items: list[dict[str, str]] = []
+        native_draft_items: list[dict[str, str]] = []
+        awaiting_staff_items: list[dict[str, str]] = []
+        active_threads: list[Any] = []
+        swept_count = 0
+
+        async with self.open_vault_session(tenant_id, user_id, write=False) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            for thr in thr_repo.list_threads_by_zone(None):
+                if thr.ui_zone == UiZone.AUTO_SWEPT:
+                    swept_count += 1
+                    continue
+                if thr.workflow_state in {
+                    ThreadWorkflowState.RESOLVED,
+                    ThreadWorkflowState.SWEPT,
+                    ThreadWorkflowState.SENT_WAITING_THEM,
+                }:
+                    continue
+                if self._is_thread_active_in_resq_deck(session, thr, now_utc):
+                    active_threads.append(thr)
+                    continue
+                short_tok = self.issue_short_card_ticket(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    thread_id=thr.thread_id,
+                )
+                item_url = f"/mail/triage/{short_tok}"
+                if (
+                    thr.desktop_staged_slot_utc is not None
+                    and thr.desktop_staged_slot_utc > now_utc
+                ):
+                    desktop_staged_items.append(
+                        {
+                            "thread_id": thr.thread_id,
+                            "subject": thr.subject or thr.thread_id,
+                            "slot_short": thr.desktop_staged_slot_utc.strftime("%b %d, %H:%M UTC"),
+                            "url": item_url,
+                        }
+                    )
+                    continue
+                if (
+                    thr.workflow_state == ThreadWorkflowState.AWAITING_INTERNAL_INPUT
+                    or thr.ball_in_court == BallInCourt.DELEGATEE
+                ):
+                    awaiting_staff_items.append(
+                        {
+                            "thread_id": thr.thread_id,
+                            "subject": thr.subject or thr.thread_id,
+                            "url": item_url,
+                        }
+                    )
+                    continue
+                latest_d = session.scalars(
+                    select(StagedDraftModel)
+                    .where(StagedDraftModel.thread_id == thr.thread_id)
+                    .order_by(StagedDraftModel.draft_version.desc())
+                ).first()
+                if latest_d is not None and latest_d.status == DraftStatus.NATIVE_DRAFT_STAGED.value:
+                    native_draft_items.append(
+                        {
+                            "thread_id": thr.thread_id,
+                            "subject": thr.subject or thr.thread_id,
+                            "url": item_url,
+                        }
+                    )
+
+        active_threads.sort(
+            key=lambda t: (
+                -urgency_rank.get(t.urgency_tier, 0),
+                t.sla_due_utc or (now_utc + timedelta(days=365)),
+                t.thread_id,
+            )
+        )
+        lead_active_url: str | None = None
+        lead_active_thread_id: str | None = None
+        if active_threads:
+            lead_active_thread_id = str(active_threads[0].thread_id)
+            lead_tok = self.issue_short_card_ticket(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                thread_id=lead_active_thread_id,
+            )
+            lead_active_url = f"/mail/triage/{lead_tok}"
+
+        queue_tok = self.issue_short_card_ticket(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=LIVE_QUEUE_HEAD_SENTINEL,
+        )
+        return {
+            "active_count": len(active_threads),
+            "lead_active_thread_id": lead_active_thread_id,
+            "lead_active_url": lead_active_url,
+            "queue_launcher_url": f"/mail/triage/{queue_tok}",
+            "desktop_staged_items": desktop_staged_items,
+            "native_draft_items": native_draft_items,
+            "awaiting_staff_items": awaiting_staff_items,
+            "swept_count": swept_count,
+        }
+
     async def seed_card_fixture(
         self,
         *,
@@ -1049,6 +1718,7 @@ class MobileCardSurfaceService:
         *,
         skip_blocking_synthesis: bool = False,
         skip_external_drift_rpc: bool = False,
+        include_deck_context: bool = False,
     ) -> dict[str, Any]:
         """Execute `GET /mail/triage/{card_token}` live re-verification and assemble `DecisionCardViewModel`."""
         if not skip_blocking_synthesis and self._on_demand_synthesizer is not None:
@@ -1263,18 +1933,475 @@ class MobileCardSurfaceService:
             draft_ver = draft.draft_version if draft is not None else 0
             etag = format_card_etag(thread.thread_id, draft_ver)
 
+            deck_items: list[dict[str, Any]] = []
+            deck_position = 1
+            deck_total = 1
+            prev_card_url: str | None = None
+            next_card_url: str | None = None
+            swept_count = 0
+            sender_asks_view: list[str] = []
+            decision_option_pills: list[dict[str, str]] = []
+            timeline_events_view: list[dict[str, Any]] = []
+            corroborating_atoms_view: list[dict[str, Any]] = []
+            attachments_view: list[dict[str, Any]] = []
+            cnt_rev_rows_view: list[dict[str, Any]] = []
+            dictation_lines: list[str] = [
+                str(ln).strip()
+                for ln in thread.overlay_meta.get("dictation_lines", ())
+                if str(ln).strip()
+            ]
+            needs_background_synthesis = bool(
+                self._on_demand_synthesizer is not None
+                and (
+                    thread.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                    or (
+                        draft is not None
+                        and draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+                        and not staged_asks
+                    )
+                )
+            )
+
+            for cr_row in thread.cnt_rev_rows:
+                cr_dict = cr_row.model_dump(mode="json")
+                cr_dict["human_label"] = humanize_slot_label(cr_row.slot_label)
+                cr_dict["cnt_clean"] = sanitize_executive_prose(cr_row.cnt_baseline)
+                cr_dict["rev_clean"] = sanitize_executive_prose(cr_row.rev_current)
+                cr_dict["delta_clean"] = sanitize_executive_prose(cr_row.delta_summary)
+                cr_dict["human_citation"] = humanize_citation_badge(cr_row.source_citation)
+                cnt_rev_rows_view.append(cr_dict)
+
+            attached_set = set(draft.attached_vault_ids) if draft is not None else set()
+            for att in attachments:
+                attachments_view.append(
+                    {
+                        "vault_file_id": att.vault_file_id,
+                        "filename": att.filename,
+                        "mime_type": att.mime_type,
+                        "byte_size_kb": max(1, round(att.byte_size / 1024)),
+                        "extracted_summary": sanitize_executive_prose(att.extracted_summary),
+                        "is_attached": att.vault_file_id in attached_set,
+                    }
+                )
+
+            if include_deck_context:
+                prof_repo = VaultProfileAndConsentRepo(
+                    session, self._cipher, keys, clock=self._clock
+                )
+                contact_repo = ContactAndIdentityRepo(
+                    session, self._cipher, keys, clock=self._clock
+                )
+                self_aliases = prof_repo.get_self_aliases()
+
+                all_threads = thr_repo.list_threads_by_zone(None)
+                swept_count = sum(1 for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT)
+                urgency_rank = {
+                    UrgencyTier.CRITICAL_CUTOFF: 4,
+                    UrgencyTier.HIGH: 3,
+                    UrgencyTier.NORMAL: 2,
+                    UrgencyTier.LOW: 1,
+                }
+                queue_candidates = [
+                    t
+                    for t in all_threads
+                    if (
+                        t.thread_id == thread.thread_id
+                        or self._is_thread_active_in_resq_deck(session, t, now_utc)
+                    )
+                ]
+                queue_candidates.sort(
+                    key=lambda t: (
+                        -urgency_rank.get(t.urgency_tier, 0),
+                        t.sla_due_utc or (now_utc + timedelta(days=365)),
+                        t.thread_id,
+                    )
+                )
+                if not queue_candidates:
+                    queue_candidates = [thread]
+
+                for idx, q_thr in enumerate(queue_candidates):
+                    q_ticket = self.issue_short_card_ticket(
+                        tenant_id=claims.tenant_id,
+                        user_id=claims.user_id,
+                        thread_id=q_thr.thread_id,
+                    )
+                    q_url = f"/mail/triage/{q_ticket}"
+                    is_curr = q_thr.thread_id == thread.thread_id
+                    if is_curr:
+                        deck_position = idx + 1
+                    deck_items.append(
+                        {
+                            "position": idx + 1,
+                            "thread_id": q_thr.thread_id,
+                            "subject": q_thr.subject or q_thr.thread_id,
+                            "urgency_tier": q_thr.urgency_tier.value,
+                            "workflow_state": q_thr.workflow_state.value,
+                            "url": q_url,
+                            "is_current": is_curr,
+                        }
+                    )
+
+                deck_total = len(deck_items)
+                curr_idx = max(0, deck_position - 1)
+                if curr_idx > 0:
+                    prev_card_url = str(deck_items[curr_idx - 1]["url"])
+                if curr_idx + 1 < deck_total:
+                    next_card_url = str(deck_items[curr_idx + 1]["url"])
+                elif deck_total > 1:
+                    next_card_url = str(deck_items[0]["url"])
+
+                four_leg = assemble_four_leg_thread_evidence(
+                    session,
+                    self._cipher,
+                    keys,
+                    thread_id=thread.thread_id,
+                    ram_index=self.get_pooled_ram_index(claims.tenant_id, claims.user_id),
+                    self_aliases=self_aliases,
+                    clock=self._clock,
+                )
+
+                actor_cache: dict[str, str] = {}
+
+                def _resolve_speaker(cid: str | None) -> str:
+                    if not cid:
+                        return overlay.sender_display_name or "Counterparty"
+                    if cid in actor_cache:
+                        return actor_cache[cid]
+                    c_rec = contact_repo.get_by_id(cid)
+                    if c_rec is None:
+                        name = overlay.sender_display_name or "Participant"
+                    elif canonicalize_handle(c_rec.primary_handle) in self_aliases:
+                        name = "You"
+                    else:
+                        name = c_rec.display_name or c_rec.primary_handle or "Participant"
+                    actor_cache[cid] = name
+                    return name
+
+                for ev in four_leg.all_scoped_events[-8:]:
+                    disp_txt = _format_clean_event_display_text(ev)
+                    if not disp_txt:
+                        continue
+                    spk = (
+                        "You"
+                        if ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                        else _resolve_speaker(ev.sender_contact_id)
+                    )
+                    timeline_events_view.append(
+                        {
+                            "event_id": ev.event_id,
+                            "channel": ev.channel.value,
+                            "direction": ev.direction.value,
+                            "speaker_name": spk,
+                            "occurred_short": ev.occurred_at_utc.strftime("%b %d, %H:%M UTC"),
+                            "display_text": disp_txt[:900],
+                            "is_current_thread": ev.thread_id == thread.thread_id,
+                        }
+                    )
+
+                cp_clean_for_promise, _ = _derive_clean_sender_display(
+                    overlay.sender_display_name, overlay.sender_handle
+                )
+                pending_cp_promise = detect_newer_counterparty_deliverable_promise(
+                    thread_id=thread.thread_id,
+                    scoped_events=four_leg.all_scoped_events,
+                    counterparty_name=cp_clean_for_promise,
+                    counterparty_handle=overlay.sender_handle,
+                    self_aliases=self_aliases,
+                )
+                if pending_cp_promise is not None:
+                    promise_banner = (
+                        f"Waiting on {cp_clean_for_promise} ({pending_cp_promise['date_short']} "
+                        f"{pending_cp_promise['channel_human']}): \"{pending_cp_promise['promise_quote']}\""
+                    )
+                    view_model = view_model.model_copy(
+                        update={
+                            "ball_in_court": BallInCourt.COUNTERPARTY,
+                            "loss_aversion_banner": view_model.loss_aversion_banner or promise_banner,
+                        }
+                    )
+                    if thread.ball_in_court != BallInCourt.COUNTERPARTY:
+                        thread = thr_repo.upsert_thread(
+                            external_thread_id=overlay.external_thread_id,
+                            channel=thread.channel,
+                            dek_scope=thread.dek_scope,
+                            ui_zone=thread.ui_zone,
+                            workflow_state=thread.workflow_state,
+                            recipient_action=thread.recipient_action,
+                            urgency_tier=thread.urgency_tier,
+                            subject=thread.subject,
+                            project_id=thread.project_id,
+                            situation_id=thread.situation_id,
+                            managerial_mode=thread.managerial_mode,
+                            ball_in_court=BallInCourt.COUNTERPARTY,
+                            pre_t0_bucket=thread.pre_t0_bucket,
+                            is_bcc_recipient=thread.is_bcc_recipient,
+                            allow_one_tap_approve=thread.allow_one_tap_approve,
+                            sla_due_utc=thread.sla_due_utc,
+                            resurface_at_utc=thread.resurface_at_utc,
+                            desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                            card_summary=thread.card_summary,
+                            precomputed_diff=thread.precomputed_diff,
+                            cnt_rev_rows=thread.cnt_rev_rows,
+                            loss_aversion_banner=thread.loss_aversion_banner or promise_banner,
+                            overlay_meta=thread.overlay_meta,
+                            thread_id=thread.thread_id,
+                            now_utc=now_utc,
+                        )
+
+                for p_at in (*four_leg.primary_atoms, *four_leg.related_project_atoms)[:6]:
+                    if p_at.entity_slot_key.startswith("cmt_slot:"):
+                        continue
+                    c_meta = parse_atom_citation_meta(p_at.citation_prose_atom)
+                    corroborating_atoms_view.append(
+                        {
+                            "human_label": humanize_slot_label(p_at.entity_slot_key),
+                            "value": sanitize_executive_prose(p_at.rev_current_value),
+                            "baseline": sanitize_executive_prose(p_at.cnt_baseline_value),
+                            "channel": c_meta["channel"] or "VAULT",
+                            "speaker": c_meta["speaker"] or "Verified",
+                            "date": c_meta["date"] or p_at.valid_from_utc.date().isoformat(),
+                        }
+                    )
+
+                sender_asks_view = [
+                    sanitize_executive_prose(q)
+                    for q in dict.fromkeys(
+                        str(x).strip() for x in overlay.sender_asks if str(x).strip()
+                    )
+                    if len(q) >= 8
+                ]
+                if not sender_asks_view:
+                    for ev_v in reversed(timeline_events_view):
+                        if ev_v["direction"] == "INBOUND" and ev_v["is_current_thread"]:
+                            qs = [
+                                q
+                                for q in extract_decimal_safe_questions(
+                                    str(ev_v["display_text"]), max_questions=3
+                                )
+                                if len(q) >= 8
+                            ]
+                            if qs:
+                                sender_asks_view = qs
+                                break
+
+                seen_pill_gists: set[str] = set()
+
+                def _push_option_pill(label: str, gist: str) -> None:
+                    clean_lbl = _truncate_word_safe(label, max_chars=68)
+                    clean_gst = gist.strip()
+                    if not clean_lbl or not clean_gst or clean_gst.casefold() in seen_pill_gists:
+                        return
+                    seen_pill_gists.add(clean_gst.casefold())
+                    decision_option_pills.append({"label": clean_lbl, "gist": clean_gst})
+
+                if pending_cp_promise is not None:
+                    _push_option_pill(
+                        f"Follow Up: Request Promised Schedule & Deliverables",
+                        (
+                            f"Following up on our {pending_cp_promise['channel_human'].lower()} — "
+                            f"please send over what you promised ({pending_cp_promise['promise_quote']}) "
+                            "so I can review and approve."
+                        ),
+                    )
+
+                raw_opts = thread.overlay_meta.get("decision_options")
+                if isinstance(raw_opts, (list, tuple)):
+                    for opt in raw_opts:
+                        if isinstance(opt, Mapping):
+                            _push_option_pill(
+                                str(opt.get("label") or opt.get("gist") or ""),
+                                str(opt.get("gist") or opt.get("label") or ""),
+                            )
+                        elif isinstance(opt, str) and opt.strip():
+                            _push_option_pill(opt, opt)
+
+                for gap in overlay.gap_items[:4]:
+                    opt_txt = sanitize_executive_prose(str(gap.get("option") or "")).strip()
+                    if opt_txt:
+                        _push_option_pill(opt_txt, opt_txt)
+                        continue
+                    q_txt = str(gap.get("question") or gap.get("slot") or "").strip()
+                    if q_txt:
+                        _push_option_pill(
+                            f"Clarify: {humanize_slot_label(q_txt)}",
+                            f"Clarifying {humanize_slot_label(q_txt)}: confirmed per our verified records.",
+                        )
+
+                for cr in cnt_rev_rows_view[:2]:
+                    h_lbl = str(cr["human_label"])
+                    rev_v = str(cr["rev_clean"] or cr["rev_current"])
+                    cnt_v = str(cr["cnt_clean"] or cr["cnt_baseline"])
+                    if rev_v:
+                        _push_option_pill(
+                            f"Confirm {h_lbl}: {rev_v}",
+                            f"We confirm {h_lbl} at {rev_v}.",
+                        )
+                    if cnt_v and cnt_v != rev_v:
+                        _push_option_pill(
+                            f"Keep Baseline {h_lbl}: {cnt_v}",
+                            f"Please retain baseline {h_lbl} at {cnt_v}.",
+                        )
+
+                if len(decision_option_pills) < 3:
+                    _push_option_pill(
+                        "Confirm & Proceed",
+                        "Confirmed from my side — please proceed as discussed.",
+                    )
+                    _push_option_pill(
+                        "Request Revised Proposal",
+                        "Please share a revised schedule and updated terms for review.",
+                    )
+                    _push_option_pill(
+                        "Defer to Next Week",
+                        "Let us review and finalize this early next week.",
+                    )
+
+            desktop_slot_active = (
+                thread.desktop_staged_slot_utc is not None
+                and thread.desktop_staged_slot_utc > now_utc
+            )
+            desktop_slot_short = (
+                thread.desktop_staged_slot_utc.strftime("%b %d, %H:%M UTC")
+                if desktop_slot_active and thread.desktop_staged_slot_utc is not None
+                else None
+            )
+            clean_sender_name, sender_handle_distinct = _derive_clean_sender_display(
+                overlay.sender_display_name,
+                overlay.sender_handle,
+            )
+            already_handled_kind = ""
+            if desktop_slot_active:
+                already_handled_kind = "DESKTOP_STAGED"
+            elif draft is not None and draft.status == DraftStatus.NATIVE_DRAFT_STAGED:
+                already_handled_kind = "NATIVE_DRAFT"
+            elif (
+                thread.workflow_state == ThreadWorkflowState.AWAITING_INTERNAL_INPUT
+                or thread.ball_in_court == BallInCourt.DELEGATEE
+            ):
+                already_handled_kind = "AWAITING_STAFF"
+
+            ball_map = {
+                BallInCourt.USER: "You",
+                BallInCourt.COUNTERPARTY: "Counterparty",
+                BallInCourt.DELEGATEE: "Team",
+                BallInCourt.NONE: "Closed",
+            }
+            eff_vm_ball = view_model.ball_in_court
+            ball_human = ball_map.get(
+                eff_vm_ball,
+                eff_vm_ball.value.replace("_", " ").title(),
+            )
+            tier_map = {
+                "VIP": "VIP",
+                "CLIENT": "Client",
+                "STAFF": "Team",
+                "VENDOR": "Vendor",
+                "OFFICIAL": "Official",
+                "PERSONAL": "Personal",
+                "UNSCREENED": "Unscreened",
+            }
+            tier_human = tier_map.get(
+                overlay.recipient_tier.value,
+                overlay.recipient_tier.value.replace("_", " ").title(),
+            )
+            mode_map = {
+                DraftMode.FULL_PROSE_DRAFT: "Grounded Reply",
+                DraftMode.OWNER_WORDS_TALKING_POINTS: "Owner's Words",
+                DraftMode.TEAM_CASCADE_REWORD: "Team Cascade",
+                DraftMode.OCCASION_PERSONAL_NOTE: "Personal Note",
+            }
+            draft_mode_human = (
+                mode_map.get(
+                    draft.draft_mode,
+                    draft.draft_mode.value.replace("_", " ").title(),
+                )
+                if draft is not None
+                else ""
+            )
+            send_after_short = (
+                draft.send_after_utc.strftime("%H:%M:%S UTC")
+                if draft is not None and draft.send_after_utc is not None
+                else ""
+            )
+            staff_contact_repo = ContactAndIdentityRepo(
+                session, self._cipher, keys, clock=self._clock
+            )
+            staff_asks_view: list[dict[str, str]] = []
+            for s_ask in staged_asks:
+                del_rec = staff_contact_repo.get_by_id(s_ask.delegate_contact_id)
+                del_name = (
+                    (del_rec.display_name or del_rec.primary_handle)
+                    if del_rec is not None
+                    else s_ask.delegate_contact_id
+                )
+                ch_human = (
+                    "WhatsApp"
+                    if "WHATSAPP" in s_ask.delivery_channel.value
+                    else "Email"
+                )
+                sla_s = (
+                    s_ask.sla_cutoff_utc.strftime("%b %d, %H:%M UTC")
+                    if s_ask.sla_cutoff_utc is not None
+                    else "ASAP"
+                )
+                staff_asks_view.append(
+                    {
+                        "channel_human": ch_human,
+                        "delegate_human": del_name,
+                        "question": sanitize_executive_prose(s_ask.redacted_question_1line),
+                        "sla_short": sla_s,
+                    }
+                )
+
+            queue_clear_ticket = self.issue_short_card_ticket(
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                thread_id=LIVE_QUEUE_HEAD_SENTINEL,
+            )
+
             return {
                 "card": view_model,
                 "subject": thread.subject,
                 "card_summary": thread.card_summary,
+                "clean_card_summary": sanitize_executive_prose(thread.card_summary),
+                "sender_display_name": clean_sender_name,
+                "sender_handle": overlay.sender_handle or "",
+                "sender_handle_distinct": sender_handle_distinct,
+                "recipient_tier_value": overlay.recipient_tier.value,
+                "tier_human": tier_human,
+                "ball_human": ball_human,
+                "draft_mode_human": draft_mode_human,
+                "send_after_short": send_after_short,
+                "staff_asks_view": staff_asks_view,
+                "desktop_staged_slot_short": desktop_slot_short,
+                "already_handled_kind": already_handled_kind,
+                "queue_clear_url": f"/mail/triage/{queue_clear_ticket}",
+                "whatsapp_chat_url": build_whatsapp_chat_deep_link(),
                 "etag": etag,
                 "has_amount_mismatch_hold": has_amount_mismatch_hold,
-                "amount_mismatch_summary": overlay.amount_mismatch_summary,
+                "amount_mismatch_summary": sanitize_executive_prose(overlay.amount_mismatch_summary)
+                if overlay.amount_mismatch_summary
+                else None,
                 "visual_crops": visual_crops,
                 "missing_promised_attachment": missing_att,
                 "superseded_by_external_send": superseded_external,
                 "reverify_resolved_slots": reverify_resolved,
                 "undo_window_seconds": self._undo_window_seconds,
+                "deck_items": deck_items,
+                "deck_position": deck_position,
+                "deck_total": deck_total,
+                "prev_card_url": prev_card_url,
+                "next_card_url": next_card_url,
+                "swept_count": swept_count,
+                "sender_asks_view": sender_asks_view,
+                "decision_option_pills": decision_option_pills[:5],
+                "timeline_events_view": timeline_events_view,
+                "corroborating_atoms_view": corroborating_atoms_view,
+                "attachments_view": attachments_view,
+                "cnt_rev_rows_view": cnt_rev_rows_view,
+                "dictation_lines": dictation_lines,
+                "dictation_lines_json": json.dumps(dictation_lines),
+                "needs_background_synthesis": needs_background_synthesis,
             }
 
     async def stage_draft_update(
@@ -1289,6 +2416,7 @@ class MobileCardSurfaceService:
         attached_vault_ids: Sequence[str] | None = None,
         expected_draft_version: int | None = None,
         if_match: str | None = None,
+        clear_prior_draft: bool = False,
     ) -> tuple[StagedDraftDto, str]:
         """Execute `POST /mail/triage/{card_token}/stage` (`PROC-C06` + `PROC-C07` + bump `draft_version`)."""
         stage_backfiller = (
@@ -1333,7 +2461,11 @@ class MobileCardSurfaceService:
             existing = self._get_latest_thread_draft(session, draft_repo, thread.thread_id)
             curr_ver = existing.draft_version if existing is not None else 0
             existing_draft_id = existing.draft_id if existing is not None else None
-            prior_body_text = existing.body_text if existing is not None else ""
+            prior_body_text = (
+                ""
+                if clear_prior_draft
+                else (existing.body_text if existing is not None else "")
+            )
 
             header_ver = parse_if_match_version(if_match, thread.thread_id)
             if header_ver is not None and header_ver != curr_ver:
@@ -1350,11 +2482,21 @@ class MobileCardSurfaceService:
                     },
                 )
 
-            resolved_to = (
+            raw_resolved_to = (
                 tuple(to_handles)
                 if to_handles is not None
                 else (existing.to_handles if existing is not None else (overlay.sender_handle,))
             )
+            resolved_to = tuple(
+                _resolve_email_handle_for_participant(
+                    contact_repo,
+                    h,
+                    display_name=overlay.sender_display_name,
+                    subject=thread.subject,
+                )
+                for h in raw_resolved_to
+                if (h or "").strip()
+            ) or raw_resolved_to
             resolved_cc = tuple(cc_handles)
 
             if thread.is_bcc_recipient:
@@ -1443,6 +2585,39 @@ class MobileCardSurfaceService:
             if not clean_asks and latest_inbound_txt:
                 clean_asks = extract_decimal_safe_questions(latest_inbound_txt, max_questions=5)
 
+            four_leg_ev = assemble_four_leg_thread_evidence(
+                session,
+                self._cipher,
+                keys,
+                thread_id=thread.thread_id,
+                ram_index=self.get_pooled_ram_index(claims.tenant_id, claims.user_id),
+                self_aliases=self_aliases,
+                clock=self._clock,
+            )
+            cp_stage_name, _ = _derive_clean_sender_display(
+                overlay.sender_display_name, overlay.sender_handle
+            )
+            stage_cp_promise = detect_newer_counterparty_deliverable_promise(
+                thread_id=thread.thread_id,
+                scoped_events=four_leg_ev.all_scoped_events,
+                counterparty_name=cp_stage_name,
+                counterparty_handle=overlay.sender_handle,
+                self_aliases=self_aliases,
+            )
+            if stage_cp_promise is not None:
+                latest_inbound_txt = (
+                    f"{latest_inbound_txt}\n\n"
+                    f"[Subsequent {stage_cp_promise['channel_human']} on {stage_cp_promise['date_short']} "
+                    f"with {cp_stage_name}]:\n{stage_cp_promise['dialogue_excerpt']}\n"
+                    f"[CounterpartyPendingDeliverable — {cp_stage_name} promised]: "
+                    f"{stage_cp_promise['promise_quote']}"
+                ).strip()
+                if not raw_voice_gist.strip():
+                    clean_asks = (
+                        f"Follow up with {cp_stage_name} on our {stage_cp_promise['channel_human'].lower()} "
+                        f"and ask them to send over what they promised: {stage_cp_promise['promise_quote']}",
+                    )
+
         explicit_owner_name = ""
         try:
             from core_platform.app.identity.service import get_user_identity_service
@@ -1522,6 +2697,97 @@ class MobileCardSurfaceService:
             w_thr_repo = ThreadAndEventRepo(w_sess, self._cipher, keys, clock=self._clock)
 
             saved = w_draft_repo.stage_or_bump_draft(safety_rep.verified_draft, now_utc=now_utc)
+            active_chases = self._list_thread_chases(w_sess, w_draft_repo, thread.thread_id)
+            has_blocking_chase = any(
+                c.status
+                in {
+                    StaffChaseStatus.PENDING_REPLY,
+                    StaffChaseStatus.AMOUNT_MISMATCH_HOLD,
+                }
+                for c in active_chases
+            )
+            missing_att_after_stage = bool(
+                len(saved.attached_vault_ids) == 0
+                and has_promised_attachment_cue(saved.body_text)
+            )
+            has_valid_email_recipients = bool(
+                saved.to_handles
+                and all(
+                    _is_valid_rfc_email_handle(h)
+                    for h in (*saved.to_handles, *saved.cc_handles)
+                )
+            )
+            can_unlock_one_tap = bool(
+                saved.status == DraftStatus.STAGED
+                and bool(saved.body_text.strip())
+                and has_valid_email_recipients
+                and safety_rep.allow_one_tap_approve
+                and not thread.is_bcc_recipient
+                and not overlay.explicit_amount_mismatch_hold
+                and not has_blocking_chase
+                and not missing_att_after_stage
+            )
+            cur_thr_for_unlock = w_thr_repo.get_thread_by_id(thread.thread_id)
+            if cur_thr_for_unlock is not None and (
+                cur_thr_for_unlock.allow_one_tap_approve != can_unlock_one_tap
+                or (
+                    can_unlock_one_tap
+                    and cur_thr_for_unlock.workflow_state
+                    in {
+                        ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                        ThreadWorkflowState.NEEDS_DECISION,
+                    }
+                )
+            ):
+                next_wf_state = (
+                    ThreadWorkflowState.READY_TO_SEND
+                    if can_unlock_one_tap
+                    and cur_thr_for_unlock.workflow_state
+                    in {
+                        ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                        ThreadWorkflowState.NEEDS_DECISION,
+                        ThreadWorkflowState.READY_TO_SEND,
+                    }
+                    else cur_thr_for_unlock.workflow_state
+                )
+                w_thr_repo.upsert_thread(
+                    external_thread_id=cur_thr_for_unlock.external_thread_id or overlay.external_thread_id,
+                    channel=cur_thr_for_unlock.channel,
+                    dek_scope=cur_thr_for_unlock.dek_scope,
+                    ui_zone=cur_thr_for_unlock.ui_zone,
+                    workflow_state=next_wf_state,
+                    recipient_action=cur_thr_for_unlock.recipient_action,
+                    urgency_tier=cur_thr_for_unlock.urgency_tier,
+                    subject=cur_thr_for_unlock.subject,
+                    project_id=cur_thr_for_unlock.project_id,
+                    situation_id=cur_thr_for_unlock.situation_id,
+                    managerial_mode=cur_thr_for_unlock.managerial_mode,
+                    ball_in_court=(
+                        BallInCourt.COUNTERPARTY
+                        if (
+                            stage_cp_promise is not None
+                            or cur_thr_for_unlock.ball_in_court == BallInCourt.COUNTERPARTY
+                        )
+                        else (
+                            BallInCourt.USER
+                            if can_unlock_one_tap
+                            else cur_thr_for_unlock.ball_in_court
+                        )
+                    ),
+                    pre_t0_bucket=cur_thr_for_unlock.pre_t0_bucket,
+                    is_bcc_recipient=cur_thr_for_unlock.is_bcc_recipient,
+                    allow_one_tap_approve=can_unlock_one_tap,
+                    sla_due_utc=cur_thr_for_unlock.sla_due_utc,
+                    resurface_at_utc=cur_thr_for_unlock.resurface_at_utc,
+                    desktop_staged_slot_utc=cur_thr_for_unlock.desktop_staged_slot_utc,
+                    card_summary=cur_thr_for_unlock.card_summary,
+                    precomputed_diff=cur_thr_for_unlock.precomputed_diff,
+                    cnt_rev_rows=cur_thr_for_unlock.cnt_rev_rows,
+                    loss_aversion_banner=cur_thr_for_unlock.loss_aversion_banner,
+                    overlay_meta=cur_thr_for_unlock.overlay_meta,
+                    thread_id=cur_thr_for_unlock.thread_id,
+                    now_utc=now_utc,
+                )
             if (
                 thread.situation_id is not None
                 and raw_voice_gist.strip()
@@ -1688,6 +2954,7 @@ class MobileCardSurfaceService:
             thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
             draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
             att_repo = AttachmentAndExtLinkRepo(session, self._cipher, keys, clock=self._clock)
+            contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
 
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
@@ -1716,7 +2983,13 @@ class MobileCardSurfaceService:
                 )
 
             # 2. Check external sent reply drift + If-Match + expected_draft_version (`HTTP 409`)
-            if self._mail_port is not None:
+            if (
+                self._mail_port is not None
+                and thread.channel == ChannelKind.EMAIL
+                and not overlay.external_thread_id.startswith(
+                    ("wa:", "call:", "mtg:", "meeting:", "tr_thr:")
+                )
+            ):
                 ext_sent = await self._mail_port.has_external_sent_reply_since(
                     claims.tenant_id,
                     claims.user_id,
@@ -1935,14 +3208,37 @@ class MobileCardSurfaceService:
                         )
                         effective_attached.append(vid)
 
-            # Persist body / attachment adjustments before final status CAS if modified
+            # Resolve synthetic call/speaker handles to email contacts, and hard-block non-email handles (`HTTP 422`)
+            upgraded_to = tuple(
+                _resolve_email_handle_for_participant(
+                    contact_repo,
+                    h,
+                    display_name=overlay.sender_display_name,
+                    subject=thread.subject,
+                )
+                for h in draft.to_handles
+            )
+            invalid_rcpts = [
+                h
+                for h in (*upgraded_to, *draft.cc_handles)
+                if not _is_valid_rfc_email_handle(h)
+            ]
+            if not upgraded_to or invalid_rcpts:
+                raise InvalidDraftRecipientError(
+                    "Cannot send email to an unmapped non-email participant handle; verify recipient email address first.",
+                    details={"invalid_recipients": invalid_rcpts or list(draft.to_handles)},
+                )
+
+            # Persist body / recipient / attachment adjustments before final status CAS if modified
             active_expected_ver = expected_draft_version
             if (
                 effective_body != draft.body_text
                 or tuple(effective_attached) != draft.attached_vault_ids
+                or upgraded_to != draft.to_handles
             ):
                 mutated = draft.model_copy(
                     update={
+                        "to_handles": upgraded_to,
                         "body_text": effective_body,
                         "attached_vault_ids": tuple(effective_attached),
                         "unshared_cloud_link_warning": False if exclude_unshared_links else draft.unshared_cloud_link_warning,
@@ -2025,12 +3321,22 @@ class MobileCardSurfaceService:
                     native_draft_id=native_id,
                     now_utc=now_utc,
                 )
+                next_url_native, rem_native = self._resolve_next_unhandled_deck_url(
+                    session,
+                    thr_repo,
+                    tenant_id=claims.tenant_id,
+                    user_id=claims.user_id,
+                    exclude_thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
                 etag = format_card_etag(thread.thread_id, updated_draft.draft_version)
                 return (
                     {
                         "status": updated_draft.status.value,
                         "native_draft_id": native_id,
                         "draft": updated_draft.model_dump(mode="json"),
+                        "next_card_url": next_url_native,
+                        "remaining_deck_count": rem_native,
                     },
                     etag,
                 )
@@ -2043,6 +3349,14 @@ class MobileCardSurfaceService:
                 send_after_utc=send_after,
                 now_utc=now_utc,
             )
+            next_url_undo, rem_undo = self._resolve_next_unhandled_deck_url(
+                session,
+                thr_repo,
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                exclude_thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
             etag = format_card_etag(thread.thread_id, updated_draft.draft_version)
             return (
                 {
@@ -2050,6 +3364,8 @@ class MobileCardSurfaceService:
                     "send_after_utc": send_after.isoformat(),
                     "undo_window_seconds": self._undo_window_seconds,
                     "draft": updated_draft.model_dump(mode="json"),
+                    "next_card_url": next_url_undo,
+                    "remaining_deck_count": rem_undo,
                 },
                 etag,
             )
@@ -2115,6 +3431,90 @@ class MobileCardSurfaceService:
             )
             etag = format_card_etag(claims.thread_id, reverted.draft_version)
             return reverted, etag
+
+    async def stage_thread_for_desktop(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        duration_minutes: int = 30,
+    ) -> dict[str, Any]:
+        """Book a free calendar slot (`CalendarProviderPort` or +2h fallback) and stage thread for Desktop Lane 1."""
+        now_utc = self._clock.now_utc()
+        if self._calendar_port is not None:
+            try:
+                slot_utc = await self._calendar_port.find_next_free_desktop_slot(
+                    claims.tenant_id,
+                    claims.user_id,
+                    now_utc,
+                    duration_minutes=duration_minutes,
+                )
+            except Exception:
+                slot_utc = (now_utc + timedelta(hours=2)).replace(second=0, microsecond=0)
+        else:
+            base_slot = (now_utc + timedelta(hours=2)).replace(second=0, microsecond=0)
+            rem = base_slot.minute % 30
+            slot_utc = base_slot if rem == 0 else base_slot + timedelta(minutes=(30 - rem))
+
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session,
+                keys,
+                claims.user_id,
+                thread,
+                self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id)),
+            )
+            updated = thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or overlay.external_thread_id,
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=thread.ui_zone,
+                workflow_state=thread.workflow_state,
+                recipient_action=thread.recipient_action,
+                urgency_tier=thread.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=thread.situation_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=thread.ball_in_court,
+                pre_t0_bucket=thread.pre_t0_bucket,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allow_one_tap_approve=thread.allow_one_tap_approve,
+                sla_due_utc=thread.sla_due_utc,
+                resurface_at_utc=slot_utc,
+                desktop_staged_slot_utc=slot_utc,
+                card_summary=thread.card_summary,
+                precomputed_diff=thread.precomputed_diff,
+                cnt_rev_rows=thread.cnt_rev_rows,
+                loss_aversion_banner=thread.loss_aversion_banner,
+                thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+            draft = self._get_latest_thread_draft(session, draft_repo, thread.thread_id)
+            draft_ver = draft.draft_version if draft is not None else 0
+            next_url_desk, rem_desk = self._resolve_next_unhandled_deck_url(
+                session,
+                thr_repo,
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                exclude_thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+
+        return {
+            "status": "DESKTOP_SLOT_STAGED",
+            "thread_id": updated.thread_id,
+            "subject": updated.subject,
+            "desktop_staged_slot_utc": format_utc_iso(slot_utc),
+            "etag": format_card_etag(updated.thread_id, draft_ver),
+            "next_card_url": next_url_desk,
+            "remaining_deck_count": rem_desk,
+        }
 
     async def release_matured_undo_holds(
         self,
@@ -2335,13 +3735,520 @@ class MobileCardSurfaceService:
                 now_utc=now_utc,
             )
             session.flush()
+            next_url_ask, rem_ask = self._resolve_next_unhandled_deck_url(
+                session,
+                thr_repo,
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                exclude_thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
 
             return {
                 "thread_id": updated_thread.thread_id,
                 "workflow_state": updated_thread.workflow_state.value,
                 "ball_in_court": updated_thread.ball_in_court.value,
                 "dispatched_chases": dispatched,
+                "next_card_url": next_url_ask,
+                "remaining_deck_count": rem_ask,
             }
+
+    async def apply_live_voice_dictation(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        audio_bytes: bytearray | None = None,
+        mime_type: str = "audio/webm",
+        spoken_text_override: str | None = None,
+        existing_dictation: Sequence[str] | str | None = None,
+        reply_all: bool = False,
+        if_match: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe HTML5 voice in RAM (`0` disk writes), apply on-the-go spoken edit commands & re-stage draft."""
+        now_utc = self._clock.now_utc()
+        raw_transcript = ""
+        ram_zeroed = True
+        is_live_audio_turn = bool(audio_bytes is not None and len(audio_bytes) > 0)
+        try:
+            if audio_bytes is not None and len(audio_bytes) > 0 and self._audio_port is not None:
+                proof_sha = hashlib.sha256(
+                    f"resq_html5_voice|{claims.tenant_id}|{claims.user_id}|{claims.thread_id}|{claims.jti}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+                consent = ConsentProofEnvelope(
+                    channel=ChannelKind.VOICE_CALL,
+                    external_ref_id=f"resq_voice:{claims.thread_id}:{claims.jti}",
+                    policy_mode=DpdpConsentMode.ALL_PARTY_CONSENT,
+                    all_parties_consented=True,
+                    proof_payload_sha256=proof_sha,
+                    recorded_at_utc=now_utc,
+                )
+                tr_dto = await self._audio_port.transcribe_and_zero_ram_buffer(
+                    audio_bytes,
+                    mime_type,
+                    consent,
+                )
+                raw_transcript = tr_dto.transcript_text.strip()
+            if spoken_text_override is not None and spoken_text_override.strip():
+                raw_transcript = spoken_text_override.strip()
+        finally:
+            if audio_bytes is not None:
+                ram_zeroed = zero_ram_audio_buffer(audio_bytes)
+                audio_bytes.clear()
+
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        prior_lines: Sequence[str] | str
+        if existing_dictation is not None:
+            prior_lines = existing_dictation
+        else:
+            async with self.open_vault_session(
+                claims.tenant_id, claims.user_id, write=False
+            ) as session:
+                thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+                thr = thr_repo.get_thread_by_id(claims.thread_id)
+                stored_lines = (
+                    thr.overlay_meta.get("dictation_lines", ()) if thr is not None else ()
+                )
+                prior_lines = [str(x) for x in stored_lines if str(x).strip()]
+
+        edit_res = apply_spoken_dictation_edit(prior_lines, raw_transcript)
+
+        async with self.open_vault_session(
+            claims.tenant_id, claims.user_id, write=True
+        ) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thr = thr_repo.get_thread_by_id(claims.thread_id)
+            if thr is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            new_meta = dict(thr.overlay_meta)
+            new_meta["dictation_lines"] = list(edit_res.lines)
+            thr_repo.upsert_thread(
+                external_thread_id=thr.external_thread_id or f"ext:{thr.thread_id}",
+                channel=thr.channel,
+                dek_scope=thr.dek_scope,
+                ui_zone=thr.ui_zone,
+                workflow_state=thr.workflow_state,
+                recipient_action=thr.recipient_action,
+                urgency_tier=thr.urgency_tier,
+                subject=thr.subject,
+                project_id=thr.project_id,
+                situation_id=thr.situation_id,
+                managerial_mode=thr.managerial_mode,
+                ball_in_court=thr.ball_in_court,
+                pre_t0_bucket=thr.pre_t0_bucket,
+                is_bcc_recipient=thr.is_bcc_recipient,
+                allow_one_tap_approve=thr.allow_one_tap_approve,
+                sla_due_utc=thr.sla_due_utc,
+                resurface_at_utc=thr.resurface_at_utc,
+                desktop_staged_slot_utc=thr.desktop_staged_slot_utc,
+                card_summary=thr.card_summary,
+                precomputed_diff=thr.precomputed_diff,
+                cnt_rev_rows=thr.cnt_rev_rows,
+                loss_aversion_banner=thr.loss_aversion_banner,
+                overlay_meta=new_meta,
+                thread_id=thr.thread_id,
+                now_utc=now_utc,
+            )
+
+        is_cleared_dictation = not bool(edit_res.combined_text.strip())
+        with override_gemini_thinking_level("LOW" if is_live_audio_turn else None):
+            staged, etag = await self.stage_draft_update(
+                claims,
+                raw_voice_gist=edit_res.combined_text.strip(),
+                reply_all=reply_all,
+                if_match=if_match,
+                clear_prior_draft=is_cleared_dictation,
+            )
+        primary_cmd = (
+            edit_res.applied_commands[-1]
+            if edit_res.applied_commands
+            else "NOOP"
+        )
+        return {
+            "status": "VOICE_DICTATION_APPLIED",
+            "raw_transcript": raw_transcript,
+            "applied_command": primary_cmd,
+            "applied_commands": list(edit_res.applied_commands),
+            "command_detail": ", ".join(edit_res.applied_commands),
+            "dictation_lines": list(edit_res.lines),
+            "merged_gist": edit_res.combined_text,
+            "ram_buffer_zeroed": ram_zeroed,
+            "draft": staged.model_dump(mode="json"),
+            "etag": etag,
+        }
+
+    async def stage_holding_reply(
+        self,
+        claims: VerifiedCardTokenClaims,
+    ) -> tuple[StagedDraftDto, str]:
+        """Stage a polite 1-tap executive holding reply (`Tier B` escape valve)."""
+        return await self.stage_draft_update(
+            claims,
+            raw_voice_gist=(
+                "Thank you for your note — I am reviewing the details internally and will revert shortly."
+            ),
+            reply_all=False,
+        )
+
+    async def update_mobile_revocations(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        keep_ids: frozenset[str],
+    ) -> dict[str, Any]:
+        """Persist revocation checklist keep-open toggles from the mobile ResQ card."""
+        now_utc = self._clock.now_utc()
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        overlay = self.get_thread_overlay(claims.tenant_id, claims.user_id, claims.thread_id)
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thr_rec = thr_repo.get_thread_by_id(claims.thread_id)
+            if thr_rec is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            hydrated = self._hydrate_overlay_from_thread_record(
+                session, keys, claims.user_id, thr_rec, overlay
+            )
+            updated_items = tuple(
+                RevocationChecklistItem(
+                    commitment_id=item.commitment_id,
+                    title_short=item.title_short,
+                    recommended_action=item.recommended_action,
+                    owner_selected_keep=(item.commitment_id in keep_ids),
+                )
+                for item in hydrated.revocation_checklist
+            )
+            hydrated.revocation_checklist = updated_items
+            self.set_thread_overlay(claims.tenant_id, claims.user_id, claims.thread_id, hydrated)
+            merged_meta = {
+                **thr_rec.overlay_meta,
+                **self._overlay_to_meta_dict(hydrated),
+            }
+            thr_repo.upsert_thread(
+                external_thread_id=hydrated.external_thread_id,
+                channel=thr_rec.channel,
+                dek_scope=thr_rec.dek_scope,
+                ui_zone=thr_rec.ui_zone,
+                workflow_state=thr_rec.workflow_state,
+                recipient_action=thr_rec.recipient_action,
+                urgency_tier=thr_rec.urgency_tier,
+                subject=thr_rec.subject,
+                project_id=thr_rec.project_id,
+                situation_id=thr_rec.situation_id,
+                managerial_mode=thr_rec.managerial_mode,
+                ball_in_court=thr_rec.ball_in_court,
+                pre_t0_bucket=thr_rec.pre_t0_bucket,
+                is_bcc_recipient=thr_rec.is_bcc_recipient,
+                allow_one_tap_approve=thr_rec.allow_one_tap_approve,
+                sla_due_utc=thr_rec.sla_due_utc,
+                resurface_at_utc=thr_rec.resurface_at_utc,
+                desktop_staged_slot_utc=thr_rec.desktop_staged_slot_utc,
+                card_summary=thr_rec.card_summary,
+                precomputed_diff=thr_rec.precomputed_diff,
+                cnt_rev_rows=thr_rec.cnt_rev_rows,
+                loss_aversion_banner=thr_rec.loss_aversion_banner,
+                overlay_meta=merged_meta,
+                thread_id=thr_rec.thread_id,
+                now_utc=now_utc,
+            )
+        return {
+            "status": "REVOCATIONS_UPDATED",
+            "thread_id": claims.thread_id,
+            "kept_commitment_ids": sorted(keep_ids),
+        }
+
+    async def relook_or_inject_mobile_clue(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        mode: str = "AUTHORITATIVE_MANUAL_NOTE",
+        query_or_note: str = "",
+        entity_slot_key: str = "manual_context_note",
+        if_match: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Inject an authoritative fact note (`PROC-D01`) or run `ARCHIVE_RELOOK` from the mobile ResQ card."""
+        now_utc = self._clock.now_utc()
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        clean_mode = mode.strip().upper() or "AUTHORITATIVE_MANUAL_NOTE"
+        clean_text = query_or_note.strip()
+        if not clean_text:
+            raise ValueError("query_or_note must not be empty.")
+
+        if clean_mode == "ARCHIVE_RELOOK":
+            async with self.open_vault_session(
+                claims.tenant_id, claims.user_id, write=True
+            ) as session:
+                thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+                thread = thr_repo.get_thread_by_id(claims.thread_id)
+                if thread is None:
+                    raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+                ram_idx = RamHybridSearchIndex(clock=self._clock)
+                try:
+                    ram_idx.rebuild_from_vault(session, self._cipher, keys, now_utc=now_utc)
+                    rrf_hits = ram_idx.search(
+                        clean_text,
+                        anchor_situation_id=thread.situation_id,
+                        anchor_project_id=thread.project_id,
+                        keys=keys,
+                        top_k=4,
+                        now_utc=now_utc,
+                    )
+                finally:
+                    ram_idx.clear_and_zero_ram()
+
+                archive_envelopes = (
+                    await self._mail_port.search_archive_messages(
+                        claims.tenant_id, claims.user_id, clean_text, max_results=6
+                    )
+                    if self._mail_port is not None
+                    else []
+                )
+                for env in archive_envelopes:
+                    if not thr_repo.exists_event_by_external_id(env.external_msg_id):
+                        thr_repo.append_event(
+                            thread_id=thread.thread_id,
+                            external_msg_id=env.external_msg_id,
+                            root_claim_hash=hashlib.sha256(
+                                env.body_text.encode("utf-8")
+                            ).hexdigest()[:32],
+                            direction=env.direction,
+                            channel=env.channel,
+                            dek_scope=thread.dek_scope,
+                            occurred_at_utc=env.occurred_at_utc,
+                            raw_body=env.body_text,
+                            normalized_text=env.body_text,
+                            situation_id=thread.situation_id,
+                            project_id=thread.project_id,
+                        )
+            clue_clauses = [h.snippet_text for h in rrf_hits[:1]] + [
+                e.body_text[:200] for e in archive_envelopes[:1]
+            ]
+            staged, etag = await self.stage_draft_update(
+                claims,
+                raw_voice_gist="; ".join(clue_clauses) if clue_clauses else clean_text,
+                if_match=if_match,
+            )
+            return (
+                {
+                    "mode": "ARCHIVE_RELOOK",
+                    "rrf_hits_count": len(rrf_hits),
+                    "archive_messages_found": len(archive_envelopes),
+                    "draft": staged.model_dump(mode="json"),
+                    "etag": etag,
+                },
+                etag,
+            )
+
+        clean_slot = entity_slot_key.strip() or "manual_context_note"
+        async with self.open_vault_session(
+            claims.tenant_id, claims.user_id, write=True
+        ) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            atom_repo = SemanticAtomAndFactRepo(session, self._cipher, keys, clock=self._clock)
+            proj_repo = ProjectAndSituationRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            sit_id = thread.situation_id
+            if sit_id is None:
+                sit = proj_repo.create_or_update_situation(
+                    canonical_title=thread.subject,
+                    dek_scope=thread.dek_scope,
+                    project_id=thread.project_id,
+                    last_activity_utc=now_utc,
+                )
+                sit_id = sit.situation_id
+            existing_active = atom_repo.get_active_atoms_for_slot(
+                clean_slot, situation_id=sit_id
+            )
+            manual_evt = thr_repo.append_event(
+                thread_id=thread.thread_id,
+                external_msg_id=f"mobile_note:{thread.thread_id}:{uuid.uuid4().hex[:10]}",
+                root_claim_hash=hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:32],
+                direction=EventDirection.OUTBOUND,
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                occurred_at_utc=now_utc,
+                raw_body=clean_text,
+                normalized_text=clean_text,
+                situation_id=sit_id,
+                project_id=thread.project_id,
+            )
+            cand = CandidateAtomInput(
+                atom_id=f"atom_mob_{uuid.uuid4().hex[:10]}",
+                source_event_id=manual_evt.event_id,
+                entity_slot_key=clean_slot,
+                value=clean_text,
+                valid_from_utc=now_utc,
+                channel=thread.channel,
+                speaker_label="OWNER_MANUAL_NOTE",
+                project_id=thread.project_id,
+                situation_id=sit_id,
+                dek_scope=thread.dek_scope,
+                atom_kind=AtomKind.MANUAL_NOTE,
+                polarity=Polarity.AFFIRMED,
+                epistemic_status=EpistemicStatus.AUTHORITATIVE,
+                volatility_class=FactVolatility.DURABLE_CONTRACT,
+                memory_tier=MemoryTier.HOT_ACTIVE,
+                activation_score=1.0,
+                evidence_quote_span=clean_text,
+            )
+            mut_res = mutate_slot_atoms(existing_active, cand)
+            atom_repo.insert_atom(mut_res.inserted_atom, recorded_at_utc=now_utc)
+            for edge in mut_res.emitted_edges:
+                atom_repo.link_atom_relation(
+                    edge.source_atom_id,
+                    edge.target_atom_id,
+                    edge.relation_kind,
+                    now_utc=now_utc,
+                )
+            updated_cnt_rev = list(thread.cnt_rev_rows)
+            if mut_res.cnt_rev_diff is not None:
+                updated_cnt_rev = [
+                    r for r in updated_cnt_rev if r.slot_label != mut_res.cnt_rev_diff.slot_label
+                ]
+                updated_cnt_rev.append(mut_res.cnt_rev_diff)
+            thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=thread.ui_zone,
+                workflow_state=thread.workflow_state,
+                recipient_action=thread.recipient_action,
+                urgency_tier=thread.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=sit_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=thread.ball_in_court,
+                pre_t0_bucket=thread.pre_t0_bucket,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allow_one_tap_approve=thread.allow_one_tap_approve,
+                sla_due_utc=thread.sla_due_utc,
+                resurface_at_utc=thread.resurface_at_utc,
+                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                card_summary=thread.card_summary,
+                precomputed_diff=thread.precomputed_diff,
+                cnt_rev_rows=tuple(updated_cnt_rev),
+                loss_aversion_banner=thread.loss_aversion_banner,
+                overlay_meta=thread.overlay_meta,
+                thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+        staged, etag = await self.stage_draft_update(
+            claims,
+            raw_voice_gist=clean_text,
+            if_match=if_match,
+        )
+        return (
+            {
+                "mode": "AUTHORITATIVE_MANUAL_NOTE",
+                "slot_key": clean_slot,
+                "draft": staged.model_dump(mode="json"),
+                "etag": etag,
+            },
+            etag,
+        )
+
+    async def resolve_mobile_thread(self, claims: VerifiedCardTokenClaims) -> dict[str, Any]:
+        """Transition thread to `RESOLVED` (`MANUAL_RESOLVE`) & fulfill open commitments."""
+        now_utc = self._clock.now_utc()
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
+            draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            fsm_res = advance_thread_workflow_state(
+                thread.workflow_state,
+                ThreadFsmSignal(trigger="MANUAL_RESOLVE", channel=thread.channel),
+            )
+            draft_repo.invalidate_if_external_sent(thread.thread_id, now_utc=now_utc)
+            updated = thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=fsm_res.ui_zone,
+                workflow_state=fsm_res.next_state,
+                recipient_action=thread.recipient_action,
+                urgency_tier=thread.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=thread.situation_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=BallInCourt.NONE,
+                pre_t0_bucket=thread.pre_t0_bucket,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allow_one_tap_approve=False,
+                sla_due_utc=thread.sla_due_utc,
+                resurface_at_utc=thread.resurface_at_utc,
+                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                card_summary=thread.card_summary,
+                precomputed_diff=thread.precomputed_diff,
+                cnt_rev_rows=thread.cnt_rev_rows,
+                loss_aversion_banner=thread.loss_aversion_banner,
+                overlay_meta=thread.overlay_meta,
+                thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+            for cmt in cmt_repo.list_commitments_by_filter(thread_id=thread.thread_id):
+                if cmt.status in {
+                    CommitmentStatus.COMMITTED,
+                    CommitmentStatus.REQUESTED,
+                    CommitmentStatus.PARTIAL_OPEN,
+                    CommitmentStatus.PENDING_BOOT_CONFIRM,
+                }:
+                    if cmt.direction == CommitmentDirection.OWED_BY_ME:
+                        cmt_repo.upsert_commitment(
+                            fulfill_commitment_cross_channel(
+                                cmt, channel=ResolutionChannelTag.EMAIL
+                            )
+                        )
+                    else:
+                        cmt_repo.upsert_commitment(
+                            cmt.model_copy(update={"status": CommitmentStatus.FULFILLED})
+                        )
+            session.flush()
+            next_url_res, rem_res = self._resolve_next_unhandled_deck_url(
+                session,
+                thr_repo,
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                exclude_thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+        return {
+            "status": "RESOLVED",
+            "thread_id": updated.thread_id,
+            "ui_zone": updated.ui_zone.value,
+            "workflow_state": updated.workflow_state.value,
+            "next_card_url": next_url_res,
+            "remaining_deck_count": rem_res,
+        }
+
+    async def get_mobile_attachment_preview(
+        self,
+        claims: VerifiedCardTokenClaims,
+        vault_file_id: str,
+    ) -> tuple[bytes, str, str]:
+        """Decrypt Page-1 PNG crop or raw attachment bytes for `/mail/triage/{card_token}/attachment/{vault_file_id}`."""
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        async with self.open_vault_session(
+            claims.tenant_id, claims.user_id, write=False
+        ) as session:
+            att_repo = AttachmentAndExtLinkRepo(session, self._cipher, keys, clock=self._clock)
+            meta = att_repo.get_attachment(vault_file_id)
+            if meta is None:
+                raise KeyError(f"Unknown vault_file_id: {vault_file_id}")
+            if meta.visual_crop_png_bytes:
+                return meta.visual_crop_png_bytes, "image/png", meta.filename
+            raw_blob = att_repo.get_attachment_blob(vault_file_id)
+            if raw_blob is not None:
+                return raw_blob, meta.mime_type or "application/octet-stream", meta.filename
+            summary_bytes = (meta.extracted_summary or meta.filename).encode("utf-8")
+            return summary_bytes, "text/plain; charset=utf-8", meta.filename
 
 
 # ============================================================================
@@ -2387,6 +4294,48 @@ def _coerce_bool(val: Any) -> bool:
     return bool(val)
 
 
+def _prefers_browser_html_redirect(request: Request) -> bool:
+    """Return True when a browser submits a native HTML `<form>` expecting HTML (`303`), never API/fetch JSON."""
+    accept = (request.headers.get("accept") or "").lower()
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in accept or "application/json" in ctype:
+        return False
+    if (request.headers.get("x-requested-with") or "").lower() == "fetch":
+        return False
+    return "text/html" in accept
+
+
+def _card_prg_redirect(
+    card_token: str,
+    *,
+    flash: str | None = None,
+    err_code: str | None = None,
+    err_msg: str | None = None,
+    target_url: str | None = None,
+) -> RedirectResponse:
+    dest = target_url or f"/mail/triage/{card_token}"
+    sep = "&" if "?" in dest else "?"
+    if flash:
+        dest = f"{dest}{sep}flash={quote(flash)}"
+    elif err_code:
+        dest = f"{dest}{sep}err_code={quote(err_code)}&err_msg={quote(err_msg or err_code)}"
+    return RedirectResponse(url=dest, status_code=303)
+
+
+def _error_or_redirect_response(
+    request: Request,
+    card_token: str,
+    exc: MailOrganizerError,
+) -> Response:
+    if _prefers_browser_html_redirect(request):
+        return _card_prg_redirect(
+            card_token,
+            err_code=exc.error_code,
+            err_msg=str(exc),
+        )
+    return _error_json_response(exc)
+
+
 def create_mobile_card_router(
     service: MobileCardSurfaceService | None = None,
 ) -> APIRouter:
@@ -2398,10 +4347,53 @@ def create_mobile_card_router(
 
     @router.get("/mail/triage/{card_token}", response_class=HTMLResponse)
     async def get_mobile_triage_card(card_token: str, request: Request) -> Response:
+        accept_low = (request.headers.get("accept") or "").lower()
+        wants_json = "application/json" in accept_low
+        browser_html_open = ("text/html" in accept_low) and not wants_json
         try:
             claims = svc.verify_token(card_token)
-            state = await svc.render_card_state(claims)
+            if claims.thread_id == LIVE_QUEUE_HEAD_SENTINEL:
+                q_summary = await svc.resolve_queue_head_or_staged_summary(
+                    tenant_id=claims.tenant_id,
+                    user_id=claims.user_id,
+                )
+                if q_summary["lead_active_url"] is not None:
+                    return RedirectResponse(
+                        url=str(q_summary["lead_active_url"]),
+                        status_code=303,
+                    )
+                if wants_json:
+                    return JSONResponse(status_code=200, content=q_summary)
+                return templates.TemplateResponse(
+                    request,
+                    "mobile_card.html",
+                    context={
+                        "queue_clear_view": True,
+                        "subject": "All Caught Up",
+                        "whatsapp_chat_url": build_whatsapp_chat_deep_link(),
+                        "whatsapp_refresh_url": build_whatsapp_refresh_deep_link(),
+                        **q_summary,
+                    },
+                    status_code=200,
+                    headers={"Permissions-Policy": VOICE_SURFACE_PERMISSIONS_POLICY_STR},
+                )
+            state = await svc.render_card_state(
+                claims,
+                skip_blocking_synthesis=browser_html_open,
+                include_deck_context=not wants_json,
+            )
         except MailOrganizerError as exc:
+            if browser_html_open and (exc.http_status or 403) == 403:
+                return templates.TemplateResponse(
+                    request,
+                    "mobile_card.html",
+                    context={
+                        "expired_link_view": True,
+                        "subject": "Session Expired",
+                        "whatsapp_refresh_url": build_whatsapp_refresh_deep_link(),
+                    },
+                    status_code=403,
+                )
             return _error_json_response(exc)
         except KeyError as exc:
             return JSONResponse(
@@ -2412,7 +4404,7 @@ def create_mobile_card_router(
         csrf_tok = request.cookies.get("csrf_token") or generate_csrf_token()
         etag = str(state["etag"])
 
-        if "application/json" in (request.headers.get("accept") or "").lower():
+        if wants_json:
             resp = JSONResponse(
                 status_code=200,
                 content={
@@ -2428,6 +4420,25 @@ def create_mobile_card_router(
             resp.set_cookie("csrf_token", csrf_tok, httponly=False, samesite="lax")
             return resp
 
+        vocal_brief_url = ""
+        try:
+            from mail_organizer_v1.surfaces.vocal_brief_surface import (
+                generate_vocal_brief_token,
+                register_short_vocal_ticket,
+            )
+
+            now_utc = svc.clock.now_utc()
+            v_jwt = generate_vocal_brief_token(
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                now_utc=now_utc,
+                secret_key=svc._jwt_secret,
+            )
+            v_short = register_short_vocal_ticket(v_jwt, now_utc=now_utc)
+            vocal_brief_url = f"/mail/voice-brief/{v_short}"
+        except Exception:
+            vocal_brief_url = ""
+
         html_resp: Response = templates.TemplateResponse(
             request,
             "mobile_card.html",
@@ -2435,11 +4446,125 @@ def create_mobile_card_router(
                 **state,
                 "card_token": card_token,
                 "csrf_token": csrf_tok,
+                "vocal_brief_url": vocal_brief_url,
+                "flash_code": (request.query_params.get("flash") or "").strip(),
+                "error_code": (request.query_params.get("err_code") or "").strip(),
+                "error_message": (request.query_params.get("err_msg") or "").strip(),
             },
-            headers={"ETag": etag},
+            headers={
+                "ETag": etag,
+                "Permissions-Policy": VOICE_SURFACE_PERMISSIONS_POLICY_STR,
+            },
         )
         html_resp.set_cookie("csrf_token", csrf_tok, httponly=False, samesite="lax")
         return html_resp
+
+    @router.post("/mail/triage/{card_token}/synthesize")
+    async def post_synthesize_mobile_card(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            synthesized = False
+            if svc.on_demand_synthesizer is not None:
+                synthesized = bool(
+                    await svc.on_demand_synthesizer(
+                        claims.tenant_id, claims.user_id, claims.thread_id
+                    )
+                )
+            state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
+            cur_draft = state["card"].staged_draft
+            if (
+                (
+                    cur_draft is not None
+                    and cur_draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+                )
+                or (
+                    cur_draft is None
+                    and not state["card"].one_tap_staff_asks
+                    and state["card"].workflow_state
+                    != ThreadWorkflowState.AWAITING_INTERNAL_INPUT
+                )
+            ):
+                try:
+                    await svc.stage_draft_update(claims, raw_voice_gist="")
+                    synthesized = True
+                    state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
+                except Exception:
+                    pass
+            etag = str(state["etag"])
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="SYNTHESIS_COMPLETE")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "SYNTHESIZED" if synthesized else "NOOP",
+                    "synthesized": synthesized,
+                    "workflow_state": state["card"].workflow_state.value,
+                    "etag": etag,
+                },
+                headers={"ETag": etag},
+            )
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/voice-dictate")
+    async def post_voice_dictate_mobile_draft(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+
+            audio_buf: bytearray | None = None
+            raw_b64 = payload.get("audio_base64")
+            if isinstance(raw_b64, str) and raw_b64.strip():
+                b64_clean = raw_b64.strip()
+                if "," in b64_clean and b64_clean.lower().startswith("data:"):
+                    b64_clean = b64_clean.split(",", 1)[1]
+                audio_buf = bytearray(base64.b64decode(b64_clean.encode("ascii")))
+
+            raw_existing = payload.get("existing_dictation")
+            existing_lines: Sequence[str] | str | None
+            if isinstance(raw_existing, list):
+                existing_lines = [str(x) for x in raw_existing]
+            elif isinstance(raw_existing, str):
+                existing_lines = raw_existing
+            else:
+                existing_lines = None
+
+            result = await svc.apply_live_voice_dictation(
+                claims,
+                audio_bytes=audio_buf,
+                mime_type=str(payload.get("mime_type") or "audio/webm"),
+                spoken_text_override=(
+                    str(payload["spoken_text_override"])
+                    if payload.get("spoken_text_override") is not None
+                    else None
+                ),
+                existing_dictation=existing_lines,
+                reply_all=_coerce_bool(payload.get("reply_all", False)),
+                if_match=request.headers.get("If-Match"),
+            )
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(
+                    card_token, flash=f"VOICE_{result['applied_command']}"
+                )
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={"ETag": str(result["etag"])},
+            )
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+        except ValueError as exc:
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(
+                    card_token, err_code="VALIDATION_ERROR", err_msg=str(exc)
+                )
+            return JSONResponse(
+                status_code=422,
+                content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
+            )
 
     @router.post("/mail/triage/{card_token}/stage")
     async def post_stage_mobile_draft(card_token: str, request: Request) -> Response:
@@ -2458,20 +4583,23 @@ def create_mobile_card_router(
             to_seq = (
                 tuple(str(h) for h in raw_to)
                 if isinstance(raw_to, list)
-                else ((str(raw_to),) if isinstance(raw_to, str) and raw_to.strip() else None)
+                else ((str(h).strip() for h in str(raw_to).split(",") if str(h).strip()) if isinstance(raw_to, str) and raw_to.strip() else None)
             )
+            eff_to = tuple(to_seq) if to_seq is not None else None
             raw_cc = payload.get("cc_handles")
             cc_seq = (
                 tuple(str(h) for h in raw_cc)
                 if isinstance(raw_cc, list)
-                else ((str(raw_cc),) if isinstance(raw_cc, str) and raw_cc.strip() else ())
+                else (tuple(str(h).strip() for h in str(raw_cc).split(",") if str(h).strip()) if isinstance(raw_cc, str) and raw_cc.strip() else ())
             )
             raw_att = payload.get("attached_vault_ids")
-            att_seq = (
-                tuple(str(a) for a in raw_att)
-                if isinstance(raw_att, list)
-                else None
-            )
+            att_seq: tuple[str, ...] | None
+            if isinstance(raw_att, list):
+                att_seq = tuple(str(a) for a in raw_att if str(a).strip())
+            elif isinstance(raw_att, str):
+                att_seq = tuple(a.strip() for a in raw_att.split(",") if a.strip())
+            else:
+                att_seq = None
             exp_ver_raw = payload.get("expected_draft_version")
             exp_ver = int(exp_ver_raw) if exp_ver_raw is not None and str(exp_ver_raw) != "" else None
 
@@ -2479,20 +4607,22 @@ def create_mobile_card_router(
                 claims,
                 raw_voice_gist=str(payload.get("raw_voice_gist") or ""),
                 pills=parsed_pills,
-                to_handles=to_seq,
+                to_handles=eff_to,
                 cc_handles=cc_seq,
                 reply_all=_coerce_bool(payload.get("reply_all", False)),
                 attached_vault_ids=att_seq,
                 expected_draft_version=exp_ver,
                 if_match=request.headers.get("If-Match"),
             )
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="DRAFT_STAGED")
             return JSONResponse(
                 status_code=200,
                 content={"draft": staged.model_dump(mode="json"), "etag": etag},
                 headers={"ETag": etag},
             )
         except MailOrganizerError as exc:
-            return _error_json_response(exc)
+            return _error_or_redirect_response(request, card_token, exc)
 
     @router.post("/mail/triage/{card_token}/approve")
     async def post_approve_mobile_draft(card_token: str, request: Request) -> Response:
@@ -2539,14 +4669,29 @@ def create_mobile_card_router(
                 if_match=if_match,
             )
             status_code = int(outcome.get("http_status", 200))
+            if _prefers_browser_html_redirect(request):
+                if status_code >= 400:
+                    return _card_prg_redirect(
+                        card_token,
+                        err_code=str(outcome.get("error_code", "APPROVAL_BLOCKED")),
+                        err_msg=str(outcome.get("message", "")),
+                    )
+                return _card_prg_redirect(
+                    card_token,
+                    flash=str(outcome.get("status", "APPROVED")),
+                )
             return JSONResponse(
                 status_code=status_code,
                 content=outcome,
                 headers={"ETag": etag},
             )
         except MailOrganizerError as exc:
-            return _error_json_response(exc)
+            return _error_or_redirect_response(request, card_token, exc)
         except ValueError as exc:
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(
+                    card_token, err_code="VALIDATION_ERROR", err_msg=str(exc)
+                )
             return JSONResponse(
                 status_code=422,
                 content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
@@ -2572,6 +4717,8 @@ def create_mobile_card_router(
                 draft_id=draft_id,
                 expected_draft_version=exp_ver,
             )
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="UNDO_SUCCEEDED")
             return JSONResponse(
                 status_code=200,
                 content={
@@ -2582,7 +4729,7 @@ def create_mobile_card_router(
                 headers={"ETag": etag},
             )
         except MailOrganizerError as exc:
-            return _error_json_response(exc)
+            return _error_or_redirect_response(request, card_token, exc)
 
     @router.post("/mail/triage/{card_token}/one-tap-ask")
     async def post_one_tap_staff_ask(card_token: str, request: Request) -> Response:
@@ -2598,9 +4745,147 @@ def create_mobile_card_router(
                 else None
             )
             result = await svc.dispatch_one_tap_asks(claims, chase_ids=chase_ids)
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="STAFF_ASK_DISPATCHED")
             return JSONResponse(status_code=200, content=result)
         except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/stage-desktop")
+    async def post_stage_mobile_for_desktop(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result = await svc.stage_thread_for_desktop(claims)
+            if _prefers_browser_html_redirect(request):
+                nxt = str(payload.get("next_card_url") or "").strip() or None
+                return _card_prg_redirect(
+                    card_token,
+                    flash="DESKTOP_SLOT_STAGED",
+                    target_url=nxt,
+                )
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={"ETag": str(result["etag"])},
+            )
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/holding-reply")
+    async def post_stage_holding_reply(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            staged, etag = await svc.stage_holding_reply(claims)
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="HOLDING_REPLY_STAGED")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "HOLDING_REPLY_STAGED",
+                    "draft": staged.model_dump(mode="json"),
+                    "etag": etag,
+                },
+                headers={"ETag": etag},
+            )
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/revocations")
+    async def post_update_mobile_revocations(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            raw_keep = payload.get("keep_commitment_ids")
+            if isinstance(raw_keep, list):
+                keep_set = frozenset(str(x) for x in raw_keep if str(x).strip())
+            elif isinstance(raw_keep, str) and raw_keep.strip():
+                keep_set = frozenset(x.strip() for x in raw_keep.split(",") if x.strip())
+            else:
+                keep_set = frozenset()
+            result = await svc.update_mobile_revocations(claims, keep_ids=keep_set)
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="REVOCATIONS_UPDATED")
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/relook-or-inject")
+    async def post_relook_or_inject_mobile_clue(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result, etag = await svc.relook_or_inject_mobile_clue(
+                claims,
+                mode=str(payload.get("mode") or "AUTHORITATIVE_MANUAL_NOTE"),
+                query_or_note=str(payload.get("query_or_note") or ""),
+                entity_slot_key=str(payload.get("entity_slot_key") or "manual_context_note"),
+                if_match=request.headers.get("If-Match"),
+            )
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(card_token, flash="CLUE_INJECTED")
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={"ETag": etag},
+            )
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+        except ValueError as exc:
+            if _prefers_browser_html_redirect(request):
+                return _card_prg_redirect(
+                    card_token, err_code="VALIDATION_ERROR", err_msg=str(exc)
+                )
+            return JSONResponse(
+                status_code=422,
+                content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
+            )
+
+    @router.post("/mail/triage/{card_token}/resolve")
+    async def post_resolve_mobile_thread(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result = await svc.resolve_mobile_thread(claims)
+            if _prefers_browser_html_redirect(request):
+                nxt = str(payload.get("next_card_url") or "").strip() or None
+                return _card_prg_redirect(
+                    card_token,
+                    flash="THREAD_RESOLVED",
+                    target_url=nxt,
+                )
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.get("/mail/triage/{card_token}/attachment/{vault_file_id}")
+    async def get_mobile_attachment_preview(
+        card_token: str,
+        vault_file_id: str,
+    ) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            raw_bytes, media_type, _ = await svc.get_mobile_attachment_preview(
+                claims, vault_file_id
+            )
+            return Response(
+                content=raw_bytes,
+                media_type=media_type,
+                headers={"Cache-Control": "private, no-store"},
+            )
+        except MailOrganizerError as exc:
             return _error_json_response(exc)
+        except KeyError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={"error_code": "ATTACHMENT_NOT_FOUND", "message": str(exc)},
+            )
 
     return router
 
@@ -2613,6 +4898,7 @@ __all__ = [
     "build_mail_organizer_templates",
     "CARD_JWT_PURPOSE",
     "DEFAULT_CARD_TOKEN_TTL_SECONDS",
+    "LIVE_QUEUE_HEAD_SENTINEL",
     "UndoSendWindowSeconds",
     "StaleCardVersionError",
     "VerifiedCardTokenClaims",
@@ -2624,5 +4910,7 @@ __all__ = [
     "generate_card_magic_token",
     "verify_card_magic_token",
     "build_mobile_card_url",
+    "build_whatsapp_chat_deep_link",
+    "build_whatsapp_refresh_deep_link",
     "create_mobile_card_router",
 ]

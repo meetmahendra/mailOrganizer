@@ -391,8 +391,12 @@ async def compose_voice_gist_draft(
         RelationshipTier.UNSCREENED,
     }
     redaction_rule = (
-        "\nExternalRecipientPolicy: State verified facts directly as our team's position; "
-        "NEVER cite internal staff names, internal WhatsApp messages, or internal voice calls."
+        "\nExternalRecipientPolicy: NEVER disclose internal-only colleague names or internal back-channel "
+        "chats with third-party staff. HOWEVER, direct calls, meetings, or chats where the recipient "
+        f"({clean_rcpt_name or 'the recipient'}) personally participated ARE shared 1:1 history: preserve "
+        "exact speaker roles and who owes what — if the recipient reported a schedule slip/delay or promised "
+        "to send a revised schedule, timesheet, or deliverable on that call, write a concise follow-up asking "
+        "THEM to share the promised items rather than claiming the delay or follow-up obligation as our own."
         if is_external_cohort
         else ""
     )

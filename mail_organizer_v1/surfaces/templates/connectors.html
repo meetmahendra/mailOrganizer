@@ -122,6 +122,26 @@
   </header>
 
   <main id="mo2-connector-hub" data-tenant-id="{{ tenant_id }}" data-csrf-token="{{ csrf_token }}">
+    <section class="card" aria-label="{{ t('apps.mail_organizer.connectors.core_google_heading') }}" data-ui-guard="core-google-auth">
+      <h2>{{ t('apps.mail_organizer.connectors.core_google_heading') }}</h2>
+      <p>{{ t('apps.mail_organizer.connectors.core_google_subtitle') }}</p>
+      <p>
+        {% if core_google_auth and core_google_auth.linked %}
+          <span class="badge">{{ t('apps.mail_organizer.connectors.core_google_linked') }}</span>
+          {% if core_google_auth.google_email %}
+            <code>{{ core_google_auth.google_email }}</code>
+          {% endif %}
+        {% elif core_google_auth and core_google_auth.needs_reauth %}
+          <span class="badge">{{ t('apps.mail_organizer.connectors.core_google_reauth') }}</span>
+        {% else %}
+          <span class="badge">{{ t('apps.mail_organizer.connectors.core_google_unlinked') }}</span>
+        {% endif %}
+        {% if core_google_auth and core_google_auth.magic_link_url %}
+          <a href="{{ core_google_auth.magic_link_url }}">{{ t('apps.mail_organizer.connectors.core_google_magic_link_btn') }}</a>
+        {% endif %}
+      </p>
+    </section>
+
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.connectors_overview') }}" data-ui-guard="connector-hub-overview">
       <div class="banner--warn" role="note">
         <p>{{ t('apps.mail_organizer.connectors.cloud_drive_acl_notice') }}</p>

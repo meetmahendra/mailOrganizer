@@ -44,6 +44,7 @@ import zipfile
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 import jwt
+from sqlalchemy import select
 
 from core_platform.app.auth.jwt_utils import verify_jwt_token
 from core_platform.app.common.phone_validator import normalize_phone_number
@@ -80,6 +81,7 @@ from mail_organizer_v1.contracts.enums import (
     DpdpConsentMode,
     DraftDispatchMode,
     DraftMode,
+    DraftStatus,
     EpistemicStatus,
     EventDirection,
     FactVolatility,
@@ -88,8 +90,12 @@ from mail_organizer_v1.contracts.enums import (
     PriorityLane,
     QueueJobKind,
     QueueJobStatus,
+    RelationshipTier,
     StaffChaseStatus,
     ThreadWorkflowState,
+    UiZone,
+    UrgencyTier,
+    VocalEpisodeKind,
 )
 from mail_organizer_v1.contracts.envelopes import (
     ClaimedQueueJob,
@@ -109,12 +115,21 @@ from mail_organizer_v1.contracts.privacy import (
     ConsentProofEnvelope,
     enforce_dpdp_consent,
 )
-from mail_organizer_v1.domain.pacing_and_breaker import QueuedNotificationCandidate
+from mail_organizer_v1.domain.pacing_and_breaker import (
+    DeliveryDisposition,
+    QueuedNotificationCandidate,
+    evaluate_notification_pacing,
+    rank_action_queue_candidates,
+)
 from mail_organizer_v1.normalizers.spoken_normalizer import strip_self_corrections
 from mail_organizer_v1.platform_ext.media_and_embedding_bridge import zero_ram_audio_buffer
-from mail_organizer_v1.platform_ext.vault_pool import format_utc_iso
+from mail_organizer_v1.platform_ext.meeting_ingress import (
+    normalize_meeting_webhook_payload,
+)
+from mail_organizer_v1.platform_ext.vault_pool import format_utc_iso, parse_utc_iso
 from mail_organizer_v1.platform_ext.wa_coex_ingress import (
     parse_wa_coex_events,
+    upgrade_whatsapp_outbound_with_cta_url,
     verify_meta_hub_signature,
 )
 from mail_organizer_v1.storage.repositories import (
@@ -122,24 +137,154 @@ from mail_organizer_v1.storage.repositories import (
     SemanticAtomAndFactRepo,
     ThreadAndEventRepo,
     VaultProfileAndConsentRepo,
+    canonicalize_handle,
 )
 from mail_organizer_v1.storage.vault_models import (
     ConsentAuditModel,
     InteractionEventModel,
+    StagedDraftModel,
+    UserProfileModel,
 )
 from mail_organizer_v1.surfaces.mobile_card_routes import (
+    LIVE_QUEUE_HEAD_SENTINEL,
     MobileCardSurfaceService,
     StaleCardVersionError,
     VerifiedCardTokenClaims,
     has_promised_attachment_cue,
+    resolve_card_token_or_short_ticket,
+)
+from mail_organizer_v1.surfaces.vocal_brief_surface import (
+    VocalBriefSurfaceService,
+    build_vocal_brief_url,
+    resolve_vocal_token_or_short_ticket,
 )
 
 WA_EXPORT_JWT_PURPOSE: Final[str] = "mo2_wa_export"
 MAX_WEBHOOK_INGRESS_MS: Final[float] = 100.0
 
 _WA_BUTTON_ID_RE: Final[re.Pattern[str]] = re.compile(
-    r"^mo2_btn:(?P<action>approve|edit|defer|undo):(?P<thread_id>[^:]+):(?P<draft_id>[^:]+):v(?P<version>\d+)$"
+    r"^mo2_btn:(?P<action>approve|edit|defer|undo|vocal|desktop|queue):(?P<thread_id>[^:]+):(?P<draft_id>[^:]+):v(?P<version>\d+)$"
 )
+_IN_SCOPE_OWNER_WA_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:mail|emails?|inbox|triage|digest|queue|resq|brief(?:ing)?|vocal|voice|"
+    r"approve|drafts?|reply|chase|commitments?|swept|sweep|urgent|status|hi|hello|"
+    r"hey|start|help|menu|undo|defer|desktop|cards?|deck|pending|actions?|decisions?)\b",
+    re.IGNORECASE,
+)
+_OFF_TOPIC_OWNER_WA_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:write\s+(?:me\s+)?a?\s*(?:poem|haiku|story|song|essay)|"
+    r"tell\s+(?:me\s+)?a?\s*joke|recipe\s+for|how\s+to\s+(?:cook|bake)|"
+    r"weather\s+in|forecast\s+(?:in|for)|who\s+won\s+the|horoscope|astrology|"
+    r"solve\s+this\s+math|write\s+(?:python|javascript|java|c\+\+)\s+code|"
+    r"play\s+a\s+game|trivia\s+question|capital\s+of|explain\s+quantum)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_off_topic_owner_prompt(text_body: str) -> bool:
+    """Layer-0 Meta 2026 General-Purpose Chatbot ban guard (`0` generative LLM calls)."""
+    cleaned = (text_body or "").strip()
+    if not cleaned:
+        return False
+    if _IN_SCOPE_OWNER_WA_RE.search(cleaned) is not None:
+        return False
+    return _OFF_TOPIC_OWNER_WA_RE.search(cleaned) is not None
+
+
+def _format_wa_urgency_badge(tier: UrgencyTier) -> str:
+    """Return executive human-readable urgency tag (never raw internal enum strings)."""
+    if tier == UrgencyTier.CRITICAL_CUTOFF:
+        return "🔴 Urgent Cutoff"
+    if tier == UrgencyTier.HIGH:
+        return "🟠 High"
+    if tier == UrgencyTier.NORMAL:
+        return "🔵 Normal"
+    return "⚪ Low"
+
+
+def _evaluate_wa_draft_hold_reasons(
+    state: Mapping[str, Any],
+    card_vm: Any,
+    draft: Any,
+) -> list[str]:
+    """Return non-empty hold reasons whenever 1-tap WhatsApp `[Approve]` must be blocked."""
+    reasons: list[str] = []
+    if state.get("has_amount_mismatch_hold"):
+        reasons.append("AMOUNT_MISMATCH_HOLD")
+    if state.get("missing_promised_attachment") or (
+        draft is not None
+        and has_promised_attachment_cue(draft.body_text)
+        and len(draft.attached_vault_ids) == 0
+    ):
+        if "MISSING_PROMISED_ATTACHMENT" not in reasons:
+            reasons.append("MISSING_PROMISED_ATTACHMENT")
+    if card_vm.is_bcc_recipient:
+        reasons.append("BCC_LOCK")
+    if card_vm.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS:
+        reasons.append("DEEP_SYNTHESIS_PENDING")
+    if draft is None:
+        reasons.append("SYNTHESIS_OR_DECISION_NEEDED")
+    else:
+        if draft.status == DraftStatus.DRAFT_GENERATION_FAILED:
+            reasons.append("DRAFT_GENERATION_FAILED")
+        elif draft.status != DraftStatus.STAGED:
+            reasons.append(f"DRAFT_STATUS_{draft.status.value}")
+        if not draft.body_text.strip():
+            reasons.append("EMPTY_DRAFT_BODY")
+        if draft.unshared_cloud_link_warning:
+            reasons.append("UNSHARED_CLOUD_LINK")
+        if draft.mixed_domain_warning:
+            reasons.append("MIXED_DOMAIN_HOLD")
+        if draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS:
+            reasons.append("OWNER_WORDS_REQUIRED")
+    if card_vm.complexity_mode != ComplexityMode.MOBILE_1TAP_SAFE:
+        reasons.append(card_vm.complexity_mode.value)
+    if not reasons and not getattr(card_vm, "allow_one_tap_approve", True):
+        reasons.append("INTERACTIVE_REVIEW_REQUIRED")
+    return reasons
+def _humanize_wa_hold_reasons(reasons: Sequence[str]) -> str:
+    """Translate internal safety-hold tags into executive plain-English explanations."""
+    labels: dict[str, str] = {
+        "AMOUNT_MISMATCH_HOLD": "Amount mismatch needs visual verification",
+        "MISSING_PROMISED_ATTACHMENT": "Attachment mentioned in draft needs selection",
+        "BCC_LOCK": "Confidential BCC lock active",
+        "DEEP_SYNTHESIS_PENDING": "Cross-channel synthesis ready on open",
+        "SYNTHESIS_OR_DECISION_NEEDED": "Owner decision needed",
+        "DRAFT_GENERATION_FAILED": "Interactive draft selection needed",
+        "EMPTY_DRAFT_BODY": "Reply direction needed",
+        "UNSHARED_CLOUD_LINK": "Cloud link permission review needed",
+        "MIXED_DOMAIN_HOLD": "External recipient domain check needed",
+        "OWNER_WORDS_REQUIRED": "Personal note in your own words recommended",
+        "INTERACTIVE_REVIEW_REQUIRED": "Review options in ResQ Deck",
+        "VISUAL_CROP_REVIEW_REQUIRED": "Document visual review required",
+        "HIGH_DELTA_ROLLUP": "Multiple baseline vs. revised changes",
+        "LAPTOP_HANDOFF_REQUIRED": "Complex table handoff recommended",
+    }
+    mapped: list[str] = []
+    for r in reasons:
+        human = labels.get(r)
+        if human is None:
+            if r.startswith("DRAFT_STATUS_"):
+                human = "Draft status updated"
+            else:
+                human = r.replace("_", " ").capitalize()
+        if human not in mapped:
+            mapped.append(human)
+    return "; ".join(mapped[:2]) if mapped else "Review in ResQ Deck"
+
+
+def _build_cta_button_spec(display_text: str, url: str) -> list[dict[str, str]]:
+    clean_title = (display_text or "Open ResQ Deck").strip()[:20] or "Open ResQ Deck"
+    return [
+        {
+            "type": "cta_url",
+            "title": clean_title,
+            "display_text": clean_title,
+            "url": url.strip(),
+        }
+    ]
+
+
 _AMOUNT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:₹|INR|Rs\.?|USD|\$)?\s*(?P<num>\d[\d,]*(?:\.\d+)?)",
     re.IGNORECASE,
@@ -341,6 +486,7 @@ class WhatsAppSurfaceService:
         self,
         *,
         card_service: MobileCardSurfaceService | None = None,
+        vocal_service: VocalBriefSurfaceService | None = None,
         inbound_queue: DurableInboundQueuePort | None = None,
         whatsapp_adapter: WhatsAppAdapter | None = None,
         audio_port: EphemeralAudioPort | None = None,
@@ -350,14 +496,17 @@ class WhatsAppSurfaceService:
         transcript_webhook_secret: str = "mo2_transcript_hmac_secret",
         jwt_secret: str | None = None,
         base_url: str = "https://resq.mailorganizer.local",
+        cta_url_webview_mode: bool = False,
         clock: ClockPort | None = None,
     ) -> None:
+        upgrade_whatsapp_outbound_with_cta_url()
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
         self._card_service = (
             card_service
             if card_service is not None
             else MobileCardSurfaceService(clock=self._clock, jwt_secret=jwt_secret)
         )
+        self._vocal_service = vocal_service
         self._inbound_queue: DurableInboundQueuePort = (
             inbound_queue if inbound_queue is not None else InMemoryDurableInboundQueue()
         )
@@ -387,7 +536,41 @@ class WhatsAppSurfaceService:
         self._transcript_webhook_secret = transcript_webhook_secret
         self._jwt_secret = jwt_secret
         self._base_url = base_url.rstrip("/")
+        self._cta_url_webview_mode = bool(cta_url_webview_mode)
         self.outbound_wa_log: list[dict[str, Any]] = []
+        self._notified_watermarks: dict[tuple[str, int, str], str] = {}
+
+    @staticmethod
+    def _is_loopback_base_url(url: str) -> bool:
+        low = (url or "").strip().lower()
+        return any(host in low for host in ("localhost", "127.0.0.1", "0.0.0.0", "testserver"))
+
+    def resolve_effective_base_url(self, base_url_override: str | None = None) -> str:
+        """Resolve externally reachable HTTPS base URL (`ngrok` / reverse-proxy / explicit config)."""
+        if base_url_override and base_url_override.strip():
+            clean_override = base_url_override.strip().rstrip("/")
+            if not self._is_loopback_base_url(clean_override):
+                return clean_override
+
+        if (
+            self._base_url
+            and not self._is_loopback_base_url(self._base_url)
+            and self._base_url != "https://resq.mailorganizer.local"
+        ):
+            return self._base_url
+
+        try:
+            from core_platform.app.ingress.whatsapp_router import resolve_public_base_url
+
+            discovered = str(resolve_public_base_url(base_url_override) or "")
+            if discovered and not self._is_loopback_base_url(discovered):
+                return discovered.strip().rstrip("/")
+        except Exception:
+            pass
+
+        if base_url_override and base_url_override.strip():
+            return base_url_override.strip().rstrip("/")
+        return self._base_url
 
     @property
     def card_service(self) -> MobileCardSurfaceService:
@@ -400,6 +583,74 @@ class WhatsAppSurfaceService:
     @property
     def clock(self) -> ClockPort:
         return self._clock
+
+    def _build_vocal_url(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        eff_base_url: str,
+        episode_kind: VocalEpisodeKind = VocalEpisodeKind.MORNING_COMMUTE_3M,
+    ) -> str:
+        if self._vocal_service is not None:
+            return self._vocal_service.build_vocal_url(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                episode_kind=episode_kind,
+                base_url=eff_base_url,
+                short_ticket=True,
+            )
+        return build_vocal_brief_url(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            episode_kind=episode_kind,
+            now_utc=self._clock.now_utc(),
+            base_url=eff_base_url,
+            secret_key=self._jwt_secret,
+            short_ticket=True,
+        )
+
+    async def _count_auto_swept_threads(self, *, tenant_id: str, user_id: int) -> int:
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        async with self._card_service.open_vault_session(
+            tenant_id, user_id, write=False
+        ) as session:
+            thr_repo = ThreadAndEventRepo(
+                session, self._card_service._cipher, keys, clock=self._clock
+            )
+            return len(thr_repo.list_threads_by_zone(UiZone.AUTO_SWEPT))
+
+    @staticmethod
+    def _format_top3_digest_body(
+        *,
+        top_items: Sequence[QueuedNotificationCandidate],
+        total_count: int,
+        swept_count: int,
+        resq_url: str,
+        include_inline_url: bool = True,
+    ) -> str:
+        bullets: list[str] = []
+        for idx, item in enumerate(top_items[:3]):
+            badge = _format_wa_urgency_badge(item.urgency_tier)
+            sender = (item.sender_display_name or "").strip()
+            subj = (item.subject or item.thread_id).strip()
+            if sender and sender.lower() not in {"counterparty", "counterparty@example.com"}:
+                bullets.append(f"{idx + 1}. {badge} — {sender}: {subj}")
+            else:
+                bullets.append(f"{idx + 1}. {badge} — {subj}")
+
+        lines: list[str] = [
+            f"📋 Priority Triage (Top {len(bullets)} of {total_count}):",
+            *bullets,
+        ]
+        remaining = max(0, total_count - len(bullets))
+        if remaining > 0:
+            lines.append(f"➕ +{remaining} more in ResQ Deck")
+        if swept_count > 0:
+            lines.append(f"🧹 Daily Sweep: {swept_count} bulk/newsletters auto-swept")
+        if include_inline_url:
+            lines.append(f"Launch ResQ Deck: {resq_url}")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------------
     # 1. Outbound WhatsApp Critical Card & `HIGH_DELTA_ROLLUP` Digest Builders
@@ -414,10 +665,12 @@ class WhatsAppSurfaceService:
         thread_id: str,
         last_inbound_utc: datetime | None,
         template_name: str = DEFAULT_WA_UTILITY_TEMPLATE,
+        base_url_override: str | None = None,
     ) -> dict[str, Any]:
         """Send a single critical 3-button interactive WA card (or redirect/template when required)."""
         now_utc = self._clock.now_utc()
         norm_phone = normalize_phone_number(owner_phone_e164)
+        eff_base_url = self.resolve_effective_base_url(base_url_override)
         claims = VerifiedCardTokenClaims(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -433,52 +686,54 @@ class WhatsAppSurfaceService:
             tenant_id=tenant_id,
             user_id=user_id,
             thread_id=thread_id,
-            base_url=self._base_url,
+            base_url=eff_base_url,
         )
 
-        has_safety_hold = bool(
-            state["has_amount_mismatch_hold"]
-            or state["missing_promised_attachment"]
-            or card_vm.is_bcc_recipient
-            or card_vm.complexity_mode != ComplexityMode.MOBILE_1TAP_SAFE
-            or draft is None
-            or draft.unshared_cloud_link_warning
-            or draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS
-        )
+        hold_reasons = _evaluate_wa_draft_hold_reasons(state, card_vm, draft)
+        has_safety_hold = bool(hold_reasons)
 
         within_24h = is_within_24h_service_window(last_inbound_utc, now_utc)
         draft_id = draft.draft_id if draft is not None else "none"
         draft_ver = draft.draft_version if draft is not None else 0
+        urg_badge = _format_wa_urgency_badge(card_vm.urgency_tier)
 
         if has_safety_hold:
-            hold_reasons: list[str] = []
-            if state["has_amount_mismatch_hold"]:
-                hold_reasons.append("AMOUNT_MISMATCH_HOLD")
-            if state["missing_promised_attachment"]:
-                hold_reasons.append("MISSING_PROMISED_ATTACHMENT")
-            if card_vm.is_bcc_recipient:
-                hold_reasons.append("BCC_LOCK")
-            if draft is not None and draft.unshared_cloud_link_warning:
-                hold_reasons.append("UNSHARED_CLOUD_LINK")
-            if draft is not None and draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS:
-                hold_reasons.append("OWNER_WORDS_REQUIRED")
-            if card_vm.complexity_mode != ComplexityMode.MOBILE_1TAP_SAFE:
-                hold_reasons.append(card_vm.complexity_mode.value)
-
-            body_text = (
-                f"[{card_vm.urgency_tier.value}] {state['subject']}\n"
-                f"Safety Hold ({', '.join(hold_reasons)}): Interactive visual review required.\n"
-                f"Open ResQ Card: {resq_url}"
-            )
-            msg_id = await self._wa_adapter.send_session_or_template_msg(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                recipient_phone_e164=norm_phone,
-                body_text=body_text,
-                last_inbound_utc=last_inbound_utc,
-                now_utc=now_utc,
-                template_name=template_name,
-            )
+            human_hold = _humanize_wa_hold_reasons(hold_reasons)
+            summary_snip = str(state.get("clean_card_summary") or "").strip()[:260]
+            if self._cta_url_webview_mode:
+                cta_hold_body = (
+                    f"{urg_badge} • {state['subject']}\n"
+                    f"{summary_snip + chr(10) if summary_snip else ''}"
+                    f"Decision needed: {human_hold}."
+                )
+                msg_id = await self._wa_adapter.send_cta_url_card(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=norm_phone,
+                    prompt_text=cta_hold_body,
+                    display_text="Open ResQ Deck",
+                    url=resq_url,
+                    header_text="ResQ Decision Needed",
+                    footer_text="Opens inside WhatsApp",
+                    last_inbound_utc=last_inbound_utc,
+                    now_utc=now_utc,
+                    template_name=template_name,
+                )
+            else:
+                body_text = (
+                    f"{urg_badge} • {state['subject']}\n"
+                    f"Review Required ({', '.join(hold_reasons)}).\n"
+                    f"Launch ResQ Deck: {resq_url}"
+                )
+                msg_id = await self._wa_adapter.send_session_or_template_msg(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=norm_phone,
+                    body_text=body_text,
+                    last_inbound_utc=last_inbound_utc,
+                    now_utc=now_utc,
+                    template_name=template_name,
+                )
             entry = {
                 "kind": "SAFETY_HOLD_RESQ_REDIRECT",
                 "thread_id": thread_id,
@@ -486,6 +741,7 @@ class WhatsAppSurfaceService:
                 "within_24h_session": within_24h,
                 "hold_reasons": hold_reasons,
                 "resq_url": resq_url,
+                "cta_url_webview": self._cta_url_webview_mode,
                 "wa_msg_id": msg_id,
                 "etag": state["etag"],
             }
@@ -493,16 +749,52 @@ class WhatsAppSurfaceService:
             return entry
 
         assert draft is not None
+        if self._cta_url_webview_mode:
+            cta_clean_body = (
+                f"{urg_badge} • {state['subject']} (v{draft_ver})\n"
+                f"To: {', '.join(draft.to_handles)}\n"
+                f"Draft: {draft.body_text[:420]}"
+            )
+            msg_id = await self._wa_adapter.send_cta_url_card(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=norm_phone,
+                prompt_text=cta_clean_body,
+                display_text="Review & Send",
+                url=resq_url,
+                header_text="ResQ Priority Decision",
+                footer_text=f"Opens inside WhatsApp • v{draft_ver}",
+                last_inbound_utc=last_inbound_utc,
+                now_utc=now_utc,
+                template_name=template_name,
+            )
+            entry = {
+                "kind": "INTERACTIVE_3BTN_CARD" if within_24h else "UTILITY_TEMPLATE_CARD",
+                "modality": "CTA_URL_WEBVIEW_CARD" if within_24h else "UTILITY_TEMPLATE_CARD",
+                "thread_id": thread_id,
+                "draft_id": draft_id,
+                "draft_version": draft_ver,
+                "recipient_phone_e164": norm_phone,
+                "within_24h_session": within_24h,
+                "cta_url_webview": True,
+                "buttons": _build_cta_button_spec("Review & Send", resq_url),
+                "resq_url": resq_url,
+                "wa_msg_id": msg_id,
+                "etag": state["etag"],
+            }
+            self.outbound_wa_log.append(entry)
+            return entry
+
         buttons = [
             (f"mo2_btn:approve:{thread_id}:{draft_id}:v{draft_ver}", "Approve"),
             (f"mo2_btn:edit:{thread_id}:{draft_id}:v{draft_ver}", "Edit / Voice"),
-            (f"mo2_btn:defer:{thread_id}:{draft_id}:v{draft_ver}", "Defer / ResQ Link"),
+            (f"mo2_btn:desktop:{thread_id}:{draft_id}:v{draft_ver}", "Stage for Desktop"),
         ]
         prompt_text = (
-            f"[{card_vm.urgency_tier.value}] {state['subject']} (v{draft_ver})\n"
+            f"{urg_badge} • {state['subject']} (v{draft_ver})\n"
             f"To: {', '.join(draft.to_handles)}\n"
             f"Draft: {draft.body_text[:400]}\n"
-            f"ResQ: {resq_url}"
+            f"ResQ Deck: {resq_url}"
         )
         msg_id = await self._wa_adapter.send_disambiguation_buttons(
             tenant_id=tenant_id,
@@ -540,50 +832,72 @@ class WhatsAppSurfaceService:
         candidates: Sequence[QueuedNotificationCandidate],
         last_inbound_utc: datetime | None,
         template_name: str = DEFAULT_WA_UTILITY_TEMPLATE,
+        base_url_override: str | None = None,
     ) -> dict[str, Any]:
         """Send a consolidated `HIGH_DELTA_ROLLUP` digest card instead of N individual WA bursts."""
         now_utc = self._clock.now_utc()
         norm_phone = normalize_phone_number(owner_phone_e164)
         within_24h = is_within_24h_service_window(last_inbound_utc, now_utc)
+        eff_base_url = self.resolve_effective_base_url(base_url_override)
 
         top_items = list(candidates[:3])
-        lead_thread_id = top_items[0].thread_id if top_items else "digest"
+        lead_thread_id = (
+            LIVE_QUEUE_HEAD_SENTINEL
+            if self._cta_url_webview_mode
+            else (top_items[0].thread_id if top_items else "digest")
+        )
         resq_url = self._card_service.build_card_url(
             tenant_id=tenant_id,
             user_id=user_id,
             thread_id=lead_thread_id,
-            base_url=self._base_url,
+            base_url=eff_base_url,
         )
-
-        bullet_lines = [
-            f"• [{item.urgency_tier.value}] {item.subject or item.thread_id}"
-            for item in top_items
-        ]
-        summary_body = (
-            f"HIGH_DELTA_ROLLUP Digest: {len(candidates)} priority items coalesced.\n"
-            + "\n".join(bullet_lines)
-            + f"\nReview Queue: {resq_url}"
+        swept_count = await self._count_auto_swept_threads(
+            tenant_id=tenant_id, user_id=user_id
         )
-        buttons = [
-            (f"mo2_btn:defer:{lead_thread_id}:rollup:v0", "Open ResQ Queue"),
-            (f"mo2_btn:edit:{lead_thread_id}:rollup:v0", "Vocal Brief"),
-        ]
-        msg_id = await self._wa_adapter.send_disambiguation_buttons(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            recipient_phone_e164=norm_phone,
-            prompt_text=summary_body,
-            options=buttons,
-            header_text=f"{len(candidates)} Action Items Coalesced",
-            last_inbound_utc=last_inbound_utc,
-            now_utc=now_utc,
-            template_name=template_name,
+        summary_body = self._format_top3_digest_body(
+            top_items=top_items,
+            total_count=len(candidates),
+            swept_count=swept_count,
+            resq_url=resq_url,
+            include_inline_url=not self._cta_url_webview_mode,
         )
+        if self._cta_url_webview_mode:
+            msg_id = await self._wa_adapter.send_cta_url_card(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=norm_phone,
+                prompt_text=summary_body,
+                display_text="Open ResQ Deck",
+                url=resq_url,
+                header_text=f"Top {len(top_items)} of {len(candidates)} Decisions",
+                footer_text="Opens inside WhatsApp",
+                last_inbound_utc=last_inbound_utc,
+                now_utc=now_utc,
+                template_name=template_name,
+            )
+        else:
+            buttons = [
+                (f"mo2_btn:queue:{lead_thread_id}:rollup:v0", "Launch ResQ Deck"),
+                (f"mo2_btn:vocal:{lead_thread_id}:rollup:v0", "Vocal Brief"),
+            ]
+            msg_id = await self._wa_adapter.send_disambiguation_buttons(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=norm_phone,
+                prompt_text=summary_body,
+                options=buttons,
+                header_text=f"Top {len(top_items)} of {len(candidates)} Decisions",
+                last_inbound_utc=last_inbound_utc,
+                now_utc=now_utc,
+                template_name=template_name,
+            )
         entry = {
             "kind": "HIGH_DELTA_ROLLUP_DIGEST",
             "coalesced_count": len(candidates),
             "preview_thread_ids": [c.thread_id for c in top_items],
             "within_24h_session": within_24h,
+            "cta_url_webview": self._cta_url_webview_mode,
             "resq_url": resq_url,
             "wa_msg_id": msg_id,
         }
@@ -602,6 +916,7 @@ class WhatsAppSurfaceService:
         owner_phone_e164: str,
         button_id: str,
         last_inbound_utc: datetime | None = None,
+        base_url_override: str | None = None,
     ) -> dict[str, Any]:
         """Handle inbound WA button tap (`approve`, `edit`, `defer`, `undo`) with `ETag` & safety checks."""
         match = _WA_BUTTON_ID_RE.match(button_id.strip())
@@ -614,6 +929,7 @@ class WhatsAppSurfaceService:
         tapped_version = int(match.group("version"))
         now_utc = self._clock.now_utc()
         eff_inbound_utc = last_inbound_utc or now_utc
+        eff_base_url = self.resolve_effective_base_url(base_url_override)
 
         claims = VerifiedCardTokenClaims(
             tenant_id=tenant_id,
@@ -627,18 +943,70 @@ class WhatsAppSurfaceService:
             tenant_id=tenant_id,
             user_id=user_id,
             thread_id=thread_id,
-            base_url=self._base_url,
+            base_url=eff_base_url,
         )
 
-        if action in {"edit", "defer"}:
+        if action == "vocal" or (action == "edit" and draft_id == "rollup"):
+            vocal_url = self._build_vocal_url(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                eff_base_url=eff_base_url,
+            )
+            msg_id = await self._wa_adapter.send_session_or_template_msg(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=owner_phone_e164,
+                body_text=f"🎧 Launch Hands-Free Elvis Vocal Briefing:\n{vocal_url}",
+                last_inbound_utc=eff_inbound_utc,
+                now_utc=now_utc,
+            )
+            out = {
+                "outcome": "VOCAL_BRIEF_LINK_SENT",
+                "action": "vocal",
+                "thread_id": thread_id,
+                "vocal_url": vocal_url,
+                "resq_url": resq_url,
+                "wa_msg_id": msg_id,
+            }
+            self.outbound_wa_log.append(out)
+            return out
+
+        if action == "desktop":
+            staged_slot = await self._card_service.stage_thread_for_desktop(claims)
+            slot_iso = staged_slot["desktop_staged_slot_utc"]
             msg_id = await self._wa_adapter.send_session_or_template_msg(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 recipient_phone_e164=owner_phone_e164,
                 body_text=(
-                    "Reply with a voice note to dictate an updated draft, or open the ResQ card: "
-                    f"{resq_url}"
+                    f"🖥 Staged for Desktop Workspace ({slot_iso}).\n"
+                    f"Open anytime in ResQ Deck: {resq_url}"
                 ),
+                last_inbound_utc=eff_inbound_utc,
+                now_utc=now_utc,
+            )
+            out = {
+                "outcome": "DESKTOP_SLOT_STAGED",
+                "action": action,
+                "thread_id": thread_id,
+                "desktop_staged_slot_utc": slot_iso,
+                "resq_url": resq_url,
+                "wa_msg_id": msg_id,
+            }
+            self.outbound_wa_log.append(out)
+            return out
+
+        if action in {"edit", "defer", "queue"}:
+            body_msg = (
+                f"🗂 Launch ResQ Decision Deck (multi-card queue + live HTML5 voice dictation):\n{resq_url}"
+                if action == "queue" or draft_id == "rollup"
+                else f"🎙 Open ResQ Card to dictate or edit by voice directly on the page:\n{resq_url}"
+            )
+            msg_id = await self._wa_adapter.send_session_or_template_msg(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=owner_phone_e164,
+                body_text=body_msg,
                 last_inbound_utc=eff_inbound_utc,
                 now_utc=now_utc,
             )
@@ -706,16 +1074,7 @@ class WhatsAppSurfaceService:
             }
 
         # Safety hold check: redirect to HTML5 ResQ card if interactive confirmation required!
-        has_hold = bool(
-            state["has_amount_mismatch_hold"]
-            or state["missing_promised_attachment"]
-            or card_vm.is_bcc_recipient
-            or card_vm.complexity_mode != ComplexityMode.MOBILE_1TAP_SAFE
-            or current_draft.unshared_cloud_link_warning
-            or current_draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS
-            or has_promised_attachment_cue(current_draft.body_text)
-            and len(current_draft.attached_vault_ids) == 0
-        )
+        has_hold = bool(_evaluate_wa_draft_hold_reasons(state, card_vm, current_draft))
         if has_hold:
             redirect_card = await self.send_wa_critical_card(
                 tenant_id=tenant_id,
@@ -731,12 +1090,47 @@ class WhatsAppSurfaceService:
                 "redirect_card": redirect_card,
             }
 
-        approval, etag = await self._card_service.approve_draft(
-            claims,
-            draft_id=current_draft.draft_id,
-            expected_draft_version=current_draft.draft_version,
-            dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
-        )
+        try:
+            approval, etag = await self._card_service.approve_draft(
+                claims,
+                draft_id=current_draft.draft_id,
+                expected_draft_version=current_draft.draft_version,
+                dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+            )
+        except StaleCardVersionError:
+            refreshed = await self.send_wa_critical_card(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                owner_phone_e164=owner_phone_e164,
+                thread_id=thread_id,
+                last_inbound_utc=eff_inbound_utc,
+                base_url_override=eff_base_url,
+            )
+            return {
+                "outcome": "STALE_CARD_REFRESHED",
+                "reason": "CONCURRENT_VERSION_CONFLICT",
+                "thread_id": thread_id,
+                "refreshed_card": refreshed,
+            }
+        except MailOrganizerError as hold_err:
+            await self._wa_adapter.send_session_or_template_msg(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=owner_phone_e164,
+                body_text=(
+                    f"Safety Hold ({type(hold_err).__name__}): Review required before sending.\n"
+                    f"Open ResQ Card: {resq_url}"
+                ),
+                last_inbound_utc=eff_inbound_utc,
+                now_utc=now_utc,
+            )
+            return {
+                "outcome": "REDIRECTED_TO_RESQ_LINK",
+                "hold_error": type(hold_err).__name__,
+                "thread_id": thread_id,
+                "resq_url": resq_url,
+            }
+
         new_ver = int(approval["draft"]["draft_version"])
         undo_buttons = [
             (f"mo2_btn:undo:{thread_id}:{current_draft.draft_id}:v{new_ver}", "Undo Send"),
@@ -757,6 +1151,815 @@ class WhatsAppSurfaceService:
             "new_draft_version": new_ver,
             "etag": etag,
             "approval": approval,
+        }
+
+    # ------------------------------------------------------------------------
+    # 2b. Hybrid Real-Phone Owner Relay Bridge & Proactive `PROC-U01` Digest Push
+    # ------------------------------------------------------------------------
+
+    async def record_owner_wa_activity(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        owner_phone_e164: str,
+    ) -> datetime:
+        """Anchor `owner_phone_e164` in `self_aliases` and record `last_wa_inbound_utc`."""
+        now_utc = self._clock.now_utc()
+        norm_phone = normalize_phone_number(owner_phone_e164)
+        canon_phone = canonicalize_handle(norm_phone)
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        async with self._card_service.open_vault_session(
+            tenant_id, user_id, write=True
+        ) as session:
+            prof_repo = VaultProfileAndConsentRepo(
+                session, self._card_service._cipher, keys, clock=self._clock
+            )
+            prof = prof_repo.get_user_profile(user_id)
+            if prof is None:
+                prof_repo.upsert_user_profile(
+                    current_title="Account Owner",
+                    self_aliases=(canon_phone,),
+                    owned_domains=(),
+                    user_id=user_id,
+                )
+            elif canon_phone not in {canonicalize_handle(a) for a in prof.self_aliases}:
+                prof_repo.upsert_user_profile(
+                    current_title=prof.current_title,
+                    self_aliases=(*prof.self_aliases, canon_phone),
+                    owned_domains=prof.owned_domains,
+                    cohort_style_priors=prof.cohort_style_priors,
+                    is_solo_operator=prof.is_solo_operator,
+                    initial_history_id=prof.initial_history_id,
+                    last_history_id=prof.last_history_id,
+                    bootstrap_completed_utc=prof.bootstrap_completed_utc,
+                    day0_confirmed_utc=prof.day0_confirmed_utc,
+                    user_id=user_id,
+                )
+            row = session.get(UserProfileModel, user_id)
+            if row is not None:
+                row.last_wa_inbound_utc = format_utc_iso(now_utc)
+        return now_utc
+
+    async def _collect_action_queue_candidates(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+    ) -> tuple[list[tuple[QueuedNotificationCandidate, str]], datetime | None]:
+        """Return `([(candidate, watermark), ...], last_wa_inbound_utc)` for active `ACTION_QUEUE` threads."""
+        now_utc = self._clock.now_utc()
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        items: list[tuple[QueuedNotificationCandidate, str]] = []
+        last_wa_dt: datetime | None = None
+        excluded_states = {
+            ThreadWorkflowState.RESOLVED,
+            ThreadWorkflowState.SWEPT,
+            ThreadWorkflowState.SENT_WAITING_THEM,
+            ThreadWorkflowState.AWAITING_INTERNAL_INPUT,
+        }
+        excluded_draft_statuses = {
+            DraftStatus.UNDO_HOLD.value,
+            DraftStatus.QUEUED_OUTBOX.value,
+            DraftStatus.SENT.value,
+            DraftStatus.NATIVE_DRAFT_STAGED.value,
+        }
+        async with self._card_service.open_vault_session(
+            tenant_id, user_id, write=False
+        ) as session:
+            prof_repo = VaultProfileAndConsentRepo(
+                session, self._card_service._cipher, keys, clock=self._clock
+            )
+            prof_row = session.get(UserProfileModel, user_id)
+            if prof_row is not None and prof_row.last_wa_inbound_utc:
+                try:
+                    last_wa_dt = parse_utc_iso(prof_row.last_wa_inbound_utc)
+                except Exception:
+                    last_wa_dt = None
+            prof = prof_repo.get_user_profile(user_id)
+            aliases = prof.self_aliases if prof is not None else ()
+
+            thr_repo = ThreadAndEventRepo(
+                session, self._card_service._cipher, keys, clock=self._clock
+            )
+            for thr in thr_repo.list_threads_by_zone(UiZone.ACTION_QUEUE):
+                if thr.workflow_state in excluded_states:
+                    continue
+                if thr.ball_in_court == BallInCourt.DELEGATEE:
+                    continue
+                if (
+                    thr.desktop_staged_slot_utc is not None
+                    and thr.desktop_staged_slot_utc > now_utc
+                ):
+                    continue
+                if thr.resurface_at_utc is not None and thr.resurface_at_utc > now_utc:
+                    continue
+                draft_row = session.scalars(
+                    select(StagedDraftModel)
+                    .where(StagedDraftModel.thread_id == thr.thread_id)
+                    .order_by(StagedDraftModel.draft_version.desc())
+                ).first()
+                if draft_row is not None and draft_row.status in excluded_draft_statuses:
+                    continue
+                ov = self._card_service.get_thread_overlay(tenant_id, user_id, thr.thread_id)
+                cp = thr_repo.resolve_thread_counterparty(thr.thread_id, aliases)
+                rel_tier = (
+                    cp.relationship_tier
+                    if cp is not None
+                    else (ov.recipient_tier if isinstance(ov.recipient_tier, RelationshipTier) else RelationshipTier.CLIENT)
+                )
+                sender_name = (
+                    cp.display_name
+                    if cp is not None and cp.display_name
+                    else (ov.sender_display_name or ov.sender_handle or "")
+                )
+                part_handles: tuple[str, ...] = (
+                    (cp.primary_handle,)
+                    if cp is not None and cp.primary_handle
+                    else ((ov.sender_handle,) if ov.sender_handle else ())
+                )
+                latest_inbound_ev = session.scalars(
+                    select(InteractionEventModel)
+                    .where(
+                        InteractionEventModel.thread_id == thr.thread_id,
+                        InteractionEventModel.direction == EventDirection.INBOUND.value,
+                    )
+                    .order_by(InteractionEventModel.occurred_at_utc.desc())
+                ).first()
+                inbound_marker = (
+                    f"{latest_inbound_ev.event_id}:{latest_inbound_ev.occurred_at_utc}"
+                    if latest_inbound_ev is not None
+                    else str(thr.overlay_meta.get("event_occurred_at_utc") or "seeded")
+                )
+                watermark = f"{thr.thread_id}:in:{inbound_marker}"
+                cand = QueuedNotificationCandidate(
+                    thread_id=thr.thread_id,
+                    ui_zone=UiZone.ACTION_QUEUE,
+                    urgency_tier=thr.urgency_tier,
+                    relationship_tier=rel_tier,
+                    sla_due_utc=thr.sla_due_utc,
+                    participant_handles=part_handles,
+                    sender_display_name=sender_name,
+                    subject=thr.subject or thr.thread_id,
+                    snippet_text=thr.card_summary or "",
+                )
+                items.append((cand, watermark))
+        return items, last_wa_dt
+
+    async def _build_single_card_router_payload(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+        eff_base_url: str,
+        outcome_prefix: str = "SINGLE_CARD",
+    ) -> dict[str, Any]:
+        now_utc = self._clock.now_utc()
+        claims = VerifiedCardTokenClaims(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=thread_id,
+            jti=uuid.uuid4().hex,
+            issued_at_utc=now_utc,
+            expires_at_utc=now_utc,
+        )
+        state = await self._card_service.render_card_state(claims)
+        card_vm = state["card"]
+        draft = card_vm.staged_draft
+        resq_url = self._card_service.build_card_url(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=thread_id,
+            base_url=eff_base_url,
+        )
+        hold_reasons = _evaluate_wa_draft_hold_reasons(state, card_vm, draft)
+        urg_badge = _format_wa_urgency_badge(card_vm.urgency_tier)
+        if hold_reasons or draft is None:
+            if self._cta_url_webview_mode:
+                human_hold = _humanize_wa_hold_reasons(hold_reasons)
+                summary_snip = str(state.get("clean_card_summary") or "").strip()[:260]
+                return {
+                    "outcome": f"{outcome_prefix}_SAFETY_HOLD",
+                    "thread_id": thread_id,
+                    "hold_reasons": hold_reasons,
+                    "resq_url": resq_url,
+                    "cta_url_webview": True,
+                    "header_text": "ResQ Decision Needed",
+                    "footer_text": "Opens inside WhatsApp",
+                    "reply_message": (
+                        f"{urg_badge} • {state['subject']}\n"
+                        f"{summary_snip + chr(10) if summary_snip else ''}"
+                        f"Decision needed: {human_hold}."
+                    ),
+                    "interactive_buttons": _build_cta_button_spec("Open ResQ Deck", resq_url),
+                }
+            return {
+                "outcome": f"{outcome_prefix}_SAFETY_HOLD",
+                "thread_id": thread_id,
+                "hold_reasons": hold_reasons,
+                "resq_url": resq_url,
+                "reply_message": (
+                    f"{urg_badge} • {state['subject']}\n"
+                    f"Review Required ({', '.join(hold_reasons)}).\n"
+                    f"Launch ResQ Deck: {resq_url}"
+                ),
+            }
+
+        draft_ver = draft.draft_version
+        if self._cta_url_webview_mode:
+            return {
+                "outcome": f"{outcome_prefix}_CTA_WEBVIEW",
+                "thread_id": thread_id,
+                "resq_url": resq_url,
+                "cta_url_webview": True,
+                "header_text": "ResQ Priority Decision",
+                "footer_text": f"Opens inside WhatsApp • v{draft_ver}",
+                "reply_message": (
+                    f"{urg_badge} • {state['subject']} (v{draft_ver})\n"
+                    f"To: {', '.join(draft.to_handles)}\n"
+                    f"Draft: {draft.body_text[:420]}"
+                ),
+                "interactive_buttons": _build_cta_button_spec("Review & Send", resq_url),
+            }
+        return {
+            "outcome": f"{outcome_prefix}_INTERACTIVE",
+            "thread_id": thread_id,
+            "resq_url": resq_url,
+            "header_text": "ResQ Priority Decision",
+            "footer_text": f"ETag v{draft_ver} • 30s Undo",
+            "reply_message": (
+                f"{urg_badge} • {state['subject']} (v{draft_ver})\n"
+                f"To: {', '.join(draft.to_handles)}\n"
+                f"Draft: {draft.body_text[:400]}\n"
+                f"ResQ Deck: {resq_url}"
+            ),
+            "interactive_buttons": [
+                {
+                    "id": f"mo2_btn:approve:{thread_id}:{draft.draft_id}:v{draft_ver}",
+                    "title": "Approve",
+                },
+                {
+                    "id": f"mo2_btn:edit:{thread_id}:{draft.draft_id}:v{draft_ver}",
+                    "title": "Edit / Voice",
+                },
+                {
+                    "id": f"mo2_btn:desktop:{thread_id}:{draft.draft_id}:v{draft_ver}",
+                    "title": "Stage for Desktop",
+                },
+            ],
+        }
+
+    async def build_owner_router_reply(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        owner_phone_e164: str,
+        text_body: str,
+        interactive_reply_id: str | None = None,
+        base_url_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Handle an inbound owner message/button tap from `core_platform` `whatsapp_router` without double-sending."""
+        now_utc = await self.record_owner_wa_activity(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            owner_phone_e164=owner_phone_e164,
+        )
+        eff_base_url = self.resolve_effective_base_url(base_url_override)
+        btn_candidate = (interactive_reply_id or text_body or "").strip()
+        match = _WA_BUTTON_ID_RE.match(btn_candidate)
+
+        if match is not None:
+            action = match.group("action")
+            thread_id = match.group("thread_id")
+            draft_id = match.group("draft_id")
+            tapped_version = int(match.group("version"))
+            resq_url = self._card_service.build_card_url(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                base_url=eff_base_url,
+            )
+            claims = VerifiedCardTokenClaims(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                jti=uuid.uuid4().hex,
+                issued_at_utc=now_utc,
+                expires_at_utc=now_utc,
+            )
+
+            if action == "vocal" or (action == "edit" and draft_id == "rollup"):
+                vocal_url = self._build_vocal_url(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    eff_base_url=eff_base_url,
+                )
+                if self._cta_url_webview_mode:
+                    return {
+                        "outcome": "VOCAL_BRIEF_LINK_SENT",
+                        "action": "vocal",
+                        "thread_id": thread_id,
+                        "vocal_url": vocal_url,
+                        "resq_url": resq_url,
+                        "cta_url_webview": True,
+                        "header_text": "Elvis Audio Briefing",
+                        "footer_text": "Opens inside WhatsApp",
+                        "reply_message": "🎧 Tap below to start your hands-free Elvis Audio Briefing inside WhatsApp.",
+                        "interactive_buttons": _build_cta_button_spec("Open Audio Brief", vocal_url),
+                    }
+                return {
+                    "outcome": "VOCAL_BRIEF_LINK_SENT",
+                    "action": "vocal",
+                    "thread_id": thread_id,
+                    "vocal_url": vocal_url,
+                    "resq_url": resq_url,
+                    "reply_message": f"🎧 Launch Hands-Free Elvis Vocal Briefing:\n{vocal_url}",
+                }
+
+            if action == "desktop":
+                staged_slot = await self._card_service.stage_thread_for_desktop(claims)
+                slot_iso = staged_slot["desktop_staged_slot_utc"]
+                if self._cta_url_webview_mode:
+                    return {
+                        "outcome": "DESKTOP_SLOT_STAGED",
+                        "action": action,
+                        "thread_id": thread_id,
+                        "desktop_staged_slot_utc": slot_iso,
+                        "resq_url": resq_url,
+                        "cta_url_webview": True,
+                        "footer_text": "Opens inside WhatsApp",
+                        "reply_message": f"🖥 Staged for Desktop Workspace ({slot_iso}).",
+                        "interactive_buttons": _build_cta_button_spec("Open ResQ Deck", resq_url),
+                    }
+                return {
+                    "outcome": "DESKTOP_SLOT_STAGED",
+                    "action": action,
+                    "thread_id": thread_id,
+                    "desktop_staged_slot_utc": slot_iso,
+                    "resq_url": resq_url,
+                    "reply_message": (
+                        f"🖥 Staged for Desktop Workspace ({slot_iso}).\n"
+                        f"Open anytime in ResQ Deck: {resq_url}"
+                    ),
+                }
+
+            if action in {"edit", "defer", "queue"}:
+                if self._cta_url_webview_mode:
+                    return {
+                        "outcome": "RESQ_LINK_SENT",
+                        "action": action,
+                        "thread_id": thread_id,
+                        "resq_url": resq_url,
+                        "cta_url_webview": True,
+                        "header_text": "ResQ Decision Deck",
+                        "footer_text": "Opens inside WhatsApp",
+                        "reply_message": "🗂 Tap below to review, dictate by voice, or approve directly inside WhatsApp.",
+                        "interactive_buttons": _build_cta_button_spec("Open ResQ Deck", resq_url),
+                    }
+                msg = (
+                    f"🗂 Launch ResQ Decision Deck (multi-card queue + live HTML5 voice dictation):\n{resq_url}"
+                    if action == "queue" or draft_id == "rollup"
+                    else f"🎙 Open ResQ Card to dictate or edit by voice directly on the page:\n{resq_url}"
+                )
+                return {
+                    "outcome": "RESQ_LINK_SENT",
+                    "action": action,
+                    "thread_id": thread_id,
+                    "resq_url": resq_url,
+                    "reply_message": msg,
+                }
+
+            if action == "undo":
+                try:
+                    reverted, etag = await self._card_service.undo_draft_send(
+                        claims,
+                        draft_id=draft_id,
+                        expected_draft_version=tapped_version,
+                    )
+                    return {
+                        "outcome": "UNDO_SUCCEEDED",
+                        "thread_id": thread_id,
+                        "draft_version": reverted.draft_version,
+                        "etag": etag,
+                        "resq_url": resq_url,
+                        "reply_message": (
+                            f"↩️ Send cancelled (reverted to staged draft v{reverted.draft_version}).\n"
+                            f"Edit in ResQ Card: {resq_url}"
+                        ),
+                    }
+                except StaleCardVersionError:
+                    return {
+                        "outcome": "UNDO_WINDOW_EXPIRED",
+                        "thread_id": thread_id,
+                        "reply_message": "⚠️ Undo window (30s) has already elapsed.",
+                    }
+
+            # action == "approve"
+            state = await self._card_service.render_card_state(claims)
+            card_vm = state["card"]
+            current_draft = card_vm.staged_draft
+            if (
+                state["superseded_by_external_send"]
+                or current_draft is None
+                or current_draft.draft_version != tapped_version
+                or current_draft.draft_id != draft_id
+            ):
+                return await self._build_single_card_router_payload(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    eff_base_url=eff_base_url,
+                    outcome_prefix="STALE_CARD_REFRESHED",
+                )
+
+            has_hold = bool(_evaluate_wa_draft_hold_reasons(state, card_vm, current_draft))
+            if has_hold:
+                return await self._build_single_card_router_payload(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    eff_base_url=eff_base_url,
+                    outcome_prefix="REDIRECTED_TO_RESQ_LINK",
+                )
+
+            try:
+                approval, etag = await self._card_service.approve_draft(
+                    claims,
+                    draft_id=current_draft.draft_id,
+                    expected_draft_version=current_draft.draft_version,
+                    dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                )
+            except StaleCardVersionError:
+                return await self._build_single_card_router_payload(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    eff_base_url=eff_base_url,
+                    outcome_prefix="STALE_CARD_REFRESHED",
+                )
+            except MailOrganizerError as hold_err:
+                return {
+                    "outcome": "REDIRECTED_TO_RESQ_LINK",
+                    "hold_error": type(hold_err).__name__,
+                    "thread_id": thread_id,
+                    "resq_url": resq_url,
+                    "reply_message": (
+                        f"Safety Hold ({type(hold_err).__name__}): Visual confirmation required.\n"
+                        f"Open ResQ Card: {resq_url}"
+                    ),
+                }
+
+            new_ver = int(approval["draft"]["draft_version"])
+            return {
+                "outcome": "APPROVED_UNDO_HOLD",
+                "thread_id": thread_id,
+                "draft_id": current_draft.draft_id,
+                "new_draft_version": new_ver,
+                "etag": etag,
+                "reply_message": f"✅ Approved v{tapped_version}. Sending email in 30s unless you tap Undo.",
+                "interactive_buttons": [
+                    {
+                        "id": f"mo2_btn:undo:{thread_id}:{current_draft.draft_id}:v{new_ver}",
+                        "title": "Undo Send",
+                    }
+                ],
+            }
+
+        # Meta 2026 Layer-0 General-Purpose Chatbot policy refusal (0 LLM calls)
+        if _is_off_topic_owner_prompt(text_body):
+            return {
+                "outcome": "OFF_TOPIC_REFUSE",
+                "policy_verdict": "OFF_TOPIC_REFUSE",
+                "reply_message": (
+                    "Mail Organizer handles only your inbox triage, commitments, staff chases, "
+                    "and reply approvals. Send 'triage' to view your top priority decisions."
+                ),
+            }
+
+        # Direct "vocal brief" text shortcut
+        low_text = (text_body or "").strip().lower()
+        if low_text in {"vocal", "vocal brief", "voice brief", "audio brief", "commute"}:
+            vocal_url = self._build_vocal_url(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                eff_base_url=eff_base_url,
+            )
+            if self._cta_url_webview_mode:
+                return {
+                    "outcome": "VOCAL_BRIEF_LINK_SENT",
+                    "vocal_url": vocal_url,
+                    "cta_url_webview": True,
+                    "header_text": "Elvis Audio Briefing",
+                    "footer_text": "Opens inside WhatsApp",
+                    "reply_message": "🎧 Tap below to start your hands-free Elvis Audio Briefing inside WhatsApp.",
+                    "interactive_buttons": _build_cta_button_spec("Open Audio Brief", vocal_url),
+                }
+            return {
+                "outcome": "VOCAL_BRIEF_LINK_SENT",
+                "vocal_url": vocal_url,
+                "reply_message": f"🎧 Launch Hands-Free Elvis Vocal Briefing:\n{vocal_url}",
+            }
+
+        # Owner text query ("Hi", "triage", "digest", "queue", etc.): build live Action Queue digest
+        cand_pairs, _ = await self._collect_action_queue_candidates(
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+        ranked = rank_action_queue_candidates([c for c, _ in cand_pairs])
+        watermark_by_tid = {c.thread_id: wm for c, wm in cand_pairs}
+        swept_count = await self._count_auto_swept_threads(
+            tenant_id=tenant_id, user_id=user_id
+        )
+
+        if not ranked:
+            q_summary = await self._card_service.resolve_queue_head_or_staged_summary(
+                tenant_id=tenant_id,
+                user_id=user_id,
+            )
+            desk_n = len(q_summary["desktop_staged_items"])
+            nat_n = len(q_summary["native_draft_items"])
+            staff_n = len(q_summary["awaiting_staff_items"])
+            staged_parts: list[str] = []
+            if desk_n > 0:
+                staged_parts.append(f"🖥 Staged for Desktop: {desk_n}")
+            if nat_n > 0:
+                staged_parts.append(f"📝 Native Drafts: {nat_n}")
+            if staff_n > 0:
+                staged_parts.append(f"⏳ Awaiting Staff Reply: {staff_n}")
+            staged_suffix = f"\n{' • '.join(staged_parts)}" if staged_parts else ""
+            sweep_suffix = (
+                f"\n🧹 Daily Sweep: {swept_count} bulk/newsletters auto-swept."
+                if swept_count > 0
+                else ""
+            )
+            empty_msg = (
+                f"✅ Mail Organizer Action Queue is clear (0 pending decisions)."
+                f"{staged_suffix}{sweep_suffix}"
+            )
+            if self._cta_url_webview_mode and (desk_n + nat_n + staff_n) > 0:
+                summary_url = self._card_service.build_card_url(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    thread_id=LIVE_QUEUE_HEAD_SENTINEL,
+                    base_url=eff_base_url,
+                )
+                return {
+                    "outcome": "QUEUE_EMPTY",
+                    "swept_count": swept_count,
+                    "resq_url": summary_url,
+                    "cta_url_webview": True,
+                    "header_text": "All Decisions Complete",
+                    "footer_text": "Review deferred or staged items",
+                    "reply_message": empty_msg,
+                    "interactive_buttons": _build_cta_button_spec("View Staged Items", summary_url),
+                }
+            return {
+                "outcome": "QUEUE_EMPTY",
+                "swept_count": swept_count,
+                "reply_message": empty_msg,
+            }
+
+        for item in ranked[:3]:
+            wm = watermark_by_tid.get(item.thread_id)
+            if wm:
+                self._notified_watermarks[(tenant_id, user_id, item.thread_id)] = wm
+
+        if len(ranked) == 1:
+            return await self._build_single_card_router_payload(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                thread_id=ranked[0].thread_id,
+                eff_base_url=eff_base_url,
+                outcome_prefix="DIGEST_SINGLE",
+            )
+
+        top_items = list(ranked[:3])
+        lead_tid = top_items[0].thread_id
+        resq_url = self._card_service.build_card_url(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=(
+                LIVE_QUEUE_HEAD_SENTINEL if self._cta_url_webview_mode else lead_tid
+            ),
+            base_url=eff_base_url,
+        )
+        digest_body = self._format_top3_digest_body(
+            top_items=top_items,
+            total_count=len(ranked),
+            swept_count=swept_count,
+            resq_url=resq_url,
+            include_inline_url=not self._cta_url_webview_mode,
+        )
+        if self._cta_url_webview_mode:
+            return {
+                "outcome": "DIGEST_ROLLUP",
+                "coalesced_count": len(ranked),
+                "swept_count": swept_count,
+                "preview_thread_ids": [c.thread_id for c in top_items],
+                "resq_url": resq_url,
+                "cta_url_webview": True,
+                "header_text": f"Top {len(top_items)} of {len(ranked)} Decisions",
+                "footer_text": "Opens inside WhatsApp",
+                "reply_message": digest_body,
+                "interactive_buttons": _build_cta_button_spec("Open ResQ Deck", resq_url),
+            }
+        return {
+            "outcome": "DIGEST_ROLLUP",
+            "coalesced_count": len(ranked),
+            "swept_count": swept_count,
+            "preview_thread_ids": [c.thread_id for c in top_items],
+            "resq_url": resq_url,
+            "header_text": f"Top {len(top_items)} of {len(ranked)} Decisions",
+            "reply_message": digest_body,
+            "interactive_buttons": [
+                {
+                    "id": f"mo2_btn:queue:{lead_tid}:rollup:v0",
+                    "title": "Launch ResQ Deck",
+                },
+                {
+                    "id": f"mo2_btn:vocal:{lead_tid}:rollup:v0",
+                    "title": "Vocal Brief",
+                },
+            ],
+        }
+
+    async def dispatch_paced_owner_digest_if_due(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        owner_phone_e164: str,
+        in_active_meeting: bool = False,
+        continuous_busy_until_utc: datetime | None = None,
+        next_meeting_start_utc: datetime | None = None,
+        next_meeting_participants: Sequence[str] = (),
+        in_quiet_hours: bool = False,
+        base_url_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Proactively push `PROC-U01` paced `k <= 3` digest or masked SLA preempt to the owner's WhatsApp (`GAP-06`)."""
+        now_utc = self._clock.now_utc()
+        norm_phone = normalize_phone_number(owner_phone_e164)
+        cand_pairs, last_wa_dt = await self._collect_action_queue_candidates(
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+        if (
+            self._wa_adapter._is_custom_sandbox_graph()
+            and not self._wa_adapter._should_use_sandbox_for_recipient(norm_phone)
+            and not is_within_24h_service_window(last_wa_dt, now_utc)
+        ):
+            return {
+                "dispatched": 0,
+                "reason": "AWAITING_OWNER_24H_WA_SESSION",
+            }
+        unnotified: list[QueuedNotificationCandidate] = []
+        watermark_by_tid: dict[str, str] = {}
+        for cand, wm in cand_pairs:
+            watermark_by_tid[cand.thread_id] = wm
+            if self._notified_watermarks.get((tenant_id, user_id, cand.thread_id)) != wm:
+                unnotified.append(cand)
+
+        if not unnotified:
+            return {"dispatched": 0, "reason": "NO_UNNOTIFIED_ACTION_CARDS"}
+
+        pacing = evaluate_notification_pacing(
+            now_utc,
+            queued_cards=unnotified,
+            in_active_meeting=in_active_meeting,
+            continuous_busy_until_utc=continuous_busy_until_utc,
+            next_meeting_start_utc=next_meeting_start_utc,
+            next_meeting_participants=next_meeting_participants,
+            in_quiet_hours=in_quiet_hours,
+        )
+        if pacing.disposition == DeliveryDisposition.HOLD_FOR_GAP_DIGEST or pacing.suppressed_by_dnd:
+            return {
+                "dispatched": 0,
+                "disposition": pacing.disposition,
+                "reason": pacing.reason,
+            }
+
+        target_ids = (
+            pacing.coalesced_rollup_card_ids
+            if pacing.coalesced_rollup_card_ids
+            else pacing.released_card_ids
+        )
+        if not target_ids:
+            return {
+                "dispatched": 0,
+                "disposition": pacing.disposition,
+                "reason": pacing.reason or "NO_CARDS_RELEASED",
+            }
+
+        eff_base_url = self.resolve_effective_base_url(base_url_override)
+
+        if (
+            pacing.disposition == DeliveryDisposition.IMMEDIATE_MASKED_PREEMPT
+            and pacing.masked_push_payload is not None
+        ):
+            lead_tid = target_ids[0]
+            resq_url = self._card_service.build_card_url(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                thread_id=lead_tid,
+                base_url=eff_base_url,
+            )
+            if self._cta_url_webview_mode:
+                masked_cta_body = (
+                    f"{pacing.masked_push_payload.title}\n"
+                    f"{pacing.masked_push_payload.body}"
+                )
+                wa_msg_id = await self._wa_adapter.send_cta_url_card(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=norm_phone,
+                    prompt_text=masked_cta_body,
+                    display_text="Unlock ResQ Card",
+                    url=resq_url,
+                    footer_text="Opens inside WhatsApp",
+                    last_inbound_utc=last_wa_dt,
+                    now_utc=now_utc,
+                )
+            else:
+                masked_body = (
+                    f"{pacing.masked_push_payload.title}\n"
+                    f"{pacing.masked_push_payload.body}\n"
+                    f"Unlock Card: {resq_url}"
+                )
+                wa_msg_id = await self._wa_adapter.send_session_or_template_msg(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=norm_phone,
+                    body_text=masked_body,
+                    last_inbound_utc=last_wa_dt,
+                    now_utc=now_utc,
+                )
+            lead_wm = watermark_by_tid.get(lead_tid)
+            if lead_wm:
+                self._notified_watermarks[(tenant_id, user_id, lead_tid)] = lead_wm
+            entry = {
+                "kind": "IMMEDIATE_MASKED_PREEMPT",
+                "thread_id": lead_tid,
+                "recipient_phone_e164": norm_phone,
+                "resq_url": resq_url,
+                "wa_msg_id": wa_msg_id,
+            }
+            self.outbound_wa_log.append(entry)
+            return {
+                "dispatched": 1,
+                "disposition": pacing.disposition,
+                "wa_msg_id": wa_msg_id,
+                "resq_url": resq_url,
+            }
+
+        ranked_unnotified = rank_action_queue_candidates(unnotified)
+        selected_cands = [c for c in ranked_unnotified if c.thread_id in set(target_ids)]
+        if not selected_cands:
+            selected_cands = list(ranked_unnotified[:3])
+
+        if (
+            pacing.disposition == DeliveryDisposition.HIGH_DELTA_ROLLUP
+            or len(selected_cands) >= 2
+        ):
+            rollup_res = await self.send_wa_high_delta_rollup_card(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                owner_phone_e164=norm_phone,
+                candidates=selected_cands,
+                last_inbound_utc=last_wa_dt,
+                base_url_override=eff_base_url,
+            )
+            wa_id = str(rollup_res.get("wa_msg_id", ""))
+            for cand in selected_cands[:3]:
+                cand_wm = watermark_by_tid.get(cand.thread_id)
+                if cand_wm:
+                    self._notified_watermarks[(tenant_id, user_id, cand.thread_id)] = cand_wm
+            return {
+                "dispatched": 1,
+                "disposition": pacing.disposition,
+                "wa_msg_id": wa_id,
+                "resq_url": rollup_res.get("resq_url"),
+            }
+
+        lead_cand = selected_cands[0]
+        crit_res = await self.send_wa_critical_card(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            owner_phone_e164=norm_phone,
+            thread_id=lead_cand.thread_id,
+            last_inbound_utc=last_wa_dt,
+            base_url_override=eff_base_url,
+        )
+        wa_id = str(crit_res.get("wa_msg_id", ""))
+        single_wm = watermark_by_tid.get(lead_cand.thread_id)
+        if single_wm:
+            self._notified_watermarks[(tenant_id, user_id, lead_cand.thread_id)] = single_wm
+        return {
+            "dispatched": 1,
+            "disposition": pacing.disposition,
+            "wa_msg_id": wa_id,
+            "resq_url": crit_res.get("resq_url"),
         }
 
     async def handle_wa_owner_voice_note(
@@ -1107,44 +2310,34 @@ class WhatsAppSurfaceService:
         if not isinstance(payload_obj, Mapping):
             raise ValueError("Audio webhook body must be a JSON object.")
 
-        tenant_id = str(payload_obj.get("tenant_id") or "default_tenant")
-        user_id = int(payload_obj.get("user_id", 1))
         now_utc = self._clock.now_utc()
+        normalized = normalize_meeting_webhook_payload(
+            payload_obj,
+            channel=channel,
+            now_utc=now_utc,
+        )
+        tenant_id = normalized.tenant_id
+        user_id = normalized.user_id
 
-        inline_audio: bytearray | None = None
-        if isinstance(payload_obj.get("audio_base64"), str) and payload_obj["audio_base64"].strip():
-            inline_audio = bytearray(
-                base64.b64decode(payload_obj["audio_base64"].strip().encode("ascii"))
-            )
+        inline_audio: bytearray | None = (
+            bytearray(normalized.inline_audio_bytes)
+            if normalized.inline_audio_bytes
+            else None
+        )
 
         try:
-            raw_consent = payload_obj.get("consent")
-            if not isinstance(raw_consent, Mapping):
+            consent_env = normalized.consent
+            if consent_env is None:
                 await self._record_denied_consent_audit(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     channel=channel,
-                    external_ref_id=str(payload_obj.get("external_msg_id") or "unconsented_ref"),
-                    policy_mode=DpdpConsentMode.ALL_PARTY_CONSENT,
-                    proof_sha256="0" * 64,
+                    external_ref_id=normalized.consent_denial_external_ref_id,
+                    policy_mode=normalized.consent_denial_policy_mode,
+                    proof_sha256=normalized.consent_denial_proof_sha256,
                     recorded_at_utc=now_utc,
                 )
                 raise ConsentRequiredError("Missing DPDP ConsentProofEnvelope on audio webhook.")
-
-            consent_env = ConsentProofEnvelope(
-                channel=channel,
-                external_ref_id=str(
-                    raw_consent.get("external_ref_id")
-                    or payload_obj.get("external_msg_id")
-                    or "audio_ref"
-                ),
-                policy_mode=DpdpConsentMode(
-                    str(raw_consent.get("policy_mode") or DpdpConsentMode.ALL_PARTY_CONSENT.value)
-                ),
-                all_parties_consented=bool(raw_consent.get("all_parties_consented", False)),
-                proof_payload_sha256=str(raw_consent.get("proof_payload_sha256") or ""),
-                recorded_at_utc=now_utc,
-            )
 
             try:
                 enforce_dpdp_consent(consent_env)
@@ -1181,26 +2374,40 @@ class WhatsAppSurfaceService:
                 prof_repo.record_consent_audit(consent_env)
 
             # Transcribe in RAM (if inline audio provided) and zero-wipe bytearray
-            transcript_text = str(payload_obj.get("transcript_text") or "").strip()
+            transcript_text = normalized.transcript_text
             if inline_audio is not None:
                 tr_res = await self._audio_port.transcribe_and_zero_ram_buffer(
                     inline_audio,
-                    str(payload_obj.get("mime_type") or "audio/ogg"),
+                    normalized.mime_type,
                     consent_env,
                 )
                 transcript_text = tr_res.transcript_text
 
-            job_payload = json.dumps(
-                {
-                    "tenant_id": tenant_id,
-                    "user_id": user_id,
-                    "channel": channel.value,
-                    "external_ref_id": consent_env.external_ref_id,
-                    "transcript_text": transcript_text,
-                    "consent_proof_sha256": consent_env.proof_payload_sha256,
-                },
-                separators=(",", ":"),
-            )
+            job_payload_dict: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "provider": normalized.provider,
+                "channel": channel.value,
+                "external_ref_id": consent_env.external_ref_id,
+                "transcript_text": transcript_text,
+                "consent_proof_sha256": consent_env.proof_payload_sha256,
+            }
+            if normalized.subject:
+                job_payload_dict["subject"] = normalized.subject
+            if normalized.speaker_name:
+                job_payload_dict["speaker_name"] = normalized.speaker_name
+            if normalized.counterparty_handle:
+                job_payload_dict["counterparty_handle"] = normalized.counterparty_handle
+            if normalized.occurred_at_utc:
+                job_payload_dict["occurred_at_utc"] = normalized.occurred_at_utc
+            if normalized.recap_highlights:
+                job_payload_dict["recap_highlights"] = list(normalized.recap_highlights)
+            if normalized.recap_topic_minutes:
+                job_payload_dict["recap_topic_minutes"] = dict(normalized.recap_topic_minutes)
+            if normalized.action_items:
+                job_payload_dict["action_items"] = [dict(x) for x in normalized.action_items]
+
+            job_payload = json.dumps(job_payload_dict, separators=(",", ":"))
             job_id = await self._inbound_queue.enqueue_idempotent(
                 tenant_id=tenant_id,
                 user_id=user_id,
@@ -1211,6 +2418,7 @@ class WhatsAppSurfaceService:
             )
             return {
                 "status": "ACCEPTED",
+                "provider": normalized.provider,
                 "job_id": job_id,
                 "job_kind": job_kind.value,
                 "ram_buffer_zeroed": True,
@@ -1264,10 +2472,21 @@ class WhatsAppSurfaceService:
                 "Missing signed token on WhatsApp export upload."
             )
 
-        # 1. Check dedicated mo2_wa_export HS256 JWT against ClockPort
+        # 1. Check dedicated mo2_wa_export HS256 JWT (or short ticket) against ClockPort
+        resolved_tok = raw_tok
+        if raw_tok.startswith("r_") and "." not in raw_tok:
+            try:
+                resolved_tok = resolve_card_token_or_short_ticket(raw_tok)
+            except MissingApprovalSignatureError:
+                resolved_tok = raw_tok
+        elif raw_tok.startswith("v_") and "." not in raw_tok:
+            try:
+                resolved_tok = resolve_vocal_token_or_short_ticket(raw_tok)
+            except MissingApprovalSignatureError:
+                resolved_tok = raw_tok
         try:
             decoded: dict[str, Any] = jwt.decode(
-                raw_tok,
+                resolved_tok,
                 _jwt_signing_key(self._jwt_secret),
                 algorithms=["HS256"],
                 options={"verify_exp": False, "verify_nbf": False, "verify_iat": False},

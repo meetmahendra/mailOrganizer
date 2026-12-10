@@ -19,7 +19,16 @@ from mail_organizer_v1.orchestrator.learning_flywheel import (
     LearningFlywheel,
 )
 from mail_organizer_v1.orchestrator.maintenance_daemon import MaintenanceDecayDaemon
+from mail_organizer_v1.orchestrator.omnichannel_synthesis_service import (
+    OmnichannelSynthesisService,
+)
 from mail_organizer_v1.orchestrator.poller_daemon import PollerDaemon
+from mail_organizer_v1.orchestrator.situation_reconciler import (
+    DeterministicSituationReconciler,
+)
+from mail_organizer_v1.orchestrator.staff_chase_correlator import (
+    StaffChaseReplyCorrelator,
+)
 from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
     APP_ID,
     OutboxTransmitterDispatcher,
@@ -31,11 +40,14 @@ __all__ = [
     "DEFAULT_CONTRASTIVE_PROFILE_ID",
     "MAX_CONTRASTIVE_EXEMPLARS",
     "AsyncEnrichmentWorker",
+    "DeterministicSituationReconciler",
     "LearningFlywheel",
     "MailOrganizerContainer",
     "MaintenanceDecayDaemon",
+    "OmnichannelSynthesisService",
     "OutboxTransmitterDispatcher",
     "PollerDaemon",
+    "StaffChaseReplyCorrelator",
     "UndoHoldCoordinator",
     "UserDecisionOrchestrator",
 ]

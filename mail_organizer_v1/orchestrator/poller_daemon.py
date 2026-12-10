@@ -110,6 +110,7 @@ class PollerDaemon:
         external_thread_id_resolver: Callable[[str, int, str], str] | None = None,
         sender_handle_resolver: Callable[[str, int, str], str] | None = None,
         pending_synthesis_sweeper: Callable[[str, int], Awaitable[int]] | None = None,
+        owner_digest_notifier: Callable[[str, int], Awaitable[int]] | None = None,
         priority_limiter: TwoLanePriorityLimiter | None = None,
         known_users_provider: Callable[[], list[tuple[str, int]]] | None = None,
         default_region_code: str = "IN",
@@ -131,6 +132,7 @@ class PollerDaemon:
         self._external_thread_id_resolver = external_thread_id_resolver
         self._sender_handle_resolver = sender_handle_resolver
         self._pending_synthesis_sweeper = pending_synthesis_sweeper
+        self._owner_digest_notifier = owner_digest_notifier
         self._limiter = (
             priority_limiter
             if priority_limiter is not None
@@ -153,6 +155,13 @@ class PollerDaemon:
     @property
     def cycles_completed(self) -> int:
         return self._cycles_completed
+
+    def set_owner_digest_notifier(
+        self,
+        notifier: Callable[[str, int], Awaitable[int]] | None,
+    ) -> None:
+        """Bind optional Level-5 surface callback pushing paced WhatsApp digests to the owner."""
+        self._owner_digest_notifier = notifier
 
     @property
     def enqueued_deltas_total(self) -> int:
@@ -861,12 +870,27 @@ class PollerDaemon:
                     exc,
                 )
 
+        owner_digest_pushes = 0
+        if self._owner_digest_notifier is not None:
+            try:
+                owner_digest_pushes = int(
+                    await self._owner_digest_notifier(clean_tid, user_id)
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[PollerDaemon] Owner digest push skipped for (%s, %s): %s",
+                    clean_tid,
+                    user_id,
+                    exc,
+                )
+
         return {
             "enqueued_deltas": enqueued_deltas,
             "superseded_drafts": superseded_drafts,
             "m2_escalated": m2_escalated,
             "chasers_staged": chasers_staged,
             "o1_timeouts_escalated": o1_timeouts_escalated,
+            "owner_digest_pushes": owner_digest_pushes,
             "oauth_reauth_required": oauth_reauth,
         }
 
@@ -878,6 +902,7 @@ class PollerDaemon:
         m2_total = 0
         chasers_total = 0
         o1_total = 0
+        digest_pushes_total = 0
 
         for tenant_id, user_id in self._iter_vault_coords():
             if (
@@ -896,15 +921,17 @@ class PollerDaemon:
                 u_m2 = int(user_res["m2_escalated"])
                 u_ch = int(user_res["chasers_staged"])
                 u_o1 = int(user_res["o1_timeouts_escalated"])
+                u_dig = int(user_res.get("owner_digest_pushes", 0))
                 enqueued_total += u_enq
                 superseded_total += u_sup
                 m2_total += u_m2
                 chasers_total += u_ch
                 o1_total += u_o1
+                digest_pushes_total += u_dig
                 # Do not keep idle user `:memory:` indexes pinned in RAM on quiet background checks
                 if (
                     not was_active_in_ram
-                    and (u_enq + u_sup + u_m2 + u_ch + u_o1) == 0
+                    and (u_enq + u_sup + u_m2 + u_ch + u_o1 + u_dig) == 0
                     and isinstance(self._vault_pool, SovereignVaultPool)
                 ):
                     await self._vault_pool.evict_handle_if_unpinned(tenant_id, user_id)
@@ -924,6 +951,7 @@ class PollerDaemon:
             "m2_escalated": m2_total,
             "chasers_staged": chasers_total,
             "o1_timeouts_escalated": o1_total,
+            "owner_digest_pushes": digest_pushes_total,
             "evicted_idle_handles": evicted_idle,
         }
 

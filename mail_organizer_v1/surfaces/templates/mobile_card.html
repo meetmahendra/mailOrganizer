@@ -2,18 +2,23 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ t('apps.mail_organizer.mobile_card.page_title', subject=subject) }}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="text-scale" content="scale">
+  <title>{% if expired_link_view %}{{ t('apps.mail_organizer.mobile_card.expired_page_title') }}{% elif queue_clear_view %}{{ t('apps.mail_organizer.mobile_card.queue_clear_page_title') }}{% else %}{{ t('apps.mail_organizer.mobile_card.page_title', subject=subject) }}{% endif %}</title>
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f8fafc;
+      --target-size: 24px;
+      --bg: #eef2f6;
       --surface: #ffffff;
+      --surface-subtle: #f8fafc;
       --text: #0f172a;
       --muted: #475569;
       --border: #cbd5e1;
       --primary: #1d4ed8;
       --primary-fg: #ffffff;
+      --accent-voice: #7c3aed;
+      --accent-voice-bg: #f5f3ff;
       --danger-bg: #fef2f2;
       --danger-border: #dc2626;
       --danger-fg: #991b1b;
@@ -23,64 +28,224 @@
       --ok-bg: #f0fdf4;
       --ok-border: #16a34a;
       --ok-fg: #166534;
+      --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    @media (pointer: coarse) {
+      :root {
+        --target-size: 48px;
+      }
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0f172a;
+        --bg: #0b1120;
         --surface: #1e293b;
+        --surface-subtle: #0f172a;
         --text: #f8fafc;
-        --muted: #94a3b8;
+        --muted: #cbd5e1;
         --border: #334155;
         --primary: #3b82f6;
+        --accent-voice: #a78bfa;
+        --accent-voice-bg: #2e1065;
         --danger-bg: #450a0a;
         --danger-fg: #fecaca;
         --warn-bg: #451a03;
         --warn-fg: #fde68a;
         --ok-bg: #052e16;
         --ok-fg: #bbf7d0;
+        --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
       }
     }
     * { box-sizing: border-box; }
+    html {
+      scroll-padding-top: calc(5.75rem + env(safe-area-inset-top, 0px));
+      scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom, 0px));
+    }
     body {
       margin: 0;
-      padding: 1rem;
+      padding-top: max(0.65rem, env(safe-area-inset-top, 0px));
+      padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+      padding-bottom: max(2rem, env(safe-area-inset-bottom, 0px));
+      padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 1.0625rem;
+      line-height: 1.55;
+      text-align: start;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.5;
+      overflow-wrap: break-word;
+    }
+    h1, h2, h3, th {
+      text-wrap: balance;
+      margin-top: 0;
+    }
+    h1 {
+      font-size: clamp(1.32rem, 1.12rem + 1.2vw, 1.7rem);
+      line-height: 1.28;
+      margin-bottom: 0.5rem;
+    }
+    h2 {
+      font-size: clamp(1.12rem, 1.02rem + 0.6vw, 1.3rem);
+      line-height: 1.32;
+      margin-bottom: 0.55rem;
+    }
+    h3 {
+      font-size: 1rem;
+      line-height: 1.35;
+      margin-bottom: 0.45rem;
+    }
+    p, li, blockquote {
+      text-wrap: pretty;
+    }
+    p {
+      margin: 0.45rem 0;
+      max-inline-size: 62ch;
+    }
+    ul, ol {
+      margin: 0.5rem 0;
+      padding-inline-start: 1.3rem;
+    }
+    li + li {
+      margin-top: 0.35rem;
+    }
+    :where(a, code, .wrap-anywhere) {
+      overflow-wrap: anywhere;
+    }
+    img, video {
+      max-inline-size: 100%;
+      block-size: auto;
+    }
+    :where(
+      button,
+      select,
+      textarea,
+      input:not([type="checkbox"], [type="radio"]),
+      [role="button"],
+      nav a,
+      .nav-pill,
+      label:has(input[type="checkbox"], input[type="radio"])
+    ) {
+      min-block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+    }
+    :where([role="button"], nav a, .nav-pill, label:has(input[type="checkbox"], input[type="radio"])) {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
     }
     main {
-      max-width: 42rem;
-      margin: 0 auto;
+      inline-size: 100%;
+      max-inline-size: 33rem;
+      margin-inline: auto;
       display: flex;
       flex-direction: column;
-      gap: 1rem;
+      gap: 0.9rem;
+    }
+    :where(main > *, .card, .deck-bar, details, form, .field-group, .btn-row, .btn-grid, .pills, .option-stack, .table-wrapper) {
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+    .deck-bar {
+      position: sticky;
+      inset-block-start: max(0.35rem, env(safe-area-inset-top, 0px));
+      z-index: 20;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.9rem;
+      padding: 0.75rem 0.9rem;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    .deck-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.55rem;
+    }
+    :where(.deck-toolbar > :not(button, input, select, textarea, a, [role="button"], label)) {
+      min-inline-size: 0;
+    }
+    .deck-nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+      inline-size: 100%;
+    }
+    .nav-pill {
+      justify-content: center;
+      text-decoration: none;
+      padding: 0.5rem 0.85rem;
+      border-radius: 0.65rem;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text);
+      font-size: 0.95rem;
+      font-weight: 600;
+      max-inline-size: 100%;
+      white-space: normal;
+      flex: 1 1 auto;
+    }
+    .nav-pill--accent {
+      border-color: var(--accent-voice);
+      background: var(--accent-voice-bg);
     }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      padding: 1rem 1.25rem;
+      border-radius: 0.9rem;
+      padding: 1.05rem 1.05rem;
+      box-shadow: var(--shadow-sm);
+    }
+    .card--voice {
+      border: 2px solid var(--accent-voice);
     }
     .badges {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.5rem;
-      margin-bottom: 0.5rem;
+      gap: 0.45rem;
+      margin-bottom: 0.6rem;
     }
     .badge {
-      display: inline-block;
-      padding: 0.2rem 0.6rem;
+      display: inline-flex;
+      align-items: center;
+      padding: 0.28rem 0.7rem;
       border-radius: 999px;
-      font-size: 0.75rem;
+      font-size: 0.875rem;
       font-weight: 600;
       border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      max-inline-size: 100%;
+      white-space: normal;
+    }
+    .badge--critical {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger-fg);
+    }
+    .badge--high {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
+    .badge--ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-fg);
+    }
+    .sender-meta {
+      color: var(--muted);
+      font-size: 0.96rem;
+      margin: 0.25rem 0 0.65rem;
+      overflow-wrap: anywhere;
     }
     .banner {
-      border-radius: 0.6rem;
-      padding: 0.85rem 1rem;
+      border-radius: 0.75rem;
+      padding: 0.9rem 1rem;
       border-left: 4px solid;
-      margin-bottom: 0.75rem;
+      font-size: 0.98rem;
     }
     .banner--danger {
       background: var(--danger-bg);
@@ -97,15 +262,60 @@
       border-color: var(--ok-border);
       color: var(--ok-fg);
     }
+    .table-wrapper {
+      inline-size: 100%;
+      max-inline-size: 100%;
+      overflow: auto;
+      container: cntrev / inline-size;
+      border-radius: 0.65rem;
+    }
     table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.875rem;
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.96rem;
+    }
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface-subtle);
     }
     th, td {
-      text-align: left;
-      padding: 0.5rem;
+      text-align: start;
+      padding: 0.6rem 0.7rem;
       border-bottom: 1px solid var(--border);
+      overflow-wrap: break-word;
+    }
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      font-weight: 700;
+    }
+    @container cntrev (inline-size < 36rem) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+      thead {
+        display: none;
+      }
+      tbody tr {
+        margin-block-end: 0.8rem;
+        border: 1px solid var(--border);
+        border-radius: 0.65rem;
+        overflow: hidden;
+      }
+      tbody th {
+        position: static;
+        background: var(--surface-subtle);
+        font-size: 1rem;
+      }
+      tbody td[data-col-label]::before {
+        content: attr(data-col-label) ": ";
+        font-weight: 600;
+        color: var(--muted);
+      }
     }
     .btn-row {
       display: flex;
@@ -113,70 +323,358 @@
       gap: 0.6rem;
       margin-top: 0.75rem;
     }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+      gap: 0.6rem;
+      margin-top: 0.75rem;
+    }
+    .btn-grid > form {
+      display: flex;
+    }
+    .btn-grid button,
+    .btn-block {
+      inline-size: 100%;
+    }
     button {
-      min-height: 2.75rem;
-      padding: 0.6rem 1rem;
-      border-radius: 0.5rem;
+      min-block-size: 3.1rem;
+      max-inline-size: 100%;
+      padding: 0.65rem 1rem;
+      border-radius: 0.7rem;
       border: 1px solid var(--border);
-      font-size: 0.95rem;
+      font: inherit;
+      font-size: 1rem;
       font-weight: 600;
+      line-height: 1.35;
+      white-space: normal;
+      overflow-wrap: break-word;
       cursor: pointer;
-      background: var(--surface);
+      background: var(--surface-subtle);
       color: var(--text);
     }
     button.btn-primary {
       background: var(--primary);
       color: var(--primary-fg);
       border-color: var(--primary);
+      font-size: 1.04rem;
+      min-block-size: 3.25rem;
+    }
+    button.btn-voice {
+      background: var(--accent-voice);
+      color: #ffffff;
+      border-color: var(--accent-voice);
+      font-size: 1.02rem;
+      min-block-size: 3.2rem;
+    }
+    button.btn-recording {
+      background: #dc2626;
+      color: #ffffff;
+      border-color: #dc2626;
     }
     button[disabled] {
-      opacity: 0.5;
+      opacity: 0.55;
       cursor: not-allowed;
     }
-    textarea, select {
-      width: 100%;
-      padding: 0.65rem;
-      min-height: 3rem;
-      border-radius: 0.5rem;
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      margin-block-end: 0.9rem;
+    }
+    textarea, select, input[type="text"] {
+      inline-size: 100%;
+      max-inline-size: 100%;
+      padding: 0.75rem 0.85rem;
+      border-radius: 0.65rem;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
       font: inherit;
-      font-size: max(1rem, 0.95rem);
+      font-size: 1rem;
+      line-height: 1.5;
     }
-    button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-visible {
+    input[type="checkbox"], input[type="radio"] {
+      accent-color: var(--primary);
+      inline-size: 1.3rem;
+      block-size: 1.3rem;
+      flex-shrink: 0;
+    }
+    :where(button, textarea, select, input, summary, a, .table-wrapper):focus-visible {
       outline: 3px solid var(--primary);
       outline-offset: 2px;
     }
     .crop-preview {
-      max-width: 100%;
-      height: auto;
+      max-inline-size: 100%;
+      block-size: auto;
       border: 1px solid var(--border);
-      border-radius: 0.5rem;
-      margin-top: 0.5rem;
+      border-radius: 0.6rem;
+      margin-top: 0.55rem;
     }
     .pills {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.4rem;
-      margin: 0.5rem 0;
+      gap: 0.5rem;
+      margin: 0.55rem 0;
+    }
+    .option-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      margin: 0.6rem 0;
     }
     .pill {
-      padding: 0.25rem 0.6rem;
+      padding: 0.4rem 0.8rem;
       border-radius: 999px;
       border: 1px solid var(--border);
-      font-size: 0.8rem;
+      background: var(--surface-subtle);
+      font-size: 0.92rem;
+      max-inline-size: 100%;
+      overflow-wrap: break-word;
+    }
+    button.pill-btn {
+      inline-size: 100%;
+      min-block-size: 3.1rem;
+      padding: 0.7rem 0.95rem;
+      border-radius: 0.75rem;
+      font-size: 0.98rem;
+      background: var(--surface-subtle);
+      border: 1.5px solid var(--border);
+      text-align: start;
+    }
+    .ask-quote {
+      border-left: 4px solid var(--primary);
+      padding: 0.6rem 0.85rem;
+      margin: 0.5rem 0;
+      background: var(--surface-subtle);
+      border-radius: 0 0.6rem 0.6rem 0;
+      font-size: 1rem;
+    }
+    .dictation-list {
+      margin: 0.5rem 0;
+      padding-inline-start: 1.35rem;
+      font-size: 0.98rem;
+    }
+    .diff-box {
+      padding: 0.75rem 0.9rem;
+      border-radius: 0.65rem;
+      border: 1px dashed var(--border);
+      background: var(--surface-subtle);
+      margin-bottom: 0.8rem;
+      font-size: 0.96rem;
+    }
+    ins {
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+      text-decoration: none;
+      padding: 0.08rem 0.25rem;
+      border-radius: 0.25rem;
+    }
+    del {
+      background: var(--danger-bg);
+      color: var(--danger-fg);
+      padding: 0.08rem 0.25rem;
+      border-radius: 0.25rem;
+    }
+    details {
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      background: var(--surface);
+      padding: 0.8rem 1rem;
+    }
+    details.sub-drawer {
+      background: var(--surface-subtle);
+      margin-top: 0.65rem;
+      padding: 0.65rem 0.85rem;
+    }
+    summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.55ch;
+      font-weight: 600;
+      font-size: 0.98rem;
+      min-block-size: var(--target-size);
+    }
+    summary::-webkit-details-marker {
+      display: none;
+    }
+    summary:where(:not([aria-disabled="true"])) {
+      cursor: pointer;
+    }
+    summary::before {
+      content: "▸";
+      display: inline-block;
+      transition: transform 0.2s ease;
+      flex-shrink: 0;
+    }
+    details[open] > summary::before {
+      transform: rotate(90deg);
+    }
+    details::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+    details:not([open])::details-content {
+      block-size: 0;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      details::details-content {
+        transition: block-size 0.22s ease-in-out, content-visibility 0.22s ease-in-out;
+        transition-behavior: allow-discrete;
+      }
+    }
+    .timeline-item {
+      border-top: 1px solid var(--border);
+      padding: 0.7rem 0;
+      font-size: 0.96rem;
+    }
+    .hint-text {
+      color: var(--muted);
+      font-size: 0.92rem;
+      margin: 0.25rem 0 0.6rem;
+    }
+    [hidden] {
+      display: none !important;
     }
   </style>
 </head>
 <body>
+  {% if expired_link_view %}
+  <main aria-label="{{ t('apps.mail_organizer.a11y.expired_card_main') }}" data-ui-guard="expired-magic-link-card">
+    <section class="card">
+      <span class="badge badge--high">{{ t('apps.mail_organizer.mobile_card.expired_badge') }}</span>
+      <h1>{{ t('apps.mail_organizer.mobile_card.expired_heading') }}</h1>
+      <p>{{ t('apps.mail_organizer.mobile_card.expired_body') }}</p>
+      <div class="btn-row">
+        <a class="nav-pill nav-pill--accent" href="{{ whatsapp_refresh_url }}">{{ t('apps.mail_organizer.mobile_card.expired_refresh_wa_btn') }}</a>
+      </div>
+      <p class="hint-text">{{ t('apps.mail_organizer.mobile_card.expired_hint') }}</p>
+    </section>
+  </main>
+  {% elif queue_clear_view %}
+  <main aria-label="{{ t('apps.mail_organizer.a11y.queue_clear_main') }}" data-ui-guard="queue-clear-summary-card">
+    <section class="card">
+      <span class="badge badge--ok">{{ t('apps.mail_organizer.mobile_card.queue_clear_badge') }}</span>
+      <h1>{{ t('apps.mail_organizer.mobile_card.queue_clear_heading') }}</h1>
+      <p>{{ t('apps.mail_organizer.mobile_card.queue_clear_body') }}</p>
+      <div class="btn-row">
+        <a class="nav-pill nav-pill--accent" href="{{ whatsapp_chat_url }}" data-nav="return-to-whatsapp">{{ t('apps.mail_organizer.mobile_card.queue_clear_return_wa_btn') }}</a>
+      </div>
+    </section>
+
+    {% if desktop_staged_items %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_escape_actions') }}">
+      <h2>{{ t('apps.mail_organizer.mobile_card.queue_clear_desktop_heading', count=(desktop_staged_items | length)) }}</h2>
+      <ul>
+        {% for d_item in desktop_staged_items %}
+        <li>
+          <a href="{{ d_item.url }}">{{ t('apps.mail_organizer.mobile_card.queue_clear_slot_item', slot=d_item.slot_short, subject=d_item.subject) }}</a>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+
+    {% if native_draft_items %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
+      <h2>{{ t('apps.mail_organizer.mobile_card.queue_clear_native_heading', count=(native_draft_items | length)) }}</h2>
+      <ul>
+        {% for n_item in native_draft_items %}
+        <li><a href="{{ n_item.url }}">{{ n_item.subject }}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+
+    {% if awaiting_staff_items %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staff_chases') }}">
+      <h2>{{ t('apps.mail_organizer.mobile_card.queue_clear_staff_heading', count=(awaiting_staff_items | length)) }}</h2>
+      <ul>
+        {% for s_item in awaiting_staff_items %}
+        <li><a href="{{ s_item.url }}">{{ s_item.subject }}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+  </main>
+  {% else %}
   <main
     id="resq-mobile-card"
+    data-card-token="{{ card_token }}"
     data-thread-id="{{ card.thread_id }}"
     data-etag="{{ etag }}"
     data-csrf-token="{{ csrf_token }}"
     data-complexity-mode="{{ card.complexity_mode.value }}"
+    data-needs-synthesis="{{ 'true' if needs_background_synthesis else 'false' }}"
+    data-next-card-url="{{ next_card_url or '' }}"
+    data-queue-clear-url="{{ queue_clear_url or '' }}"
+    data-undo-seconds="{{ undo_window_seconds }}"
+    data-dictation-lines="{{ dictation_lines_json | default('[]') }}"
   >
+    <nav class="deck-bar" aria-label="{{ t('apps.mail_organizer.a11y.mobile_deck_nav') }}">
+      <div class="deck-toolbar">
+        <strong>{{ t('apps.mail_organizer.mobile_card.deck_progress', current=deck_position | default(1), total=deck_total | default(1)) }}</strong>
+        <div class="deck-nav-links">
+          {% if whatsapp_chat_url %}
+          <a class="nav-pill" href="{{ whatsapp_chat_url }}" data-nav="back-to-whatsapp">{{ t('apps.mail_organizer.mobile_card.back_to_wa_btn') }}</a>
+          {% endif %}
+          {% if prev_card_url %}
+          <a class="nav-pill" href="{{ prev_card_url }}" data-nav="prev-card">{{ t('apps.mail_organizer.mobile_card.prev_btn') }}</a>
+          {% endif %}
+          {% if next_card_url %}
+          <a class="nav-pill" href="{{ next_card_url }}" data-nav="next-card">{{ t('apps.mail_organizer.mobile_card.next_skip_btn') }}</a>
+          {% endif %}
+          {% if vocal_brief_url %}
+          <a class="nav-pill nav-pill--accent" href="{{ vocal_brief_url }}" data-nav="vocal-brief">{{ t('apps.mail_organizer.mobile_card.audio_brief_link') }}</a>
+          {% endif %}
+          {% if swept_count and swept_count > 0 %}
+          <span class="badge">{{ t('apps.mail_organizer.mobile_card.swept_pill', count=swept_count) }}</span>
+          {% endif %}
+        </div>
+      </div>
+      {% if deck_items and (deck_items | length) > 1 %}
+      <details>
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.queue_drawer_summary', total=deck_total) }}</span></summary>
+        <ul>
+          {% for q_item in deck_items %}
+          <li>
+            <a href="{{ q_item.url }}" {% if q_item.is_current %}aria-current="step"{% endif %}>
+              {{ t('apps.mail_organizer.mobile_card.queue_item_label', pos=q_item.position, urgency=q_item.urgency_tier, subject=q_item.subject) }}
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+    </nav>
+
+    <div id="live-status-region" class="banner banner--ok" role="status" aria-live="polite" {% if not flash_code %}hidden{% endif %}>
+      <span id="live-status-text">{% if flash_code %}{{ t('apps.mail_organizer.holds.action_completed_banner', flash=flash_code) }}{% endif %}</span>
+    </div>
+
+    <div id="live-error-region" class="banner banner--danger" role="alert" {% if not error_code %}hidden{% endif %}>
+      <span id="live-error-text">{% if error_code %}{{ t('apps.mail_organizer.holds.action_error_banner', code=error_code, message=error_message) }}{% endif %}</span>
+    </div>
+
+    {% if already_handled_kind %}
+    <section class="banner banner--ok" role="status" data-ui-guard="already-handled-notice">
+      {% if already_handled_kind == "DESKTOP_STAGED" %}
+      <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_desktop', slot=desktop_staged_slot_short) }}</strong>
+      {% elif already_handled_kind == "NATIVE_DRAFT" %}
+      <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_native') }}</strong>
+      {% elif already_handled_kind == "AWAITING_STAFF" %}
+      <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_staff') }}</strong>
+      {% endif %}
+    </section>
+    {% endif %}
+
+    {% if needs_background_synthesis %}
+    <section id="bg-synth-banner" class="banner banner--warn" role="status" aria-live="polite">
+      <strong>{{ t('apps.mail_organizer.mobile_card.synthesizing_live_banner') }}</strong>
+    </section>
+    {% endif %}
+
     {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
     <section class="banner banner--danger" role="alert" data-ui-guard="draft-generation-failed">
       <strong>{{ t('apps.mail_organizer.holds.draft_failed_heading') }}</strong>
@@ -186,13 +684,20 @@
 
     {% if card.staged_draft and card.staged_draft.status.value == "UNDO_HOLD" %}
     <section class="banner banner--ok" role="status" aria-live="assertive" data-ui-guard="undo-grace-banner">
-      <strong>{{ t('apps.mail_organizer.holds.undo_grace_heading', seconds=undo_window_seconds) }}</strong>
-      <p>{{ t('apps.mail_organizer.holds.undo_grace_body', send_after=card.staged_draft.send_after_utc) }}</p>
-      <form method="post" action="/mail/triage/{{ card_token }}/undo">
+      <strong id="undo-countdown-heading">{{ t('apps.mail_organizer.holds.undo_grace_heading', seconds=undo_window_seconds) }}</strong>
+      <p>{{ t('apps.mail_organizer.holds.undo_grace_body', send_after=(send_after_short or card.staged_draft.send_after_utc)) }}</p>
+      <form method="post" action="/mail/triage/{{ card_token }}/undo" data-ajax-card="true">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="draft_id" value="{{ card.staged_draft.draft_id }}">
         <input type="hidden" name="expected_draft_version" value="{{ card.staged_draft.draft_version }}">
-        <button type="submit" class="btn-primary" data-action="undo-send">{{ t('apps.mail_organizer.holds.undo_send_btn') }}</button>
+        <div class="btn-grid">
+          <button type="submit" class="btn-primary btn-block" data-action="undo-send">{{ t('apps.mail_organizer.holds.undo_send_btn') }}</button>
+          {% if next_card_url %}
+          <a class="nav-pill" href="{{ next_card_url }}">{{ t('apps.mail_organizer.mobile_card.next_skip_btn') }}</a>
+          {% elif whatsapp_chat_url %}
+          <a class="nav-pill nav-pill--accent" href="{{ whatsapp_chat_url }}">{{ t('apps.mail_organizer.mobile_card.done_return_wa_btn') }}</a>
+          {% endif %}
+        </div>
       </form>
     </section>
     {% endif %}
@@ -240,6 +745,13 @@
     </section>
     {% endif %}
 
+    {% if card.staged_draft and card.staged_draft.mixed_domain_warning %}
+    <section class="banner banner--warn" role="alert" data-ui-guard="mixed-domain-warning">
+      <strong>{{ t('apps.mail_organizer.holds.mixed_domain_heading') }}</strong>
+      <p>{{ t('apps.mail_organizer.holds.mixed_domain_body') }}</p>
+    </section>
+    {% endif %}
+
     {% if missing_promised_attachment %}
     <section class="banner banner--danger" role="alert" data-ui-guard="missing-promised-attachment">
       <strong>{{ t('apps.mail_organizer.holds.missing_attachment_heading') }}</strong>
@@ -256,21 +768,71 @@
 
     <header class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_summary') }}">
       <div class="badges">
-        <span class="badge" data-badge="urgency">{{ card.urgency_tier.value }}</span>
-        <span class="badge" data-badge="workflow">{{ card.workflow_state.value }}</span>
-        <span class="badge" data-badge="zone">{{ card.ui_zone.value }}</span>
-        <span class="badge" data-badge="ball">{{ t('apps.mail_organizer.mobile_card.ball_badge', ball=card.ball_in_court.value) }}</span>
-        <span class="badge" data-badge="complexity">{{ card.complexity_mode.value }}</span>
+        <span
+          class="badge {% if card.urgency_tier.value == 'CRITICAL_CUTOFF' %}badge--critical{% elif card.urgency_tier.value == 'HIGH' %}badge--high{% endif %}"
+          data-badge="urgency"
+        >
+          {% if card.urgency_tier.value == "CRITICAL_CUTOFF" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_urgency_critical') }}
+          {% elif card.urgency_tier.value == "HIGH" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_urgency_high') }}
+          {% elif card.urgency_tier.value == "NORMAL" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_urgency_normal') }}
+          {% else %}
+            {{ t('apps.mail_organizer.mobile_card.badge_urgency_low') }}
+          {% endif %}
+        </span>
+        <span class="badge" data-badge="workflow">
+          {% if card.workflow_state.value == "READY_TO_SEND" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_wf_ready') }}
+          {% elif card.workflow_state.value == "TRIAGED_PENDING_DEEP_SYNTHESIS" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_wf_synthesizing') }}
+          {% elif card.workflow_state.value == "AWAITING_INTERNAL_INPUT" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_wf_awaiting_staff') }}
+          {% elif card.workflow_state.value == "SENT_WAITING_THEM" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_wf_waiting_them') }}
+          {% elif card.workflow_state.value == "RESOLVED" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_wf_resolved') }}
+          {% else %}
+            {{ card.workflow_state.value }}
+          {% endif %}
+        </span>
+        <span class="badge" data-badge="ball">{{ t('apps.mail_organizer.mobile_card.ball_badge', ball=(ball_human or card.ball_in_court.value)) }}</span>
+        {% if card.complexity_mode.value != "MOBILE_1TAP_SAFE" %}
+        <span class="badge" data-badge="complexity">
+          {% if card.complexity_mode.value == "VISUAL_CROP_REVIEW_REQUIRED" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_comp_crop') }}
+          {% elif card.complexity_mode.value == "HIGH_DELTA_ROLLUP" %}
+            {{ t('apps.mail_organizer.mobile_card.badge_comp_rollup') }}
+          {% else %}
+            {{ t('apps.mail_organizer.mobile_card.badge_comp_laptop') }}
+          {% endif %}
+        </span>
+        {% else %}
+        <span class="badge badge--ok" data-badge="complexity">{{ t('apps.mail_organizer.mobile_card.badge_comp_1tap') }}</span>
+        {% endif %}
+        {% if desktop_staged_slot_short %}
+        <span class="badge badge--ok">{{ t('apps.mail_organizer.mobile_card.desktop_slot_badge', slot=desktop_staged_slot_short) }}</span>
+        {% endif %}
       </div>
+
       <h1>{{ subject }}</h1>
+      {% if sender_display_name %}
+        {% if sender_handle_distinct %}
+        <p class="sender-meta">{{ t('apps.mail_organizer.mobile_card.sender_strip', name=sender_display_name, handle=sender_handle_distinct, tier=(tier_human or recipient_tier_value)) }}</p>
+        {% else %}
+        <p class="sender-meta">{{ t('apps.mail_organizer.mobile_card.sender_strip_no_handle', name=sender_display_name, tier=(tier_human or recipient_tier_value)) }}</p>
+        {% endif %}
+      {% endif %}
+
       {% if card.loss_aversion_banner %}
       <p class="banner banner--warn" data-ui-guard="loss-aversion-banner">{{ card.loss_aversion_banner }}</p>
       {% endif %}
       {% if card.crm_context_strip %}
       <p><strong>{{ t('apps.mail_organizer.mobile_card.crm_context_label') }}</strong> <span>{{ card.crm_context_strip }}</span></p>
       {% endif %}
-      {% if card_summary %}
-      <p>{{ card_summary }}</p>
+      {% if clean_card_summary or card_summary %}
+      <p>{{ clean_card_summary or card_summary }}</p>
       {% endif %}
       {% if reverify_resolved_slots %}
       <p data-ui-guard="reverify-on-open-notice">
@@ -280,68 +842,241 @@
       {% endif %}
     </header>
 
-    {% if card.cnt_rev_rows %}
-    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_cnt_rev') }}">
-      <h2>{{ t('apps.mail_organizer.mobile_card.cnt_rev_heading') }}</h2>
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_slot') }}</th>
-            <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_cnt') }}</th>
-            <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_rev') }}</th>
-            <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_delta') }}</th>
-            <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_citation') }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in card.cnt_rev_rows %}
-          <tr>
-            <td>{{ row.slot_label }}</td>
-            <td>{{ row.cnt_baseline }}</td>
-            <td><strong>{{ row.rev_current }}</strong></td>
-            <td>{{ row.delta_summary }}</td>
-            <td>{{ row.source_citation }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+    {% if sender_asks_view or decision_option_pills %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_asks_options') }}">
+      {% if sender_asks_view %}
+      <h2>{{ t('apps.mail_organizer.mobile_card.asks_heading') }}</h2>
+      {% for ask_q in sender_asks_view %}
+      <blockquote class="ask-quote">{{ ask_q }}</blockquote>
+      {% endfor %}
+      {% endif %}
+
+      {% if decision_option_pills %}
+      <h3>{{ t('apps.mail_organizer.mobile_card.options_heading') }}</h3>
+      <div class="option-stack" data-ui-guard="resq-option-pills">
+        {% for opt in decision_option_pills %}
+        <button
+          type="button"
+          class="pill-btn"
+          data-option-gist="{{ opt.gist }}"
+        >{{ opt.label }}</button>
+        {% endfor %}
+      </div>
+      {% endif %}
     </section>
     {% endif %}
+
+    {% if cnt_rev_rows_view %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_cnt_rev') }}">
+      <h2 id="cnt-rev-table-heading">{{ t('apps.mail_organizer.mobile_card.cnt_rev_heading') }}</h2>
+      <div tabindex="0" role="region" aria-labelledby="cnt-rev-table-heading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_slot') }}</th>
+              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_cnt') }}</th>
+              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_rev') }}</th>
+              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_delta') }}</th>
+              <th scope="col">{{ t('apps.mail_organizer.mobile_card.col_citation') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in cnt_rev_rows_view %}
+            <tr>
+              <th scope="row">{{ row.human_label }}</th>
+              <td data-col-label="{{ t('apps.mail_organizer.mobile_card.col_cnt') }}">{{ row.cnt_clean }}</td>
+              <td data-col-label="{{ t('apps.mail_organizer.mobile_card.col_rev') }}"><strong>{{ row.rev_clean }}</strong></td>
+              <td data-col-label="{{ t('apps.mail_organizer.mobile_card.col_delta') }}">{{ row.delta_clean }}</td>
+              <td data-col-label="{{ t('apps.mail_organizer.mobile_card.col_citation') }}">{{ row.human_citation }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    <section
+      class="card card--voice"
+      aria-label="{{ t('apps.mail_organizer.a11y.mobile_voice_studio') }}"
+      data-ui-guard="html5-voice-dictation-studio"
+      data-ram-only-audio="true"
+    >
+      <div class="deck-toolbar">
+        <h2 id="voice-studio-title">{{ t('apps.mail_organizer.mobile_card.voice_studio_heading') }}</h2>
+        <span class="badge">{{ t('apps.mail_organizer.mobile_card.voice_ram_badge') }}</span>
+      </div>
+      <p id="voice-studio-help" class="hint-text">{{ t('apps.mail_organizer.mobile_card.voice_studio_hint') }}</p>
+
+      <div class="btn-row">
+        <button
+          type="button"
+          id="voice-mic-toggle-btn"
+          class="btn-voice btn-block"
+          aria-describedby="voice-studio-help"
+          aria-pressed="false"
+          data-label-record="{{ t('apps.mail_organizer.mobile_card.voice_record_btn') }}"
+          data-label-stop="{{ t('apps.mail_organizer.mobile_card.voice_stop_btn') }}"
+          data-status-recording="{{ t('apps.mail_organizer.mobile_card.voice_recording_live') }}"
+          data-status-processing="{{ t('apps.mail_organizer.mobile_card.voice_processing_live') }}"
+        >{{ t('apps.mail_organizer.mobile_card.voice_record_btn') }}</button>
+      </div>
+      <div class="btn-grid">
+        <button
+          type="button"
+          id="voice-undo-last-btn"
+          {% if not dictation_lines %}disabled{% endif %}
+        >{{ t('apps.mail_organizer.mobile_card.voice_undo_edit_btn') }}</button>
+        <button
+          type="button"
+          id="voice-clear-all-btn"
+          {% if not dictation_lines %}disabled{% endif %}
+        >{{ t('apps.mail_organizer.mobile_card.voice_clear_btn') }}</button>
+      </div>
+
+      <h3>{{ t('apps.mail_organizer.mobile_card.voice_lines_heading') }}</h3>
+      <ol id="voice-dictation-lines-list" class="dictation-list" {% if not dictation_lines %}hidden{% endif %}>
+        {% for d_line in dictation_lines %}
+        <li>{{ d_line }}</li>
+        {% endfor %}
+      </ol>
+      <p id="voice-empty-lines-hint" class="hint-text" {% if dictation_lines %}hidden{% endif %}>
+        {{ t('apps.mail_organizer.mobile_card.voice_no_lines') }}
+      </p>
+
+      <details class="sub-drawer">
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.voice_quick_drawer_summary') }}</span></summary>
+        <form
+          method="post"
+          action="/mail/triage/{{ card_token }}/voice-dictate"
+          id="voice-quick-command-form"
+          aria-labelledby="voice-studio-title"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field-group">
+            <label for="voice-quick-input"><strong>{{ t('apps.mail_organizer.mobile_card.voice_quick_input_label') }}</strong></label>
+            <input
+              type="text"
+              id="voice-quick-input"
+              name="spoken_text_override"
+              aria-describedby="voice-studio-help"
+              enterkeyhint="send"
+            >
+          </div>
+          <button type="submit" class="btn-block" data-action="apply-voice-command">{{ t('apps.mail_organizer.mobile_card.voice_quick_apply_btn') }}</button>
+        </form>
+      </details>
+    </section>
 
     {% if card.one_tap_staff_asks %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staff_chases') }}" data-ui-guard="one-tap-staff-chase">
       <h2>{{ t('apps.mail_organizer.mobile_card.staff_ask_heading') }}</h2>
       <ul>
-        {% for ask in card.one_tap_staff_asks %}
-        <li>{{ t('apps.mail_organizer.mobile_card.staff_ask_item', channel=ask.delivery_channel.value, delegate=ask.delegate_contact_id, question=ask.redacted_question_1line, sla=ask.sla_cutoff_utc) }}</li>
-        {% endfor %}
+        {% if staff_asks_view %}
+          {% for ask_v in staff_asks_view %}
+          <li>{{ t('apps.mail_organizer.mobile_card.staff_ask_item', channel=ask_v.channel_human, delegate=ask_v.delegate_human, question=ask_v.question, sla=ask_v.sla_short) }}</li>
+          {% endfor %}
+        {% else %}
+          {% for ask in card.one_tap_staff_asks %}
+          <li>{{ t('apps.mail_organizer.mobile_card.staff_ask_item', channel=ask.delivery_channel.value, delegate=ask.delegate_contact_id, question=ask.redacted_question_1line, sla=ask.sla_cutoff_utc) }}</li>
+          {% endfor %}
+        {% endif %}
       </ul>
-      <form method="post" action="/mail/triage/{{ card_token }}/one-tap-ask">
+      <form method="post" action="/mail/triage/{{ card_token }}/one-tap-ask" data-ajax-card="true">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn-primary" data-action="dispatch-one-tap-ask">{{ t('apps.mail_organizer.mobile_card.send_staff_ask_btn') }}</button>
+        <button type="submit" class="btn-primary btn-block" data-action="dispatch-one-tap-ask">{{ t('apps.mail_organizer.mobile_card.send_staff_ask_btn') }}</button>
       </form>
     </section>
     {% endif %}
 
     {% if card.revocation_checklist %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_revocations') }}">
-      <h2>{{ t('apps.mail_organizer.mobile_card.revocation_heading') }}</h2>
-      <ul>
+      <h2 id="revocations-heading">{{ t('apps.mail_organizer.mobile_card.revocation_heading') }}</h2>
+      <form method="post" action="/mail/triage/{{ card_token }}/revocations" data-ajax-card="true" aria-labelledby="revocations-heading">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         {% for item in card.revocation_checklist %}
-        <li>{{ t('apps.mail_organizer.mobile_card.revocation_item', title=item.title_short, action=item.recommended_action) }}</li>
+        <div class="field-group">
+          <label for="rev-keep-{{ loop.index }}">
+            <input
+              type="checkbox"
+              id="rev-keep-{{ loop.index }}"
+              name="keep_commitment_ids"
+              value="{{ item.commitment_id }}"
+              {% if item.owner_selected_keep %}checked{% endif %}
+            >
+            <span>{{ t('apps.mail_organizer.mobile_card.revocation_keep_label', title=item.title_short, action=item.recommended_action) }}</span>
+          </label>
+        </div>
         {% endfor %}
-      </ul>
+        <button type="submit" data-action="save-revocations">{{ t('apps.mail_organizer.mobile_card.revocation_save_btn') }}</button>
+      </form>
+    </section>
+    {% endif %}
+
+    {% if attachments_view %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.desktop.attachments_subheading') }}">
+      <h2 id="mobile-attachments-heading">{{ t('apps.mail_organizer.mobile_card.attachments_heading') }}</h2>
+      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true" aria-labelledby="mobile-attachments-heading">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% for att in attachments_view %}
+        <div class="field-group">
+          <label for="att-chk-{{ loop.index }}">
+            <input
+              type="checkbox"
+              id="att-chk-{{ loop.index }}"
+              name="attached_vault_ids"
+              value="{{ att.vault_file_id }}"
+              {% if att.is_attached %}checked{% endif %}
+            >
+            <span>{{ t('apps.mail_organizer.mobile_card.attachment_attach_label', filename=att.filename, size_kb=att.byte_size_kb) }}</span>
+          </label>
+          <a href="/mail/triage/{{ card_token }}/attachment/{{ att.vault_file_id }}" target="_blank" rel="noopener">
+            {{ t('apps.mail_organizer.mobile_card.attachment_preview_link') }}
+          </a>
+        </div>
+        {% endfor %}
+        <button type="submit" data-action="apply-attachments">{{ t('apps.mail_organizer.mobile_card.attachment_apply_btn') }}</button>
+      </form>
     </section>
     {% endif %}
 
     {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
-      <h2>{{ t('apps.mail_organizer.mobile_card.staged_draft_heading', version=card.staged_draft.draft_version, mode=card.staged_draft.draft_mode.value) }}</h2>
-      <p><strong>{{ t('apps.mail_organizer.common.to_label') }}</strong> <span>{{ card.staged_draft.to_handles | join(", ") }}</span></p>
+      <h2 id="staged-draft-heading">{{ t('apps.mail_organizer.mobile_card.staged_draft_heading', version=card.staged_draft.draft_version, mode=(draft_mode_human or card.staged_draft.draft_mode.value)) }}</h2>
+      <p><strong>{{ t('apps.mail_organizer.common.to_label') }}</strong> <span class="wrap-anywhere">{{ card.staged_draft.to_handles | join(", ") }}</span></p>
       {% if card.staged_draft.cc_handles %}
-      <p><strong>{{ t('apps.mail_organizer.common.cc_label') }}</strong> <span>{{ card.staged_draft.cc_handles | join(", ") }}</span></p>
+      <p><strong>{{ t('apps.mail_organizer.common.cc_label') }}</strong> <span class="wrap-anywhere">{{ card.staged_draft.cc_handles | join(", ") }}</span></p>
       {% endif %}
       <p><strong>{{ t('apps.mail_organizer.common.subject_label') }}</strong> <span>{{ card.staged_draft.subject }}</span></p>
+
+      {% if card.staged_draft.track_changes_html_tokens or card.staged_draft.readback_chips %}
+      <div class="diff-box" data-ui-guard="track-changes-composer">
+        {% if card.staged_draft.track_changes_html_tokens %}
+        <h3>{{ t('apps.mail_organizer.desktop.track_changes_subheading') }}</h3>
+        <p>
+          {% for tok in card.staged_draft.track_changes_html_tokens %}
+            {% if tok.get("op") == "ins" %}
+            <ins>{{ tok.get("text", "") }}</ins>
+            {% elif tok.get("op") in ("del", "omit") %}
+            <del>{{ tok.get("text", "") }}</del>
+            {% elif tok.get("op") == "keep" and tok.get("pill_id") %}
+            <ins>{{ tok.get("text", "") }}</ins>
+            {% else %}
+            <span>{{ tok.get("text", "") }}</span>
+            {% endif %}
+          {% endfor %}
+        </p>
+        {% endif %}
+
+        {% if card.staged_draft.readback_chips %}
+        <div class="pills">
+          {% for chip in card.staged_draft.readback_chips %}
+          <span class="pill">{{ t('apps.mail_organizer.desktop.chip_item', kind=chip.chip_kind, canonical=chip.canonical_display, raw=chip.raw_spoken) }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
 
       {% if card.staged_draft.voice_gist_pills %}
       <div class="pills" aria-label="{{ t('apps.mail_organizer.a11y.mobile_gist_pills') }}">
@@ -351,26 +1086,34 @@
       </div>
       {% endif %}
 
-      <form method="post" action="/mail/triage/{{ card_token }}/approve" data-form="approve-draft">
+      <form
+        method="post"
+        action="/mail/triage/{{ card_token }}/approve"
+        data-form="approve-draft"
+        data-ajax-card="true"
+        aria-labelledby="staged-draft-heading"
+      >
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="etag" value="{{ etag }}">
         <input type="hidden" name="draft_id" value="{{ card.staged_draft.draft_id }}">
         <input type="hidden" name="expected_draft_version" value="{{ card.staged_draft.draft_version }}">
 
-        <label for="draft-body-preview"><strong>{{ t('apps.mail_organizer.mobile_card.draft_body_label') }}</strong></label>
-        <textarea id="draft-body-preview" name="edited_owner_body" rows="6">{{ card.staged_draft.body_text }}</textarea>
+        <div class="field-group">
+          <label for="draft-body-preview"><strong>{{ t('apps.mail_organizer.mobile_card.draft_body_label') }}</strong></label>
+          <textarea id="draft-body-preview" name="edited_owner_body" rows="6">{{ card.staged_draft.body_text }}</textarea>
+        </div>
 
         {% if has_amount_mismatch_hold or card.complexity_mode.value == "VISUAL_CROP_REVIEW_REQUIRED" %}
-        <p>
-          <label>
-            <input type="checkbox" name="acknowledge_amount_mismatch" value="true" data-input="acknowledge-amount-mismatch">
+        <div class="field-group">
+          <label for="ack-mismatch-box">
+            <input type="checkbox" id="ack-mismatch-box" name="acknowledge_amount_mismatch" value="true" data-input="acknowledge-amount-mismatch">
             <span>{{ t('apps.mail_organizer.holds.amount_mismatch_ack_label') }}</span>
           </label>
-        </p>
+        </div>
         {% endif %}
 
         {% if card.staged_draft.unshared_cloud_link_warning %}
-        <p>
+        <div class="field-group">
           <label for="unshared-link-action"><strong>{{ t('apps.mail_organizer.holds.unshared_link_action_label') }}</strong></label>
           <select id="unshared-link-action" name="unshared_link_action">
             <option value="BLOCK_AWAITING_CHOICE">{{ t('apps.mail_organizer.holds.unshared_opt_block') }}</option>
@@ -378,7 +1121,7 @@
             <option value="ATTACH_EXPORTED_PDF_COPY">{{ t('apps.mail_organizer.holds.unshared_opt_attach_pdf') }}</option>
             <option value="SEND_LINK_ANYWAY">{{ t('apps.mail_organizer.holds.unshared_opt_send_anyway') }}</option>
           </select>
-        </p>
+        </div>
         {% endif %}
 
         <div class="btn-row">
@@ -386,7 +1129,7 @@
             type="submit"
             name="dispatch_mode"
             value="SEND_30S_UNDO"
-            class="btn-primary"
+            class="btn-primary btn-block"
             data-action="one-tap-approve"
             {% if not card.allow_one_tap_approve %}disabled aria-disabled="true"{% endif %}
           >
@@ -397,6 +1140,7 @@
             type="submit"
             name="dispatch_mode"
             value="STAGE_NATIVE_DRAFT"
+            class="btn-block"
             data-action="stage-native-draft"
           >
             {{ t('apps.mail_organizer.mobile_card.stage_native_btn') }}
@@ -404,9 +1148,9 @@
         </div>
       </form>
 
-      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode">
+      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode" data-ajax-card="true">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <div class="btn-row">
+        <div class="btn-grid">
           <button
             type="submit"
             name="reply_all"
@@ -430,11 +1174,13 @@
     </section>
     {% else %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
-      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode">
+      <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode" data-ajax-card="true">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label for="mobile-voice-gist"><strong>{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</strong></label>
-        <textarea id="mobile-voice-gist" name="raw_voice_gist" rows="3"></textarea>
-        <div class="btn-row">
+        <div class="field-group">
+          <label for="mobile-voice-gist"><strong>{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</strong></label>
+          <textarea id="mobile-voice-gist" name="raw_voice_gist" rows="4"></textarea>
+        </div>
+        <div class="btn-grid">
           <button type="submit" name="reply_all" value="false" class="btn-primary" data-action="reply-sender-only">
             {{ t('apps.mail_organizer.desktop.restage_btn') }}
           </button>
@@ -449,26 +1195,469 @@
           </button>
         </div>
       </form>
+
+      {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
+      <details>
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.manual_fallback_drawer_summary') }}</span></summary>
+        <form method="post" action="/mail/triage/{{ card_token }}/approve" data-ajax-card="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="etag" value="{{ etag }}">
+          <input type="hidden" name="draft_id" value="{{ card.staged_draft.draft_id }}">
+          <input type="hidden" name="expected_draft_version" value="{{ card.staged_draft.draft_version }}">
+          <div class="field-group">
+            <label for="manual-fallback-body"><strong>{{ t('apps.mail_organizer.mobile_card.draft_body_label') }}</strong></label>
+            <textarea id="manual-fallback-body" name="edited_owner_body" rows="4" required></textarea>
+          </div>
+          <button type="submit" name="dispatch_mode" value="SEND_30S_UNDO" class="btn-primary">
+            {{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=undo_window_seconds) }}
+          </button>
+        </form>
+      </details>
+      {% endif %}
     </section>
     {% endif %}
+
+    {% if timeline_events_view or corroborating_atoms_view %}
+    <details aria-label="{{ t('apps.mail_organizer.a11y.mobile_timeline_360') }}">
+      <summary>
+        <span>{{ t('apps.mail_organizer.mobile_card.timeline_drawer_summary', count=(timeline_events_view | length)) }}</span>
+      </summary>
+      {% if corroborating_atoms_view %}
+      <h3>{{ t('apps.mail_organizer.mobile_card.timeline_atoms_heading') }}</h3>
+      <ul>
+        {% for atom_v in corroborating_atoms_view %}
+        <li>{{ t('apps.mail_organizer.mobile_card.timeline_atom_row', label=atom_v.human_label, value=atom_v.value, channel=atom_v.channel, speaker=atom_v.speaker, date=atom_v.date) }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if timeline_events_view %}
+      <h3>{{ t('apps.mail_organizer.mobile_card.timeline_events_heading') }}</h3>
+      {% for ev_v in timeline_events_view %}
+      <article class="timeline-item">
+        <strong>{{ t('apps.mail_organizer.mobile_card.timeline_event_meta', channel=ev_v.channel, speaker=ev_v.speaker_name, time=ev_v.occurred_short) }}</strong>
+        <p>{{ ev_v.display_text }}</p>
+      </article>
+      {% endfor %}
+      {% endif %}
+    </details>
+    {% endif %}
+
+    <details>
+      <summary>
+        <span>{{ t('apps.mail_organizer.mobile_card.clue_drawer_summary') }}</span>
+      </summary>
+      <form method="post" action="/mail/triage/{{ card_token }}/relook-or-inject" data-ajax-card="true">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field-group">
+          <label for="mobile-clue-mode"><strong>{{ t('apps.mail_organizer.desktop.clue_mode_label') }}</strong></label>
+          <select id="mobile-clue-mode" name="mode">
+            <option value="AUTHORITATIVE_MANUAL_NOTE">{{ t('apps.mail_organizer.desktop.clue_mode_manual_note') }}</option>
+            <option value="ARCHIVE_RELOOK">{{ t('apps.mail_organizer.desktop.clue_mode_relook') }}</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="mobile-clue-note"><strong>{{ t('apps.mail_organizer.desktop.clue_input_label') }}</strong></label>
+          <textarea id="mobile-clue-note" name="query_or_note" rows="2" required></textarea>
+        </div>
+        <button type="submit" data-action="inject-mobile-clue">{{ t('apps.mail_organizer.desktop.clue_submit_btn') }}</button>
+      </form>
+    </details>
+
+    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_escape_actions') }}">
+      <h2>{{ t('apps.mail_organizer.mobile_card.escape_heading') }}</h2>
+      <div class="btn-grid">
+        <form method="post" action="/mail/triage/{{ card_token }}/stage-desktop" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" data-action="stage-for-desktop">{{ t('apps.mail_organizer.mobile_card.stage_desktop_btn') }}</button>
+        </form>
+
+        <form method="post" action="/mail/triage/{{ card_token }}/holding-reply" data-ajax-card="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" data-action="stage-holding-reply">{{ t('apps.mail_organizer.mobile_card.holding_reply_btn') }}</button>
+        </form>
+
+        <form method="post" action="/mail/triage/{{ card_token }}/resolve" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" data-action="mark-resolved">{{ t('apps.mail_organizer.mobile_card.mark_resolved_btn') }}</button>
+        </form>
+      </div>
+    </section>
   </main>
+
   <script>
     (function () {
-      const approveBtn = document.querySelector('[data-action="one-tap-approve"]');
-      const ackBox = document.querySelector('[data-input="acknowledge-amount-mismatch"]');
-      const linkSelect = document.getElementById("unshared-link-action");
-      function syncHoldOverrideState() {
-        if (!approveBtn) return;
-        const mismatchOk = !ackBox || ackBox.checked;
-        const linkOk = !linkSelect || linkSelect.value !== "BLOCK_AWAITING_CHOICE";
-        if ((ackBox || linkSelect) && mismatchOk && linkOk) {
-          approveBtn.disabled = false;
-          approveBtn.removeAttribute("aria-disabled");
+      const voiceUndoStack = [];
+      let activeMediaRecorder = null;
+      let activeMediaStream = null;
+      let recordedChunks = [];
+      let undoTimerId = null;
+
+      function getMainEl() {
+        return document.getElementById("resq-mobile-card");
+      }
+
+      function readDictationLines() {
+        const mainEl = getMainEl();
+        if (!mainEl) return [];
+        try {
+          const parsed = JSON.parse(mainEl.dataset.dictationLines || "[]");
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (_err) {
+          return [];
         }
       }
-      ackBox?.addEventListener("change", syncHoldOverrideState);
-      linkSelect?.addEventListener("change", syncHoldOverrideState);
+
+      function showStatus(msg) {
+        const errBox = document.getElementById("live-error-region");
+        if (errBox) errBox.hidden = true;
+        const box = document.getElementById("live-status-region");
+        const span = document.getElementById("live-status-text");
+        if (box && span) {
+          span.textContent = msg;
+          box.hidden = false;
+        }
+      }
+
+      function showError(msg) {
+        const box = document.getElementById("live-error-region");
+        const span = document.getElementById("live-error-text");
+        if (box && span) {
+          span.textContent = msg;
+          box.hidden = false;
+          box.focus?.();
+        }
+      }
+
+      async function refreshCardInPlace(statusNotice) {
+        const resp = await fetch(window.location.pathname, {
+          headers: { "Accept": "text/html", "Cache-Control": "no-cache" },
+          credentials: "same-origin",
+        });
+        if (!resp.ok) return;
+        const htmlText = await resp.text();
+        const doc = new DOMParser().parseFromString(htmlText, "text/html");
+        const nextMain = doc.getElementById("resq-mobile-card");
+        const currMain = getMainEl();
+        if (nextMain && currMain) {
+          currMain.replaceWith(nextMain);
+          bindInteractiveHandlers();
+          if (statusNotice) showStatus(statusNotice);
+        }
+      }
+
+      function selectSupportedAudioMime() {
+        if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) {
+          return "audio/webm";
+        }
+        const candidates = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/mp4",
+          "audio/ogg;codecs=opus",
+        ];
+        for (const c of candidates) {
+          if (MediaRecorder.isTypeSupported(c)) return c;
+        }
+        return "";
+      }
+
+      function arrayBufferToBase64(buf) {
+        const bytes = new Uint8Array(buf);
+        const chunkSize = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+        }
+        return btoa(parts.join(""));
+      }
+
+      async function submitVoiceDictationPayload(payloadObj) {
+        const mainEl = getMainEl();
+        if (!mainEl) return;
+        const cardToken = mainEl.dataset.cardToken;
+        const csrfToken = mainEl.dataset.csrfToken || "";
+        const etag = mainEl.dataset.etag || "";
+        const priorLines = readDictationLines();
+
+        const resp = await fetch(`/mail/triage/${encodeURIComponent(cardToken)}/voice-dictate`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Requested-With": "fetch",
+            "X-CSRF-Token": csrfToken,
+            "If-Match": etag,
+          },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            existing_dictation: priorLines,
+            ...payloadObj,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showError(data.message || data.error_code || "Voice dictation failed.");
+          return;
+        }
+        voiceUndoStack.push(priorLines);
+        const cmdLabel = data.command_detail
+          ? `${data.applied_command} (${data.command_detail})`
+          : (data.applied_command || "UPDATED");
+        await refreshCardInPlace(`Voice update applied: ${cmdLabel}`);
+        const draftHeading = document.getElementById("staged-draft-heading");
+        if (draftHeading && draftHeading.scrollIntoView) {
+          draftHeading.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        const undoVoiceBtn = document.getElementById("voice-undo-last-btn");
+        if (undoVoiceBtn && voiceUndoStack.length > 0) {
+          undoVoiceBtn.disabled = false;
+        }
+      }
+
+      async function toggleMicRecording(micBtn) {
+        if (activeMediaRecorder && activeMediaRecorder.state === "recording") {
+          activeMediaRecorder.stop();
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showError("Browser microphone API unavailable — use the text/keyboard-mic input below.");
+          document.getElementById("voice-quick-input")?.focus();
+          return;
+        }
+        try {
+          activeMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const mime = selectSupportedAudioMime();
+          activeMediaRecorder = mime
+            ? new MediaRecorder(activeMediaStream, { mimeType: mime })
+            : new MediaRecorder(activeMediaStream);
+          recordedChunks = [];
+          activeMediaRecorder.addEventListener("dataavailable", (ev) => {
+            if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+          });
+          activeMediaRecorder.addEventListener("stop", async () => {
+            const actualMime = activeMediaRecorder?.mimeType || mime || "audio/webm";
+            activeMediaStream?.getTracks().forEach((t) => t.stop());
+            activeMediaStream = null;
+            micBtn.classList.remove("btn-recording");
+            micBtn.setAttribute("aria-pressed", "false");
+            micBtn.textContent = micBtn.dataset.labelRecord || "Record";
+            micBtn.disabled = true;
+            showStatus(micBtn.dataset.statusProcessing || "Transcribing & updating draft in RAM…");
+            try {
+              const blob = new Blob(recordedChunks, { type: actualMime });
+              recordedChunks = [];
+              if (blob.size > 0) {
+                const ab = await blob.arrayBuffer();
+                const b64 = arrayBufferToBase64(ab);
+                await submitVoiceDictationPayload({
+                  audio_base64: b64,
+                  mime_type: actualMime,
+                });
+              }
+            } finally {
+              micBtn.disabled = false;
+            }
+          });
+          activeMediaRecorder.start();
+          micBtn.classList.add("btn-recording");
+          micBtn.setAttribute("aria-pressed", "true");
+          micBtn.textContent = micBtn.dataset.labelStop || "Stop";
+          showStatus(micBtn.dataset.statusRecording || "Recording… Tap Stop to transcribe & apply");
+        } catch (micErr) {
+          const errName = micErr && micErr.name ? ` (${micErr.name})` : "";
+          showError(`Microphone access blocked${errName} — allow Mic for this site in Chrome or use the text command drawer below.`);
+          const subDrawer = document.querySelector("details.sub-drawer");
+          if (subDrawer) subDrawer.open = true;
+          document.getElementById("voice-quick-input")?.focus();
+        }
+      }
+
+      function startUndoCountdownIfActive() {
+        if (undoTimerId) {
+          clearInterval(undoTimerId);
+          undoTimerId = null;
+        }
+        const heading = document.getElementById("undo-countdown-heading");
+        const mainEl = getMainEl();
+        if (!heading || !mainEl) return;
+        let remaining = parseInt(mainEl.dataset.undoSeconds || "30", 10);
+        undoTimerId = setInterval(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            clearInterval(undoTimerId);
+            undoTimerId = null;
+            const nextUrl = mainEl.dataset.nextCardUrl || mainEl.dataset.queueClearUrl || "";
+            if (nextUrl) {
+              window.location.assign(nextUrl);
+            }
+            return;
+          }
+          heading.textContent = `Sending in ${remaining}s grace window`;
+        }, 1000);
+      }
+
+      async function triggerBackgroundSynthesisIfNeeded() {
+        const mainEl = getMainEl();
+        if (!mainEl || mainEl.dataset.needsSynthesis !== "true") return;
+        mainEl.dataset.needsSynthesis = "running";
+        const cardToken = mainEl.dataset.cardToken;
+        const csrfToken = mainEl.dataset.csrfToken || "";
+        try {
+          const resp = await fetch(`/mail/triage/${encodeURIComponent(cardToken)}/synthesize`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "X-Requested-With": "fetch",
+              "X-CSRF-Token": csrfToken,
+            },
+            credentials: "same-origin",
+            body: "{}",
+          });
+          if (resp.ok) {
+            await refreshCardInPlace("360 omnichannel context and grounded draft ready.");
+          }
+        } catch (_err) {
+          /* Non-fatal: manual stage remains available */
+        }
+      }
+
+      function bindInteractiveHandlers() {
+        const mainEl = getMainEl();
+        if (!mainEl) return;
+
+        const approveBtn = mainEl.querySelector('[data-action="one-tap-approve"]');
+        const ackBox = mainEl.querySelector('[data-input="acknowledge-amount-mismatch"]');
+        const linkSelect = document.getElementById("unshared-link-action");
+        function syncHoldOverrideState() {
+          if (!approveBtn) return;
+          const mismatchOk = !ackBox || ackBox.checked;
+          const linkOk = !linkSelect || linkSelect.value !== "BLOCK_AWAITING_CHOICE";
+          if ((ackBox || linkSelect) && mismatchOk && linkOk) {
+            approveBtn.disabled = false;
+            approveBtn.removeAttribute("aria-disabled");
+          }
+        }
+        ackBox?.addEventListener("change", syncHoldOverrideState);
+        linkSelect?.addEventListener("change", syncHoldOverrideState);
+
+        const micBtn = document.getElementById("voice-mic-toggle-btn");
+        micBtn?.addEventListener("click", () => toggleMicRecording(micBtn));
+
+        const quickForm = document.getElementById("voice-quick-command-form");
+        quickForm?.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const inp = document.getElementById("voice-quick-input");
+          const val = (inp?.value || "").trim();
+          if (!val) return;
+          const btn = quickForm.querySelector('button[type="submit"]');
+          if (btn) btn.disabled = true;
+          try {
+            await submitVoiceDictationPayload({ spoken_text_override: val });
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+
+        const clearVoiceBtn = document.getElementById("voice-clear-all-btn");
+        clearVoiceBtn?.addEventListener("click", async () => {
+          await submitVoiceDictationPayload({ spoken_text_override: "clear all" });
+        });
+
+        const undoVoiceBtn = document.getElementById("voice-undo-last-btn");
+        if (undoVoiceBtn) {
+          if (voiceUndoStack.length > 0) undoVoiceBtn.disabled = false;
+          undoVoiceBtn.addEventListener("click", async () => {
+            if (voiceUndoStack.length > 0) {
+              const prevLines = voiceUndoStack.pop() || [];
+              const merged = prevLines.join("\n");
+              await submitVoiceDictationPayload({
+                existing_dictation: [],
+                spoken_text_override: merged || "clear all",
+              });
+            } else {
+              await submitVoiceDictationPayload({ spoken_text_override: "remove last line" });
+            }
+          });
+        }
+
+        mainEl.querySelectorAll("[data-option-gist]").forEach((pillBtn) => {
+          pillBtn.addEventListener("click", async () => {
+            const gist = pillBtn.getAttribute("data-option-gist") || "";
+            if (!gist) return;
+            pillBtn.disabled = true;
+            try {
+              await submitVoiceDictationPayload({ spoken_text_override: gist });
+            } finally {
+              pillBtn.disabled = false;
+            }
+          });
+        });
+
+        mainEl.querySelectorAll('form[data-ajax-card="true"]').forEach((formEl) => {
+          formEl.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            const submitter = ev.submitter instanceof HTMLElement ? ev.submitter : null;
+            const formData = new FormData(formEl);
+            if (submitter && submitter.getAttribute("name")) {
+              formData.set(
+                submitter.getAttribute("name"),
+                submitter.getAttribute("value") || ""
+              );
+            }
+            const payload = {};
+            for (const [k, v] of formData.entries()) {
+              if (k === "attached_vault_ids" || k === "keep_commitment_ids") {
+                if (!Array.isArray(payload[k])) payload[k] = [];
+                payload[k].push(String(v));
+              } else {
+                payload[k] = String(v);
+              }
+            }
+            if (submitter) submitter.setAttribute("disabled", "disabled");
+            try {
+              const resp = await fetch(formEl.action, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+                  "X-Requested-With": "fetch",
+                  "X-CSRF-Token": mainEl.dataset.csrfToken || "",
+                  "If-Match": mainEl.dataset.etag || "",
+                },
+                credentials: "same-origin",
+                body: JSON.stringify(payload),
+              });
+              const data = await resp.json().catch(() => ({}));
+              if (!resp.ok) {
+                showError(data.message || data.error_code || "Action blocked by safety guard.");
+                if (resp.status === 409) {
+                  await refreshCardInPlace();
+                }
+                return;
+              }
+              const autoAdvance = formEl.dataset.autoAdvance === "true";
+              const nextUrl = data.next_card_url || mainEl.dataset.nextCardUrl || mainEl.dataset.queueClearUrl || "";
+              if (autoAdvance && nextUrl) {
+                window.location.assign(nextUrl);
+                return;
+              }
+              await refreshCardInPlace(`Saved (${data.status || data.workflow_state || "OK"}).`);
+            } finally {
+              submitter?.removeAttribute("disabled");
+            }
+          });
+        });
+
+        startUndoCountdownIfActive();
+        triggerBackgroundSynthesisIfNeeded();
+      }
+
+      bindInteractiveHandlers();
     })();
   </script>
+  {% endif %}
 </body>
 </html>

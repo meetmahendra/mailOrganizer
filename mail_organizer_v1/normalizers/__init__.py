@@ -72,8 +72,10 @@ from mail_organizer_v1.normalizers.quote_stripper import (
     strip_quotes_and_boilerplate,
 )
 from mail_organizer_v1.normalizers.spoken_normalizer import (
+    SpokenDictationEditResult,
     SpokenNormalizationResult,
     UtteranceTurn,
+    apply_spoken_dictation_edit,
     extract_canonical_quantities,
     normalize_spoken_transcript,
     normalize_spoken_utterances,
@@ -95,6 +97,8 @@ __all__ = [
     # PROC-N02 Spoken Normalizer
     "UtteranceTurn",
     "SpokenNormalizationResult",
+    "SpokenDictationEditResult",
+    "apply_spoken_dictation_edit",
     "strip_self_corrections",
     "strip_spoken_fillers",
     "extract_canonical_quantities",

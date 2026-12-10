@@ -15,12 +15,15 @@ Why isolated in `platform_ext/` (`SHARED_03` § 1):
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
+import logging
 import re
 import time
-from typing import Any, Final
+from typing import Any, Final, cast
 import uuid
 
 import httpx
@@ -30,9 +33,13 @@ from pydantic import BaseModel, ConfigDict
 
 from core_platform.app.config import settings
 from core_platform.app.llm.cost_tracker import LLMCostTracker, get_llm_cost_tracker
+from core_platform.app.llm.gateway import LLMGateway
+from core_platform.app.llm.gemini_provider import GeminiProvider
 
 from mail_organizer_v1.contracts.enums import SovereigntyMode
 from mail_organizer_v1.platform_ext.vault_pool import zero_bytearray
+
+logger = logging.getLogger("mail_organizer_v1.platform_ext.gemini3_bridge")
 
 EMBEDDING_DIM_256: Final[int] = 256
 _WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9_₹$€£]+")
@@ -207,6 +214,369 @@ def _strip_json_fences(raw_text: str) -> str:
     return cleaned
 
 
+_VALID_THINKING_LEVELS: Final[frozenset[str]] = frozenset(
+    {"MINIMAL", "LOW", "MEDIUM", "HIGH"}
+)
+_THINKING_LEVEL_OVERRIDE_VAR: ContextVar[str | None] = ContextVar(
+    "mo2_gemini_thinking_level_override",
+    default=None,
+)
+
+
+def normalize_gemini_thinking_level(
+    level: str | None,
+    *,
+    default_level: str = "MEDIUM",
+) -> str:
+    """Return canonical uppercase Gemini 3.x `thinkingLevel` (`MEDIUM` default)."""
+    fallback = (
+        default_level.strip().upper()
+        if default_level and default_level.strip().upper() in _VALID_THINKING_LEVELS
+        else "MEDIUM"
+    )
+    cleaned = (level or fallback).strip().upper()
+    return cleaned if cleaned in _VALID_THINKING_LEVELS else fallback
+
+
+def resolve_model_safe_thinking_level(
+    model_id: str | None,
+    level: str | None,
+    *,
+    default_level: str = "MEDIUM",
+) -> str:
+    """Resolve `thinkingLevel` and auto-promote `MINIMAL` -> `LOW` on Gemini 3.8+ / 4.x models."""
+    norm = normalize_gemini_thinking_level(level, default_level=default_level)
+    low_model = (model_id or "").strip().lower()
+    if low_model.startswith("models/"):
+        low_model = low_model[len("models/") :]
+    if norm == "MINIMAL" and (
+        low_model.startswith("gemini-3.8")
+        or low_model.startswith("gemini-3.9")
+        or low_model.startswith("gemini-4")
+    ):
+        return "LOW"
+    return norm
+
+
+@contextmanager
+def override_gemini_thinking_level(level: str | None) -> Iterator[None]:
+    """Temporarily override `Gemini3FastRestProvider` thinking depth for the active async context (e.g. `LOW` on live voice turns)."""
+    if level is None or not level.strip():
+        yield
+        return
+    token = _THINKING_LEVEL_OVERRIDE_VAR.set(
+        normalize_gemini_thinking_level(level, default_level="LOW")
+    )
+    try:
+        yield
+    finally:
+        _THINKING_LEVEL_OVERRIDE_VAR.reset(token)
+
+
+def is_gemini_3_family_model(model_id: str | None) -> bool:
+    """Return True when `model_id` targets a Gemini 3.x / Omni generative model supporting `thinkingConfig`."""
+    low = (model_id or "").strip().lower()
+    if low.startswith("models/"):
+        low = low[len("models/") :]
+    if not low.startswith(("gemini-3", "gemini-omni", "gemini-4")):
+        return False
+    return not any(
+        non_thinking_tag in low
+        for non_thinking_tag in ("-image", "-tts", "embedding", "-transcribe")
+    )
+
+
+def strip_audio_mime_parameters(mime_type: str) -> str:
+    """Normalize parameterized browser MIME strings (e.g. `audio/webm;codecs=opus` -> `audio/webm`)."""
+    base = (mime_type or "").split(";", 1)[0].strip().lower()
+    if base in {"audio/mp4", "audio/x-m4a", "audio/m4a"}:
+        return "audio/mp4"
+    return base or "audio/webm"
+
+
+def _extract_non_thought_text_from_gemini_response(raw_resp: Any) -> str:
+    """Extract the primary non-thought text part from a Gemini `generateContent` JSON response."""
+    if not isinstance(raw_resp, dict):
+        return ""
+    candidates = raw_resp.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first_cand = candidates[0]
+    if not isinstance(first_cand, dict):
+        return ""
+    content = first_cand.get("content")
+    if not isinstance(content, dict):
+        return ""
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    fallback_text = ""
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        txt = part.get("text")
+        if not isinstance(txt, str) or not txt.strip():
+            continue
+        if part.get("thought") is True:
+            if not fallback_text:
+                fallback_text = txt.strip()
+            continue
+        return txt.strip()
+    return fallback_text
+
+
+class Gemini3FastRestProvider(GeminiProvider):  # type: ignore[misc]
+    """Option-B Gemini 3.6+ `BaseLLMProvider` enforcing `thinkingConfig` & async `httpx` timeouts (`0` SDKs)."""
+
+    def __init__(
+        self,
+        api_key: str = "",
+        default_model: str = "gemini-3.6-flash",
+        timeout_seconds: float = 35.0,
+        *,
+        thinking_level: str = "MEDIUM",
+        gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            default_model=default_model,
+            timeout_seconds=max(1.0, float(timeout_seconds)),
+        )
+        self._thinking_level = normalize_gemini_thinking_level(
+            thinking_level, default_level="MEDIUM"
+        )
+        self._gemini_base_url = gemini_base_url.rstrip("/")
+        self._external_client = http_client
+
+    @property
+    def thinking_level(self) -> str:
+        return self._thinking_level
+
+    def set_thinking_level(self, thinking_level: str) -> None:
+        self._thinking_level = normalize_gemini_thinking_level(
+            thinking_level, default_level="MEDIUM"
+        )
+
+    def _build_generation_config(
+        self,
+        *,
+        model_id: str,
+        temperature: float,
+        response_mime_type: str,
+        include_thinking_config: bool = True,
+    ) -> dict[str, Any]:
+        gen_cfg: dict[str, Any] = {
+            "temperature": max(0.0, min(0.2, float(temperature))),
+            "responseMimeType": response_mime_type,
+        }
+        if include_thinking_config and is_gemini_3_family_model(model_id):
+            ctx_override = _THINKING_LEVEL_OVERRIDE_VAR.get()
+            effective_level = resolve_model_safe_thinking_level(
+                model_id,
+                ctx_override if ctx_override is not None else self._thinking_level,
+                default_level=self._thinking_level,
+            )
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": effective_level}
+        return gen_cfg
+
+    async def _post_gemini_async(
+        self,
+        *,
+        model_id: str,
+        contents: list[dict[str, Any]],
+        temperature: float,
+        response_mime_type: str,
+        system_instruction: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.is_available():
+            return None
+        self._last_error = None
+        clean_model = (
+            model_id[len("models/") :]
+            if model_id.startswith("models/")
+            else model_id
+        )
+        url = f"{self._gemini_base_url}/models/{clean_model}:generateContent"
+        own_client = self._external_client is None
+        client = (
+            self._external_client
+            if self._external_client is not None
+            else httpx.AsyncClient(timeout=self._timeout)
+        )
+        try:
+            for attempt_idx, use_thinking_cfg in enumerate((True, False)):
+                payload: dict[str, Any] = {
+                    "contents": contents,
+                    "generationConfig": self._build_generation_config(
+                        model_id=clean_model,
+                        temperature=temperature,
+                        response_mime_type=response_mime_type,
+                        include_thinking_config=use_thinking_cfg,
+                    ),
+                }
+                if system_instruction:
+                    payload["system_instruction"] = {
+                        "parts": [{"text": system_instruction}]
+                    }
+                resp = await client.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": self._api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if (
+                    resp.status_code == 400
+                    and attempt_idx == 0
+                    and is_gemini_3_family_model(clean_model)
+                    and "thinking" in resp.text.lower()
+                ):
+                    continue
+                if resp.status_code != 200:
+                    err_msg = resp.text[:300]
+                    try:
+                        err_body = resp.json()
+                        if isinstance(err_body, dict) and isinstance(
+                            err_body.get("error"), dict
+                        ):
+                            err_msg = str(
+                                err_body["error"].get("message") or err_msg
+                            )
+                    except Exception:
+                        pass
+                    self._last_error = f"HTTP {resp.status_code}: {err_msg}"
+                    logger.warning(
+                        "[Gemini3FastRestProvider] HTTP %s on %s: %s",
+                        resp.status_code,
+                        clean_model,
+                        err_msg,
+                    )
+                    return None
+
+                raw_data = resp.json()
+                text_part = _extract_non_thought_text_from_gemini_response(raw_data)
+                if not text_part:
+                    cands = (
+                        raw_data.get("candidates", [{}])
+                        if isinstance(raw_data, dict)
+                        else [{}]
+                    )
+                    first_c = cands[0] if cands and isinstance(cands[0], dict) else {}
+                    reason = first_c.get("finishReason", "EMPTY_CONTENT")
+                    self._last_error = (
+                        f"Gemini returned empty candidate (finishReason: {reason})"
+                    )
+                    logger.warning("[Gemini3FastRestProvider] %s", self._last_error)
+                    return None
+                cleaned_text = _strip_json_fences(text_part)
+                try:
+                    parsed = json.loads(cleaned_text)
+                    return (
+                        cast(dict[str, Any], parsed)
+                        if isinstance(parsed, dict)
+                        else {"raw_text": text_part}
+                    )
+                except json.JSONDecodeError:
+                    return {"raw_text": text_part}
+            return None
+        except Exception as exc:
+            self._last_error = str(exc)
+            logger.warning("[Gemini3FastRestProvider] Request failed: %s", exc)
+            return None
+        finally:
+            if own_client:
+                await client.aclose()
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        temperature: float = 0.0,
+        response_mime_type: str = "application/json",
+        model: str | None = None,
+        system_instruction: str | None = None,
+    ) -> dict[str, Any] | None:
+        eff_model = model or self._default_model
+        return await self._post_gemini_async(
+            model_id=eff_model,
+            contents=[{"parts": [{"text": prompt}]}],
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+            system_instruction=system_instruction,
+        )
+
+    async def generate_multimodal(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        *,
+        temperature: float = 0.0,
+        mime_type: str = "image/jpeg",
+        model: str | None = None,
+    ) -> dict[str, Any] | None:
+        eff_model = model or self._default_model
+        b64_img = base64.b64encode(image_bytes).decode("ascii")
+        return await self._post_gemini_async(
+            model_id=eff_model,
+            contents=[
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": mime_type, "data": b64_img}},
+                    ]
+                }
+            ],
+            temperature=temperature,
+            response_mime_type="application/json",
+        )
+
+
+def upgrade_gateway_with_gemini3_provider(
+    gateway: LLMGateway,
+    *,
+    timeout_seconds: float = 35.0,
+    thinking_level: str = "MEDIUM",
+    http_client: httpx.AsyncClient | None = None,
+) -> LLMGateway:
+    """Idempotently upgrade a `core_platform` `LLMGateway`'s default `GeminiProvider` to `Gemini3FastRestProvider`."""
+    providers_map = getattr(gateway, "_providers", None)
+    if isinstance(providers_map, dict):
+        curr_gem = providers_map.get("gemini")
+        if curr_gem is not None and type(curr_gem) is GeminiProvider:
+            api_key = str(getattr(curr_gem, "_api_key", "") or settings.GEMINI_API_KEY or "")
+            def_model = str(
+                getattr(curr_gem, "_default_model", "") or settings.GEMINI_MODEL or "gemini-3.6-flash"
+            )
+            providers_map["gemini"] = Gemini3FastRestProvider(
+                api_key=api_key,
+                default_model=def_model,
+                timeout_seconds=timeout_seconds,
+                thinking_level=thinking_level,
+                http_client=http_client,
+            )
+        elif isinstance(curr_gem, Gemini3FastRestProvider):
+            curr_gem.set_thinking_level(thinking_level)
+
+    tenant_cache = getattr(gateway, "_tenant_provider_cache", None)
+    if isinstance(tenant_cache, dict):
+        for t_map in tenant_cache.values():
+            if isinstance(t_map, dict):
+                t_gem = t_map.get("gemini")
+                if t_gem is not None and type(t_gem) is GeminiProvider:
+                    t_map["gemini"] = Gemini3FastRestProvider(
+                        api_key=str(getattr(t_gem, "_api_key", "") or ""),
+                        default_model=str(getattr(t_gem, "_default_model", "") or "gemini-3.6-flash"),
+                        timeout_seconds=timeout_seconds,
+                        thinking_level=thinking_level,
+                        http_client=http_client,
+                    )
+                elif isinstance(t_gem, Gemini3FastRestProvider):
+                    t_gem.set_thinking_level(thinking_level)
+    return gateway
+
+
 class MediaAndEmbeddingBridge:
     """Level-1 Option-B REST bridge for ephemeral RAM audio transcription & `256d` embeddings."""
 
@@ -222,6 +592,7 @@ class MediaAndEmbeddingBridge:
         ollama_base_url: str | None = None,
         audio_model: str | None = None,
         embedding_model: str = "gemini-embedding-001",
+        thinking_level: str = "LOW",
         sovereignty_mode: SovereigntyMode = SovereigntyMode.PLATFORM_MANAGED,
         enable_local_ollama_http: bool = False,
     ) -> None:
@@ -240,8 +611,15 @@ class MediaAndEmbeddingBridge:
             if ollama_base_url
             else str(getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
         )
-        self._audio_model = audio_model or (settings.GEMINI_MODEL or "gemini-2.0-flash")
+        self._audio_model = (
+            audio_model.strip()
+            if audio_model and audio_model.strip()
+            else (settings.GEMINI_MODEL or "gemini-3.6-flash")
+        )
         self._embedding_model = embedding_model
+        self._thinking_level = normalize_gemini_thinking_level(
+            thinking_level, default_level="LOW"
+        )
         self._sovereignty_mode = sovereignty_mode
         self._enable_local_ollama_http = enable_local_ollama_http
 
@@ -273,7 +651,7 @@ class MediaAndEmbeddingBridge:
         b64_audio: str | None = None
 
         try:
-            clean_mime = mime_type.strip().lower() or "audio/ogg"
+            clean_mime = strip_audio_mime_parameters(mime_type)
             if not clean_mime.startswith("audio/"):
                 raise ValueError(f"Unsupported non-audio MIME type '{mime_type}'.")
             if byte_len == 0:
@@ -462,50 +840,67 @@ class MediaAndEmbeddingBridge:
                 return data if isinstance(data, dict) else {"transcript_text": str(data)}
 
             # Default Gemini v1beta generateContent REST payload (0 google-genai SDK import)
-            url = f"{self._gemini_base_url}/models/{self._audio_model}:generateContent"
-            payload: dict[str, Any] = {
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"text": instruction},
-                            {
-                                "inline_data": {
-                                    "mime_type": mime_type,
-                                    "data": b64_audio,
-                                }
-                            },
-                        ],
-                    }
-                ],
-                "generationConfig": {
+            clean_audio_model = (
+                self._audio_model[len("models/") :]
+                if self._audio_model.startswith("models/")
+                else self._audio_model
+            )
+            url = f"{self._gemini_base_url}/models/{clean_audio_model}:generateContent"
+            for attempt_idx, use_thinking_cfg in enumerate((True, False)):
+                gen_cfg: dict[str, Any] = {
                     "temperature": 0.0,
                     "responseMimeType": "application/json",
-                },
-            }
-            resp = await client.post(
-                url,
-                headers={
-                    "x-goog-api-key": api_key,
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            raw_resp = resp.json()
-            candidates = raw_resp.get("candidates") if isinstance(raw_resp, dict) else None
-            if isinstance(candidates, list) and candidates:
-                first_cand = candidates[0]
-                if isinstance(first_cand, dict):
-                    content = first_cand.get("content")
-                    if isinstance(content, dict) and isinstance(content.get("parts"), list):
-                        for part in content["parts"]:
-                            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                                parsed = json.loads(_strip_json_fences(part["text"]))
-                                if isinstance(parsed, dict):
-                                    return parsed
-            if isinstance(raw_resp, dict) and "transcript_text" in raw_resp:
-                return raw_resp
+                }
+                if use_thinking_cfg and is_gemini_3_family_model(clean_audio_model):
+                    eff_audio_level = resolve_model_safe_thinking_level(
+                        clean_audio_model,
+                        self._thinking_level,
+                        default_level="LOW",
+                    )
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": eff_audio_level}
+
+                payload: dict[str, Any] = {
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"text": instruction},
+                                {
+                                    "inline_data": {
+                                        "mime_type": mime_type,
+                                        "data": b64_audio,
+                                    }
+                                },
+                            ],
+                        }
+                    ],
+                    "generationConfig": gen_cfg,
+                }
+                resp = await client.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if (
+                    resp.status_code == 400
+                    and attempt_idx == 0
+                    and is_gemini_3_family_model(clean_audio_model)
+                    and "thinking" in resp.text.lower()
+                ):
+                    continue
+                resp.raise_for_status()
+                raw_resp = resp.json()
+                text_out = _extract_non_thought_text_from_gemini_response(raw_resp)
+                if text_out:
+                    parsed = json.loads(_strip_json_fences(text_out))
+                    if isinstance(parsed, dict):
+                        return parsed
+                if isinstance(raw_resp, dict) and "transcript_text" in raw_resp:
+                    return raw_resp
+                return {"transcript_text": ""}
             return {"transcript_text": ""}
         finally:
             if own_client:
@@ -683,7 +1078,12 @@ class MediaAndEmbeddingBridge:
 __all__ = [
     "EMBEDDING_DIM_256",
     "AudioTranscriptionBridgeResult",
+    "Gemini3FastRestProvider",
     "MediaAndEmbeddingBridge",
+    "is_gemini_3_family_model",
+    "normalize_gemini_thinking_level",
+    "strip_audio_mime_parameters",
+    "upgrade_gateway_with_gemini3_provider",
     "zero_ram_audio_buffer",
     "deterministic_feature_hash_256d",
     "normalize_to_256d_unit_float32",

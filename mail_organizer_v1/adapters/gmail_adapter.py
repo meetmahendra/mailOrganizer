@@ -49,6 +49,9 @@ from mail_organizer_v1.contracts.envelopes import (
     dedup_repeated_text_block,
 )
 from mail_organizer_v1.contracts.ports import ExternalOAuthAndWebhookPort, MailProviderPort
+from mail_organizer_v1.platform_ext.core_google_oauth import (
+    CoreGoogleReauthRequiredError,
+)
 from mail_organizer_v1.platform_ext.vault_cipher import compute_blind_hmac
 
 DEFAULT_GMAIL_BASE_URL: Final[str] = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -394,6 +397,8 @@ class GmailRestAdapter:
         http_client: httpx.AsyncClient | None = None,
         oauth_broker: ExternalOAuthAndWebhookPort | None = None,
         token_refresher: Callable[[str, int], Awaitable[str]] | None = None,
+        core_token_provider: Callable[[str, int, bool], Awaitable[str | None]] | None = None,
+        core_reauth_url_builder: Callable[[str, int], str] | None = None,
         reauth_notifier: Callable[[str, int, str], Awaitable[None] | None] | None = None,
         status_callback: Callable[[str, int, OAuthHealthStatus], None] | None = None,
         outbox: PlatformOutboxQueue | None = None,
@@ -405,6 +410,8 @@ class GmailRestAdapter:
         self._shared_client: httpx.AsyncClient | None = None
         self._oauth_broker = oauth_broker
         self._token_refresher = token_refresher
+        self._core_token_provider = core_token_provider
+        self._core_reauth_url_builder = core_reauth_url_builder
         self._reauth_notifier = reauth_notifier
         self._status_callback = status_callback
         self._outbox = outbox
@@ -507,6 +514,27 @@ class GmailRestAdapter:
         st = self._oauth_states.get(key)
         if st is not None and st.access_token:
             return st.access_token
+        if self._core_token_provider is not None:
+            try:
+                core_tok = await self._core_token_provider(tenant_id.strip(), user_id, False)
+            except CoreGoogleReauthRequiredError as exc:
+                self._set_oauth_status(tenant_id, user_id, OAuthHealthStatus.REAUTH_REQUIRED)
+                reauth_st = self._oauth_states.setdefault(key, _UserOAuthState())
+                reauth_st.last_reauth_url = exc.reauth_url
+                if self._reauth_notifier is not None and exc.reauth_url:
+                    maybe_awaitable = self._reauth_notifier(
+                        tenant_id.strip(), user_id, exc.reauth_url
+                    )
+                    if maybe_awaitable is not None:
+                        await maybe_awaitable
+                raise GmailReauthRequiredError(
+                    str(exc),
+                    oauth_status=OAuthHealthStatus.REAUTH_REQUIRED,
+                    reauth_magic_link_url=exc.reauth_url or None,
+                ) from exc
+            if core_tok and core_tok.strip():
+                self._set_oauth_status(tenant_id, user_id, OAuthHealthStatus.LINKED)
+                return core_tok.strip()
         if self._oauth_broker is not None:
             tok = await self._oauth_broker.get_valid_access_token(
                 tenant_id,
@@ -527,6 +555,12 @@ class GmailRestAdapter:
         st = self._oauth_states.setdefault(key, _UserOAuthState())
 
         try:
+            if self._core_token_provider is not None and not st.access_token:
+                fresh_core = await self._core_token_provider(clean_tid, user_id, True)
+                if fresh_core and fresh_core.strip():
+                    self._set_oauth_status(clean_tid, user_id, OAuthHealthStatus.LINKED)
+                    return fresh_core.strip()
+
             if self._token_refresher is not None:
                 fresh_tok = (await self._token_refresher(clean_tid, user_id)).strip()
                 if not fresh_tok:
@@ -558,10 +592,18 @@ class GmailRestAdapter:
             raise ValueError("invalid_grant: no refresh_token available")
         except Exception as exc:
             self._set_oauth_status(clean_tid, user_id, OAuthHealthStatus.REAUTH_REQUIRED)
-            magic_url = build_magic_link_url(
-                user_id=str(user_id),
-                phone_number=st.user_phone,
-                tenant_id=clean_tid,
+            magic_url = (
+                exc.reauth_url
+                if isinstance(exc, CoreGoogleReauthRequiredError) and exc.reauth_url
+                else (
+                    self._core_reauth_url_builder(clean_tid, user_id)
+                    if self._core_reauth_url_builder is not None and not st.user_phone
+                    else build_magic_link_url(
+                        user_id=str(user_id),
+                        phone_number=st.user_phone,
+                        tenant_id=clean_tid,
+                    )
+                )
             )
             st.last_reauth_url = magic_url
             if self._reauth_notifier is not None:

@@ -61,6 +61,10 @@ from mail_organizer_v1.contracts.privacy import (
     TenantAadCoordinates,
     UnlockedVaultKeys,
 )
+from mail_organizer_v1.platform_ext.core_google_oauth import (
+    CoreGoogleLinkStatus,
+    CoreGoogleOAuthBridge,
+)
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import (
     CLOUD_DRIVE_PROVIDERS,
     ExternalOAuthAndWebhookBroker,
@@ -217,6 +221,7 @@ class ConnectorHubSurfaceService:
         desktop_service: DesktopAndAdminSurfaceService | None = None,
         oauth_broker: ExternalOAuthAndWebhookPort | None = None,
         vault_port: SovereignVaultPort | None = None,
+        core_google_oauth: CoreGoogleOAuthBridge | None = None,
         http_client: httpx.AsyncClient | None = None,
         default_webhook_secret: str = "mo2_ext_webhook_secret",
         redirect_base_url: str = "https://app.mailorganizer.local/integrations/mail-organizer/oauth",
@@ -251,6 +256,7 @@ class ConnectorHubSurfaceService:
             )
         )
         self._default_webhook_secret = default_webhook_secret
+        self._core_google_oauth = core_google_oauth
 
     @property
     def desktop_service(self) -> DesktopAndAdminSurfaceService:
@@ -349,9 +355,23 @@ class ConnectorHubSurfaceService:
                 }
             )
 
+        core_status = (
+            self._core_google_oauth.get_link_status(clean_tid, user_id)
+            if self._core_google_oauth is not None
+            else CoreGoogleLinkStatus(linked=False)
+        )
+
         return {
             "tenant_id": clean_tid,
             "user_id": user_id,
+            "core_google_auth": {
+                "linked": core_status.linked,
+                "google_email": core_status.google_email,
+                "scopes": list(core_status.scopes),
+                "needs_reauth": core_status.needs_reauth,
+                "magic_link_url": core_status.magic_link_url,
+                "source": core_status.source,
+            },
             "connectors": providers_view,
         }
 

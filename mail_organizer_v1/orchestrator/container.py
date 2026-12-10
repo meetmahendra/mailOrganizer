@@ -13,7 +13,7 @@ enterprise adapters, `TriEngineSandwichRouter`, `OutboxTransmitterDispatcher`, a
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +72,9 @@ from mail_organizer_v1.orchestrator.poller_daemon import PollerDaemon
 from mail_organizer_v1.orchestrator.undo_hold_coordinator import (
     OutboxTransmitterDispatcher,
     UndoHoldCoordinator,
+)
+from mail_organizer_v1.platform_ext.core_google_oauth import (
+    CoreGoogleOAuthBridge,
 )
 from mail_organizer_v1.platform_ext.inbound_queue import DurableInboundQueue
 from mail_organizer_v1.platform_ext.media_and_embedding_bridge import (
@@ -227,30 +230,57 @@ class MailOrganizerContainer:
                 or "release100_dev_secret_change_in_prod_32bytes"
             ),
         )
+        self.core_google_oauth: CoreGoogleOAuthBridge = CoreGoogleOAuthBridge(
+            clock=self.clock,
+            http_client=self._http_client,
+            public_base_url=self.settings.orchestrator_public_base_url,
+        )
 
         # ── Level-3 Inference & Level-4 Omnichannel / Enterprise Adapters ─────
         self.priority_limiter: TwoLanePriorityLimiter = TwoLanePriorityLimiter(
             max_low_concurrency=self.settings.two_lane_max_low_concurrency
         )
+        self.media_bridge: MediaAndEmbeddingBridge = MediaAndEmbeddingBridge(
+            http_client=self._http_client,
+            audio_model=self.settings.audio_transcription_model or None,
+            embedding_model=self.settings.embedding_model,
+            thinking_level=self.settings.gemini_voice_thinking_level,
+            sovereignty_mode=self.settings.default_sovereignty_mode,
+        )
         self.inference_port: TriEngineInferencePort = (
             inference_port
             if inference_port is not None
-            else GatewayTriEngineInferenceAdapter(limiter=self.priority_limiter)
+            else GatewayTriEngineInferenceAdapter(
+                limiter=self.priority_limiter,
+                embedding_bridge=self.media_bridge,
+                tenant_id=self.settings.default_tenant_id,
+                sovereignty_mode=self.settings.default_sovereignty_mode,
+                sys2_timeout_seconds=self.settings.sys2_timeout_seconds,
+                thinking_level=self.settings.gemini_thinking_level,
+            )
         )
         self.embedding_port: EmbeddingPort = (
             embedding_port
             if embedding_port is not None
             else GatewayEmbeddingAdapter(
-                bridge=MediaAndEmbeddingBridge(
-                    http_client=self._http_client,
-                    embedding_model=self.settings.embedding_model,
-                    sovereignty_mode=self.settings.default_sovereignty_mode,
-                ),
+                bridge=self.media_bridge,
                 tenant_id=self.settings.default_tenant_id,
                 sovereignty_mode=self.settings.default_sovereignty_mode,
                 clock=self.clock,
             )
         )
+        async def _provide_core_google_token(
+            tenant_id: str, user_id: int, force_refresh: bool
+        ) -> str | None:
+            return await self.core_google_oauth.get_valid_access_token(
+                tenant_id,
+                user_id,
+                force_refresh=force_refresh,
+            )
+
+        def _build_core_google_reauth_url(tenant_id: str, user_id: int) -> str:
+            return self.core_google_oauth.build_reauth_url(tenant_id, user_id)
+
         self.mail_port: MailProviderPort = (
             mail_port
             if mail_port is not None
@@ -258,6 +288,8 @@ class MailOrganizerContainer:
                 base_url=self.settings.gmail_base_url,
                 http_client=self._http_client,
                 oauth_broker=self.oauth_broker,
+                core_token_provider=_provide_core_google_token,
+                core_reauth_url_builder=_build_core_google_reauth_url,
                 clock=self.clock,
             )
         )
@@ -287,10 +319,14 @@ class MailOrganizerContainer:
             else GoogleCalendarAdapter(
                 http_client=self._http_client,
                 oauth_broker=self.oauth_broker,
+                core_token_provider=_provide_core_google_token,
                 clock=self.clock,
             )
         )
         self.audio_adapter: EphemeralRamAudioAdapter = EphemeralRamAudioAdapter(
+            bridge=self.media_bridge,
+            tenant_id=self.settings.default_tenant_id,
+            sovereignty_mode=self.settings.default_sovereignty_mode,
             webhook_secret=self.settings.transcript_webhook_secret,
             http_client=self._http_client,
             clock=self.clock,
@@ -496,12 +532,14 @@ class MailOrganizerContainer:
             Callable[[str, int, str], tuple[str, str, RelationshipTier] | None] | None
         ) = None,
         escrow_key_lookup: Callable[[str], str | None] | None = None,
+        owner_digest_notifier: Callable[[str, int], Awaitable[int]] | None = None,
     ) -> None:
         """Bind optional Level-5 surface callbacks without importing `surfaces` in `orchestrator`."""
         self._surface_overlay_listener = overlay_listener
         self._external_tid_lookup = external_thread_id_lookup
         self._sender_info_lookup = sender_info_lookup
         self._external_escrow_key_lookup = escrow_key_lookup
+        self.poller_daemon.set_owner_digest_notifier(owner_digest_notifier)
 
     def record_thread_meta(
         self,

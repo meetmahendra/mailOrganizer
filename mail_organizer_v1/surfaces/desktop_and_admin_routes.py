@@ -63,6 +63,7 @@ from mail_organizer_v1.adapters.pm_tracker_adapter import (
     sanitize_pm_context_snippet,
     sanitize_title_short,
 )
+from mail_organizer_v1.adapters.transcript_ram_webhooks import EphemeralRamAudioAdapter
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
     AdminOpsAction,
@@ -113,6 +114,7 @@ from mail_organizer_v1.contracts.envelopes import (
     transcript_has_facet_parameter,
 )
 from mail_organizer_v1.contracts.errors import (
+    ConsentRequiredError,
     CrmExportPrivacyBlockedError,
     InvalidHandoverPayloadError,
     MailOrganizerError,
@@ -125,6 +127,7 @@ from mail_organizer_v1.contracts.ports import (
     CrmProviderPort,
     DocumentScannerPort,
     DurableInboundQueuePort,
+    EphemeralAudioPort,
     MailProviderPort,
     PmTrackerPort,
     SovereignVaultPort,
@@ -133,8 +136,10 @@ from mail_organizer_v1.contracts.ports import (
     WhatsAppChannelPort,
 )
 from mail_organizer_v1.contracts.privacy import (
+    ConsentProofEnvelope,
     ContinuityHandoverRequest,
     UnlockedVaultKeys,
+    enforce_dpdp_consent,
 )
 from mail_organizer_v1.domain.commitment_machine import fulfill_commitment_cross_channel
 from mail_organizer_v1.domain.semantic_atom_graph import (
@@ -145,6 +150,7 @@ from mail_organizer_v1.domain.thread_state_machine import (
     ThreadFsmSignal,
     advance_thread_workflow_state,
 )
+from mail_organizer_v1.platform_ext.media_and_embedding_bridge import zero_ram_audio_buffer
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import CLOUD_DRIVE_PROVIDERS
 from mail_organizer_v1.platform_ext.tenant_ref_service import TenantOrgAndKnowledgeService
 from mail_organizer_v1.platform_ext.vault_cipher import (
@@ -173,7 +179,7 @@ from mail_organizer_v1.storage.tenant_models import (
     TenantSharedBase,
     TenantUserTelemetryModel,
 )
-from mail_organizer_v1.storage.vault_models import VaultHeaderModel
+from mail_organizer_v1.storage.vault_models import ConsentAuditModel, VaultHeaderModel
 from mail_organizer_v1.surfaces.mobile_card_routes import (
     MobileCardSurfaceService,
     VerifiedCardTokenClaims,
@@ -542,6 +548,7 @@ class DesktopAndAdminSurfaceService:
         calendar_port: CalendarProviderPort | None = None,
         cloud_drive_port: CloudDrivePort | None = None,
         scanner_port: DocumentScannerPort | None = None,
+        audio_port: EphemeralAudioPort | None = None,
         inference_port: TriEngineInferencePort | None = None,
         vault_port: SovereignVaultPort | None = None,
         cipher: VaultCipherPort | None = None,
@@ -622,6 +629,11 @@ class DesktopAndAdminSurfaceService:
         self._calendar_port = calendar_port
         self._scanner_port: DocumentScannerPort = (
             scanner_port if scanner_port is not None else AttachmentMathOcrAdapter()
+        )
+        self._audio_port: EphemeralAudioPort = (
+            audio_port
+            if audio_port is not None
+            else EphemeralRamAudioAdapter(clock=self._clock)
         )
         self._outbox = outbox
         self._initialized_tenant_binds: set[int] = set()
@@ -813,6 +825,7 @@ class DesktopAndAdminSurfaceService:
         waiting_threads: list[dict[str, Any]] = []
         resolved_threads: list[dict[str, Any]] = []
         rescued_forgotten: list[dict[str, Any]] = []
+        desktop_staged_threads: list[dict[str, Any]] = []
         all_threads = []
 
         if not (skip_column1_zones and selected_thread_id):
@@ -835,8 +848,23 @@ class DesktopAndAdminSurfaceService:
                 "allow_reply_all": not thr.is_bcc_recipient,
                 "card_summary": thr.card_summary or "",
                 "pre_t0_bucket": thr.pre_t0_bucket.value if thr.pre_t0_bucket else None,
+                "desktop_staged_slot_utc": (
+                    format_utc_iso(thr.desktop_staged_slot_utc)
+                    if thr.desktop_staged_slot_utc is not None
+                    else None
+                ),
+                "desktop_staged_slot_short": (
+                    thr.desktop_staged_slot_utc.strftime("%b %d, %H:%M UTC")
+                    if thr.desktop_staged_slot_utc is not None
+                    else None
+                ),
             }
             zones_map[thr.ui_zone.value].append(item_summary)
+            if (
+                thr.desktop_staged_slot_utc is not None
+                and thr.workflow_state != ThreadWorkflowState.RESOLVED
+            ):
+                desktop_staged_threads.append(item_summary)
             if thr.ui_zone == UiZone.BRIEFING_WAITING:
                 if thr.workflow_state == ThreadWorkflowState.RESOLVED:
                     resolved_threads.append(item_summary)
@@ -1258,6 +1286,7 @@ class DesktopAndAdminSurfaceService:
             "waiting_threads": waiting_threads,
             "resolved_threads": resolved_threads,
             "rescued_forgotten": rescued_forgotten,
+            "desktop_staged_threads": desktop_staged_threads,
             "selected_zone": (selected_zone or UiZone.ACTION_QUEUE).value,
             "selected_thread_id": active_tid,
             "active_state": active_state,
@@ -2544,6 +2573,142 @@ class DesktopAndAdminSurfaceService:
             "work_commitments": work_commitments,
         }
 
+    async def capture_workspace_meeting(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        subject: str,
+        transcript_text: str = "",
+        counterparty_handle: str = "",
+        speaker_name: str = "",
+        occurred_at_utc: str = "",
+        audio_buffer: bytearray | None = None,
+        mime_type: str = "audio/webm",
+        all_parties_consented: bool = False,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept Day-1 workspace meeting audio (RAM-zeroed) or transcript + DPDP consent."""
+        clean_tid = tenant_id.strip()
+        clean_subject = subject.strip() or "Captured Meeting Notes"
+        clean_transcript = transcript_text.strip()
+        clean_counterparty = counterparty_handle.strip()
+        clean_speaker = speaker_name.strip()
+        now_utc = self._clock.now_utc()
+        eff_occurred = occurred_at_utc.strip() or now_utc.isoformat()
+
+        max_audio_bytes = 25 * 1024 * 1024
+        if audio_buffer is not None and len(audio_buffer) > max_audio_bytes:
+            zero_ram_audio_buffer(audio_buffer)
+            raise ValueError("Uploaded meeting audio exceeds 25 MB limit.")
+
+        try:
+            content_seed = (
+                bytes(audio_buffer)
+                if audio_buffer is not None and len(audio_buffer) > 0
+                else f"{clean_subject}|{clean_counterparty}|{clean_transcript}|{eff_occurred}".encode("utf-8")
+            )
+            proof_sha256 = hashlib.sha256(content_seed).hexdigest()
+            ext_ref_id = f"ws_meeting:{proof_sha256[:24]}"
+
+            consent_env = ConsentProofEnvelope(
+                channel=ChannelKind.MEETING_AUDIO,
+                external_ref_id=ext_ref_id,
+                policy_mode=DpdpConsentMode.ALL_PARTY_CONSENT,
+                all_parties_consented=bool(all_parties_consented),
+                proof_payload_sha256=proof_sha256,
+                recorded_at_utc=now_utc,
+            )
+
+            keys = self._card_service.resolve_keys(clean_tid, user_id)
+            if not consent_env.all_parties_consented:
+                async with self._card_service.open_vault_session(
+                    clean_tid, user_id, write=True
+                ) as session:
+                    ext_hmac = self._cipher.blind_hmac(ext_ref_id, keys.k_hmac)
+                    session.add(
+                        ConsentAuditModel(
+                            audit_id=str(uuid.uuid4()),
+                            channel=ChannelKind.MEETING_AUDIO.value,
+                            external_ref_hmac=ext_hmac,
+                            policy_mode=DpdpConsentMode.ALL_PARTY_CONSENT.value,
+                            consent_granted=0,
+                            proof_sha256=proof_sha256[:64].ljust(64, "0"),
+                            recorded_at_utc=format_utc_iso(now_utc),
+                        )
+                    )
+                    session.flush()
+                raise ConsentRequiredError(
+                    "DPDP all-party consent attestation is required before meeting ingestion."
+                )
+
+            enforce_dpdp_consent(consent_env)
+
+            if not clean_transcript and (audio_buffer is None or len(audio_buffer) == 0):
+                raise ValueError(
+                    "Provide meeting transcript text or an audio recording to capture."
+                )
+
+            async with self._card_service.open_vault_session(
+                clean_tid, user_id, write=True
+            ) as session:
+                prof_repo = VaultProfileAndConsentRepo(
+                    session, self._cipher, keys, clock=self._clock
+                )
+                prof_repo.record_consent_audit(consent_env)
+
+            if audio_buffer is not None and len(audio_buffer) > 0:
+                tr_res = await self._audio_port.transcribe_and_zero_ram_buffer(
+                    audio_buffer,
+                    mime_type.strip() or "audio/webm",
+                    consent_env,
+                )
+                transcribed = tr_res.transcript_text.strip()
+                if transcribed:
+                    clean_transcript = (
+                        f"{clean_transcript}\n{transcribed}".strip()
+                        if clean_transcript
+                        else transcribed
+                    )
+
+            job_payload_dict: dict[str, Any] = {
+                "tenant_id": clean_tid,
+                "user_id": user_id,
+                "provider": "workspace_capture",
+                "channel": ChannelKind.MEETING_AUDIO.value,
+                "external_ref_id": ext_ref_id,
+                "subject": clean_subject,
+                "occurred_at_utc": eff_occurred,
+                "transcript_text": clean_transcript,
+                "consent_proof_sha256": proof_sha256,
+            }
+            if clean_speaker:
+                job_payload_dict["speaker_name"] = clean_speaker
+            if clean_counterparty:
+                job_payload_dict["counterparty_handle"] = clean_counterparty
+            if thread_id and thread_id.strip():
+                job_payload_dict["thread_id"] = thread_id.strip()
+
+            job_id = await self._inbound_queue.enqueue_idempotent(
+                tenant_id=clean_tid,
+                user_id=user_id,
+                job_kind=QueueJobKind.MEETING_TRANSCRIPT,
+                idempotency_key=f"{QueueJobKind.MEETING_TRANSCRIPT.value}|{clean_tid}|{ext_ref_id}",
+                payload_json=json.dumps(job_payload_dict, separators=(",", ":")),
+                priority=3,
+            )
+            return {
+                "status": "ACCEPTED",
+                "provider": "workspace_capture",
+                "job_id": job_id,
+                "job_kind": QueueJobKind.MEETING_TRANSCRIPT.value,
+                "external_ref_id": ext_ref_id,
+                "ram_buffer_zeroed": True,
+            }
+        finally:
+            if audio_buffer is not None:
+                zero_ram_audio_buffer(audio_buffer)
+
 
 # ============================================================================
 # FastAPI Router Factory (`PROC-U05` & `PROC-U06`)
@@ -3444,6 +3609,88 @@ def create_desktop_and_admin_router(
             return JSONResponse(status_code=200, content=res)
         except MailOrganizerError as exc:
             return mail_error_to_json_response(exc)
+
+    # ── 12. Day-1 Workspace Meeting / Audio Capture (`POST /api/meetings/capture`) ──
+    @router.post("/api/meetings/capture")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/meetings/capture")
+    async def post_capture_workspace_meeting(
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        audio_ram_buf: bytearray | None = None
+        try:
+            ctype = (request.headers.get("content-type") or "").lower()
+            thread_id_val = ""
+            if "multipart/form-data" in ctype:
+                form = await request.form()
+                form_csrf = str(form.get("csrf_token") or "")
+                enforce_csrf_double_submit(request, {"csrf_token": form_csrf})
+                subject_val = str(form.get("subject") or "")
+                counterparty_val = str(form.get("counterparty_handle") or "")
+                speaker_val = str(form.get("speaker_name") or "")
+                occurred_val = str(form.get("occurred_at_utc") or "")
+                transcript_val = str(form.get("transcript_text") or "")
+                thread_id_val = str(form.get("thread_id") or "").strip()
+                consented_val = coerce_bool(form.get("all_parties_consented"), False)
+                mime_val = str(form.get("mime_type") or "audio/webm")
+                upload = form.get("audio_file")
+                if upload is not None and hasattr(upload, "read"):
+                    raw_upload = await upload.read()
+                    if isinstance(raw_upload, (bytes, bytearray)) and len(raw_upload) > 0:
+                        audio_ram_buf = bytearray(raw_upload)
+                    upload_ctype = str(getattr(upload, "content_type", "") or "").strip()
+                    if upload_ctype:
+                        mime_val = upload_ctype
+            else:
+                payload = await parse_json_or_form_payload(request)
+                enforce_csrf_double_submit(request, payload)
+                subject_val = str(payload.get("subject") or "")
+                counterparty_val = str(payload.get("counterparty_handle") or "")
+                speaker_val = str(payload.get("speaker_name") or "")
+                occurred_val = str(payload.get("occurred_at_utc") or "")
+                transcript_val = str(payload.get("transcript_text") or "")
+                thread_id_val = str(payload.get("thread_id") or "").strip()
+                consented_val = coerce_bool(payload.get("all_parties_consented"), False)
+                mime_val = str(payload.get("mime_type") or "audio/webm")
+                raw_b64 = payload.get("audio_base64")
+                if isinstance(raw_b64, str) and raw_b64.strip():
+                    import base64 as _b64
+
+                    audio_ram_buf = bytearray(_b64.b64decode(raw_b64.strip().encode("ascii")))
+
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            res = await svc.capture_workspace_meeting(
+                tenant_id=tid,
+                user_id=uid,
+                subject=subject_val,
+                transcript_text=transcript_val,
+                counterparty_handle=counterparty_val,
+                speaker_name=speaker_val,
+                occurred_at_utc=occurred_val,
+                audio_buffer=audio_ram_buf,
+                mime_type=mime_val,
+                all_parties_consented=consented_val,
+                thread_id=thread_id_val or None,
+            )
+            if prefers_html_redirect(request):
+                redir_url = (
+                    f"{ADMIN_APP_PREFIX}/workspace?thread_id={thread_id_val}"
+                    if thread_id_val
+                    else f"{ADMIN_APP_PREFIX}/workspace"
+                )
+                return RedirectResponse(url=redir_url, status_code=303)
+            return JSONResponse(status_code=202, content=res)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
+            )
+        finally:
+            if audio_ram_buf is not None:
+                zero_ram_audio_buffer(audio_ram_buf)
 
     return router
 

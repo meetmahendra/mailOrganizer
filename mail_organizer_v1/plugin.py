@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from datetime import timedelta
 import json
 import logging
 from pathlib import Path
@@ -24,6 +25,8 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import Engine
 
+from core_platform.app.common.phone_validator import normalize_phone_number
+from core_platform.app.ingress.whatsapp_outbound import resolve_whatsapp_credentials
 from core_platform.app.outbox.queue import PlatformOutboxQueue, get_platform_outbox
 from core_platform.app.plugin_engine.base_plugin import BaseApplication
 from core_platform.app.ui.contracts import NavItem, StatusInfo
@@ -80,6 +83,68 @@ from mail_organizer_v1.surfaces.whatsapp_surface import (
 
 logger = logging.getLogger("mail_organizer_v1.plugin")
 
+VOICE_SURFACE_PERMISSIONS_POLICY: bytes = (
+    b"camera=(self), geolocation=(self), microphone=(self)"
+)
+_VOICE_SURFACE_PATH_PREFIXES: tuple[str, ...] = (
+    "/mail/triage/",
+    "/mail/voice-brief/",
+)
+
+
+class _MailVoicePermissionsPolicyMiddleware:
+    """Outer pure-ASGI middleware enabling self-origin microphone capture on ResQ & Vocal Brief pages."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or not str(scope.get("path") or "").startswith(
+            _VOICE_SURFACE_PATH_PREFIXES
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_mic_policy(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                filtered = [
+                    (k, v)
+                    for k, v in raw_headers
+                    if bytes(k).lower() != b"permissions-policy"
+                ]
+                filtered.append((b"permissions-policy", VOICE_SURFACE_PERMISSIONS_POLICY))
+                message = {**message, "headers": filtered}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_mic_policy)
+
+
+def install_voice_microphone_permissions_middleware(target_app: Any | None = None) -> bool:
+    """Idempotently wrap host FastAPI `app` so `/mail/triage/*` & `/mail/voice-brief/*` permit `microphone=(self)`."""
+    app_obj = target_app
+    if app_obj is None:
+        cp_main = sys.modules.get("core_platform.main")
+        app_obj = getattr(cp_main, "app", None) if cp_main is not None else None
+    if app_obj is None:
+        return False
+    if getattr(app_obj, "_mo2_mic_policy_installed", False):
+        return True
+    try:
+        if getattr(app_obj, "middleware_stack", None) is None and hasattr(
+            app_obj, "add_middleware"
+        ):
+            app_obj.add_middleware(_MailVoicePermissionsPolicyMiddleware)
+        elif getattr(app_obj, "middleware_stack", None) is not None:
+            app_obj.middleware_stack = _MailVoicePermissionsPolicyMiddleware(
+                app_obj.middleware_stack
+            )
+        setattr(app_obj, "_mo2_mic_policy_installed", True)
+        return True
+    except Exception as exc:
+        logger.debug("[MailOrganizerApplication] Mic policy middleware install skipped: %s", exc)
+        return False
+
 
 def _ensure_compat_apps_namespace_path() -> None:
     """Ensure `apps.mail_organizer` resolves to this V2 distribution even alongside editable monorepos."""
@@ -93,7 +158,10 @@ def _ensure_compat_apps_namespace_path() -> None:
     pkg_path = getattr(apps_pkg, "__path__", None)
     target = str(compat_apps_dir)
     if pkg_path is not None and target not in pkg_path:
-        pkg_path.insert(0, target)
+        if isinstance(pkg_path, list):
+            pkg_path.insert(0, target)
+        elif hasattr(pkg_path, "append"):
+            pkg_path.append(target)
         for mod_key in [
             k
             for k in list(sys.modules)
@@ -105,37 +173,155 @@ def _ensure_compat_apps_namespace_path() -> None:
 
 
 class _MailOrganizerWhatsAppDispatchBridge:
-    """Host `whatsapp_router.py` bridge exposing `async dispatch(msg, context) -> str`."""
+    """Host `whatsapp_router.py` bridge exposing `async dispatch(msg, context) -> dict | str`."""
 
-    def __init__(self, container: MailOrganizerContainer) -> None:
+    def __init__(
+        self,
+        container: MailOrganizerContainer,
+        *,
+        whatsapp_surface: WhatsAppSurfaceService | None = None,
+        owner_phone_resolver: Callable[[str, int], str | None] | None = None,
+    ) -> None:
         self._container = container
+        self._whatsapp_surface = whatsapp_surface
+        self._owner_phone_resolver = owner_phone_resolver
 
-    async def dispatch(
+    def _extract_interactive_id_and_text(
         self,
         msg: Mapping[str, Any],
-        context: Mapping[str, Any] | None = None,
-    ) -> str:
-        ctx = context or {}
-        tenant_id = str(
-            ctx.get("tenant_id") or self._container.settings.default_tenant_id
-        ).strip()
-        user_id = int(ctx.get("user_id") or 1)
-        sender_phone = str(
-            ctx.get("sender_phone") or msg.get("from") or "+910000000000"
-        ).strip()
-        msg_id = str(
-            msg.get("id")
-            or f"wa_host_{int(self._container.clock.now_utc().timestamp())}"
+        ctx: Mapping[str, Any],
+    ) -> tuple[str | None, str]:
+        raw_inter_id = ctx.get("interactive_reply_id")
+        inter_id = (
+            str(raw_inter_id).strip()
+            if isinstance(raw_inter_id, str) and raw_inter_id.strip()
+            else None
         )
-
         text_body = ""
         if isinstance(msg.get("text"), Mapping):
             text_body = str(msg["text"].get("body") or "")
         elif isinstance(msg.get("body"), str):
             text_body = str(msg["body"])
+        elif isinstance(msg.get("interactive"), Mapping):
+            inter_obj = msg["interactive"]
+            btn_rep = inter_obj.get("button_reply")
+            lst_rep = inter_obj.get("list_reply")
+            if isinstance(btn_rep, Mapping):
+                inter_id = inter_id or str(btn_rep.get("id") or "").strip() or None
+                text_body = str(btn_rep.get("title") or inter_id or "")
+            elif isinstance(lst_rep, Mapping):
+                inter_id = inter_id or str(lst_rep.get("id") or "").strip() or None
+                text_body = str(lst_rep.get("title") or inter_id or "")
+        return inter_id, text_body
+
+    def _resolve_vault_coord_and_owner_flag(
+        self,
+        sender_phone: str,
+        ctx: Mapping[str, Any],
+        inter_id: str | None,
+    ) -> tuple[str, int, bool]:
+        canon_sender = canonicalize_handle(sender_phone)
+        explicit_tid = str(
+            ctx.get("tenant_id") or self._container.settings.default_tenant_id
+        ).strip()
+        raw_uid = ctx.get("user_id")
+        has_registered_ctx_user = ctx.get("user") is not None and raw_uid is not None
+
+        override_raw = self._container.settings.owner_whatsapp_phone_override.strip()
+        canon_override = ""
+        if override_raw:
+            try:
+                canon_override = canonicalize_handle(normalize_phone_number(override_raw))
+            except Exception:
+                canon_override = canonicalize_handle(override_raw)
+
+        # Check known unlocked vaults for self_aliases match or single-vault simulation match
+        known_users = self._container.list_known_users()
+        for k_tid, k_uid in known_users:
+            entry = self._container.vault_pool.get_active_entry(k_tid, k_uid)
+            if entry is not None and entry.unlocked_keys is not None:
+                sess = entry.session_factory()
+                try:
+                    prof = VaultProfileAndConsentRepo(
+                        sess,
+                        self._container.cipher,
+                        entry.unlocked_keys,
+                        clock=self._container.clock,
+                    ).get_user_profile(k_uid)
+                    if prof is not None and canon_sender in {
+                        canonicalize_handle(a) for a in prof.self_aliases
+                    }:
+                        return k_tid, k_uid, True
+                except Exception:
+                    pass
+                finally:
+                    sess.close()
+
+        if has_registered_ctx_user:
+            uid_int = int(raw_uid)  # type: ignore[arg-type]
+            return explicit_tid, uid_int, True
+
+        if canon_override and canon_sender == canon_override:
+            if raw_uid is not None:
+                return explicit_tid, int(raw_uid), True
+            matching_tid = [pair for pair in known_users if pair[0] == explicit_tid]
+            if len(matching_tid) == 1:
+                return matching_tid[0][0], matching_tid[0][1], True
+            if len(known_users) == 1:
+                return known_users[0][0], known_users[0][1], True
+            return explicit_tid, 1, True
+
+        eff_uid = int(raw_uid) if raw_uid is not None else 1
+        if self._owner_phone_resolver is not None:
+            resolved_owner = self._owner_phone_resolver(explicit_tid, eff_uid)
+            if resolved_owner and canonicalize_handle(resolved_owner) == canon_sender:
+                return explicit_tid, eff_uid, True
+
+        if inter_id and inter_id.startswith("mo2_btn:") and raw_uid is not None:
+            return explicit_tid, eff_uid, True
+
+        return explicit_tid, eff_uid, False
+
+    async def dispatch(
+        self,
+        msg: Mapping[str, Any],
+        context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | str:
+        ctx = context or {}
+        sender_phone = str(
+            ctx.get("sender_phone") or msg.get("from") or "+910000000000"
+        ).strip()
+        inter_id, text_body = self._extract_interactive_id_and_text(msg, ctx)
+        tenant_id, user_id, is_owner = self._resolve_vault_coord_and_owner_flag(
+            sender_phone, ctx, inter_id
+        )
 
         self._container.ensure_user_vault(tenant_id, user_id)
+
+        if is_owner and self._whatsapp_surface is not None:
+            base_url_raw = ctx.get("base_url")
+            base_url_override = (
+                str(base_url_raw).strip()
+                if isinstance(base_url_raw, str) and base_url_raw.strip()
+                else None
+            )
+            return await self._whatsapp_surface.build_owner_router_reply(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                owner_phone_e164=sender_phone,
+                text_body=text_body,
+                interactive_reply_id=inter_id,
+                base_url_override=base_url_override,
+            )
+
+        msg_id = str(
+            msg.get("id")
+            or f"wa_host_{int(self._container.clock.now_utc().timestamp())}"
+        )
         now_utc = self._container.clock.now_utc()
+        headers_map: dict[str, str] = {"X-Host-Bridge": "whatsapp_router"}
+        if inter_id:
+            headers_map["X-WA-Interactive-Id"] = inter_id
         env = RawIngressEnvelope(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -148,7 +334,7 @@ class _MailOrganizerWhatsAppDispatchBridge:
             to_handles=(),
             cc_handles=(),
             bcc_detected=False,
-            headers_map={"X-Host-Bridge": "whatsapp_router"},
+            headers_map=headers_map,
             spf_dkim_status="META_WEBHOOK_VERIFIED",
             subject="WhatsApp Message",
             body_text=text_body,
@@ -197,6 +383,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         "commitment",
         "briefing",
         "chase",
+        "mo2_btn",
     ]
     dashboard_url: str = "/admin/apps/mail-organizer/workspace"
     has_poller: bool = True
@@ -240,6 +427,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             cloud_drive_port=c.cloud_drive_port,
             whatsapp_port=c.whatsapp_port,
             calendar_port=c.calendar_port,
+            audio_port=c.audio_port,
             inference_port=c.inference_port,
             on_demand_synthesizer=(
                 c.enrichment_worker.synthesize_thread_with_omnichannel_context
@@ -266,6 +454,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
                 calendar_port=c.calendar_port,
                 cloud_drive_port=c.cloud_drive_port,
                 scanner_port=c.scanner_port,
+                audio_port=c.audio_port,
                 inference_port=c.inference_port,
                 vault_port=c.vault_pool,
                 cipher=c.cipher,
@@ -281,6 +470,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             desktop_service=self.desktop_service,
             oauth_broker=c.oauth_broker,
             vault_port=c.vault_pool,
+            core_google_oauth=c.core_google_oauth,
             http_client=c._http_client,
             default_webhook_secret=c.settings.ext_webhook_secret,
             redirect_base_url=(
@@ -296,6 +486,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         )
         self.whatsapp_surface: WhatsAppSurfaceService = WhatsAppSurfaceService(
             card_service=self.card_service,
+            vocal_service=self.vocal_service,
             inbound_queue=c.inbound_queue,
             whatsapp_adapter=(
                 c.whatsapp_port
@@ -309,6 +500,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             transcript_webhook_secret=c.settings.transcript_webhook_secret,
             jwt_secret=c._jwt_secret,
             base_url=c.settings.orchestrator_public_base_url,
+            cta_url_webview_mode=c.settings.wa_cta_url_webview_mode,
             clock=c.clock,
         )
         self.mcp_server: CqrsMcpToolServer = CqrsMcpToolServer(
@@ -357,6 +549,57 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
                 tid, uid, thr_id, curr_ov if isinstance(curr_ov, ThreadCardOverlayMeta) else curr_ov
             )
 
+        async def _notify_owner_digest(tid: str, uid: int) -> int:
+            owner_phone = self.resolve_owner_real_whatsapp_phone(
+                tid, uid, require_live_transport=True
+            )
+            if not owner_phone:
+                return 0
+            in_active_meeting = False
+            continuous_busy_until_utc = None
+            next_meeting_start_utc = None
+            next_meeting_participants: list[str] = []
+            if c.calendar_port is not None:
+                try:
+                    now_utc = c.clock.now_utc()
+                    windows = await c.calendar_port.get_busy_and_upcoming_windows(
+                        tid, uid, now_utc, now_utc + timedelta(hours=4)
+                    )
+                    for win in windows:
+                        raw_start = win.get("start_utc")
+                        raw_end = win.get("end_utc")
+                        if raw_start is None or raw_end is None:
+                            continue
+                        from mail_organizer_v1.platform_ext.vault_pool import parse_utc_iso
+
+                        st = raw_start if hasattr(raw_start, "tzinfo") else parse_utc_iso(str(raw_start))
+                        en = raw_end if hasattr(raw_end, "tzinfo") else parse_utc_iso(str(raw_end))
+                        if st <= now_utc < en:
+                            in_active_meeting = True
+                            if continuous_busy_until_utc is None or en > continuous_busy_until_utc:
+                                continuous_busy_until_utc = en
+                        elif st > now_utc and (
+                            next_meeting_start_utc is None or st < next_meeting_start_utc
+                        ):
+                            next_meeting_start_utc = st
+                            raw_parts = win.get("participants") or win.get("attendees") or ()
+                            if isinstance(raw_parts, (list, tuple)):
+                                next_meeting_participants = [str(p) for p in raw_parts if str(p).strip()]
+                except Exception:
+                    pass
+            res = await self.whatsapp_surface.dispatch_paced_owner_digest_if_due(
+                tenant_id=tid,
+                user_id=uid,
+                owner_phone_e164=owner_phone,
+                in_active_meeting=in_active_meeting,
+                continuous_busy_until_utc=continuous_busy_until_utc,
+                next_meeting_start_utc=next_meeting_start_utc,
+                next_meeting_participants=next_meeting_participants,
+            )
+            return int(res.get("dispatched", 0))
+
+        c.whatsapp_adapter.set_real_meta_phone_predicate(self._is_real_meta_owner_phone)
+
         c.attach_surface_bridges(
             overlay_listener=_sync_overlay,
             external_thread_id_lookup=lambda tid, uid, thr_id: (
@@ -368,10 +611,15 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
                 self.card_service.get_thread_overlay(tid, uid, thr_id).recipient_tier,
             ),
             escrow_key_lookup=lambda tid: self.desktop_service._escrow_private_keys.get(tid),
+            owner_digest_notifier=_notify_owner_digest,
         )
 
         self._ui_router: APIRouter | None = None
-        self._wa_bridge = _MailOrganizerWhatsAppDispatchBridge(self._container)
+        self._wa_bridge = _MailOrganizerWhatsAppDispatchBridge(
+            self._container,
+            whatsapp_surface=self.whatsapp_surface,
+            owner_phone_resolver=self.resolve_owner_real_whatsapp_phone,
+        )
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._startup_reaper_task: asyncio.Task[Any] | None = None
         self._poller_active: bool = False
@@ -417,6 +665,7 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         combined.include_router(
             create_whatsapp_and_webhook_router(self.whatsapp_surface)
         )
+        install_voice_microphone_permissions_middleware()
 
         self._ui_router = combined
         return combined
@@ -469,20 +718,111 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
 
     # ── WhatsApp Multiplexer & Outbox Synchronizer Hooks ──────────────────────
 
+    def _has_live_meta_waba_credentials(self, tenant_id: str | None = None) -> bool:
+        tok, pid = resolve_whatsapp_credentials(tenant_id=tenant_id)
+        return bool(tok and pid)
+
+    def resolve_owner_real_whatsapp_phone(
+        self,
+        tenant_id: str,
+        user_id: int,
+        *,
+        require_live_transport: bool = False,
+    ) -> str | None:
+        """Resolve the owner's real E.164 WhatsApp phone (via `MO2_OWNER_WHATSAPP_PHONE_OVERRIDE` or `UserIdentityService`)."""
+        override_raw = self._container.settings.owner_whatsapp_phone_override.strip()
+        if override_raw:
+            try:
+                norm_ov = str(normalize_phone_number(override_raw))
+            except Exception:
+                norm_ov = ""
+            if norm_ov:
+                if require_live_transport and (
+                    self._container.whatsapp_port is self._container.whatsapp_adapter
+                    and self._container.whatsapp_adapter._is_custom_sandbox_graph()
+                    and not self._has_live_meta_waba_credentials(tenant_id)
+                ):
+                    return None
+                return norm_ov
+
+        if not self._has_live_meta_waba_credentials(tenant_id):
+            return None
+
+        try:
+            from core_platform.app.identity.service import UserIdentityService
+
+            svc = UserIdentityService._instance
+            if svc is None:
+                return None
+            user = svc.get_user_by_id(user_id)
+            if (
+                user is not None
+                and getattr(user, "status", "active") == "active"
+                and (not user.tenant_id or user.tenant_id == tenant_id)
+                and getattr(user, "phone_number", "")
+            ):
+                norm_u = str(normalize_phone_number(str(user.phone_number)))
+                digits = "".join(ch for ch in norm_u if ch.isdigit())
+                if len(digits) >= 8:
+                    return norm_u
+        except Exception:
+            return None
+        return None
+
+    def _is_real_meta_owner_phone(self, norm_phone: str) -> bool:
+        """Return True iff `norm_phone` belongs to the real-phone owner and live Meta WABA credentials exist."""
+        canon_target = canonicalize_handle(norm_phone)
+        if not canon_target:
+            return False
+        override_raw = self._container.settings.owner_whatsapp_phone_override.strip()
+        if override_raw:
+            try:
+                canon_ov = canonicalize_handle(normalize_phone_number(override_raw))
+            except Exception:
+                canon_ov = canonicalize_handle(override_raw)
+            if canon_ov == canon_target and self._has_live_meta_waba_credentials(
+                self._container.settings.default_tenant_id
+            ):
+                return True
+        for tid, uid in self._container.list_known_users():
+            resolved = self.resolve_owner_real_whatsapp_phone(
+                tid, uid, require_live_transport=True
+            )
+            if resolved and canonicalize_handle(resolved) == canon_target:
+                return True
+        return False
+
     def get_whatsapp_handler(self) -> Any:
         return self._wa_bridge
 
     def has_active_session(self, sender_id: str) -> bool:
-        """Return True if any unlocked vault has an open `WHATSAPP` `O1` chase for `sender_id`."""
+        """Return True if `sender_id` is the configured real owner phone or has an open `WHATSAPP` `O1` chase."""
         canon = canonicalize_handle(sender_id)
         if not canon:
             return False
+        override_raw = self._container.settings.owner_whatsapp_phone_override.strip()
+        if override_raw:
+            try:
+                if canonicalize_handle(normalize_phone_number(override_raw)) == canon:
+                    return True
+            except Exception:
+                pass
         for tid, uid in self._container.list_known_users():
             entry = self._container.vault_pool.get_active_entry(tid, uid)
             if entry is None or entry.unlocked_keys is None:
                 continue
             sess = entry.session_factory()
             try:
+                prof = VaultProfileAndConsentRepo(
+                    sess,
+                    self._container.cipher,
+                    entry.unlocked_keys,
+                    clock=self._container.clock,
+                ).get_user_profile(uid)
+                if prof is not None and canon in {
+                    canonicalize_handle(a) for a in prof.self_aliases
+                }:
+                    return True
                 repo = DraftAndChaseRepo(
                     sess,
                     self._container.cipher,
@@ -549,6 +889,11 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
         access_token = info.get("access_token")
         refresh_token = info.get("refresh_token")
         email_addr = str(info.get("email") or "").strip().lower()
+        if not email_addr and provider.strip().lower() in ("google", "gmail"):
+            core_status = self._container.core_google_oauth.get_link_status(
+                tenant_id, int(user_id)
+            )
+            email_addr = core_status.google_email.strip().lower()
         if access_token or refresh_token:
             try:
                 prv_enum = ExternalProviderKey(provider.strip().lower())
@@ -687,14 +1032,65 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
     def _prune_finished_tasks(self) -> None:
         self._bg_tasks = [t for t in self._bg_tasks if not t.done()]
 
+    async def reconcile_core_google_accounts(self) -> int:
+        """Ensure vaults & idempotent `BOOTSTRAP` exist for Core Google-linked entitled users."""
+        linked_users = self._container.core_google_oauth.list_entitled_google_linked_users(
+            cartridge_id=self.app_id
+        )
+        reconciled = 0
+        for tid, uid, g_email in linked_users:
+            keys: UnlockedVaultKeys = self._container.ensure_user_vault(tid, uid)
+            needs_bootstrap = False
+            async with self._container.vault_pool.acquire_user_session(
+                tid, uid, write=False
+            ) as handle:
+                prof_repo = VaultProfileAndConsentRepo(
+                    handle.session,
+                    self._container.cipher,
+                    keys,
+                    clock=self._container.clock,
+                )
+                prof = prof_repo.get_user_profile(uid)
+                if prof is None or prof.bootstrap_completed_utc is None:
+                    needs_bootstrap = True
+            if needs_bootstrap:
+                bootstrap_payload = json.dumps(
+                    {
+                        "provider": "google",
+                        "email": g_email.strip().lower(),
+                        "owner_title": "Account Owner",
+                        "linked_at_utc": self._container.clock.now_utc().isoformat(),
+                    },
+                    separators=(",", ":"),
+                )
+                await self._container.inbound_queue.enqueue_idempotent(
+                    tid,
+                    uid,
+                    QueueJobKind.BOOTSTRAP,
+                    f"account_linked_bootstrap:{tid}:{uid}:google",
+                    bootstrap_payload,
+                    priority=1,
+                )
+            reconciled += 1
+        return reconciled
+
+    async def _reconcile_core_google_safe(self) -> None:
+        try:
+            await self.reconcile_core_google_accounts()
+        except Exception as exc:
+            logger.debug("[MailOrganizerApplication] Core Google reconcile skipped: %s", exc)
+
     async def _reap_all_expired_leases(self) -> int:
         now_utc = self._container.clock.now_utc()
         reaped = await self._container.inbound_queue.reap_expired_leases(now_utc)
+        if self._container.settings.enable_background_daemons:
+            await self._reconcile_core_google_safe()
         return reaped
 
     def on_startup(self) -> None:
         """Synchronous host startup hook: loads locales, reaps expired leases & starts daemons."""
         ensure_mail_organizer_locales_loaded()
+        install_voice_microphone_permissions_middleware()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:

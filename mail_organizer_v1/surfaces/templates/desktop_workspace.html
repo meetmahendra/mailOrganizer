@@ -472,6 +472,33 @@
     data-page-title-base="{{ t('apps.mail_organizer.desktop.page_title') }}"
     data-active-subject="{{ active_state.subject if active_state else '' }}"
   >
+    <details id="mo2-meeting-capture-drawer" class="card" style="grid-column: 1 / -1;" data-ui-guard="meeting-capture-drawer">
+      <summary>{{ t('apps.mail_organizer.desktop.meeting_capture_heading') }}</summary>
+      <p>{{ t('apps.mail_organizer.desktop.meeting_capture_subtitle') }}</p>
+      <form
+        method="post"
+        action="{{ admin_app_prefix }}/api/meetings/capture"
+        enctype="multipart/form-data"
+        data-form="meeting-capture"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="thread_id" value="{{ selected_thread_id or '' }}">
+        <label for="meeting-subject-input">{{ t('apps.mail_organizer.desktop.meeting_subject_label') }}</label>
+        <input id="meeting-subject-input" type="text" name="subject" required>
+        <label for="meeting-counterparty-input">{{ t('apps.mail_organizer.desktop.meeting_counterparty_label') }}</label>
+        <input id="meeting-counterparty-input" type="text" name="counterparty_handle">
+        <label for="meeting-transcript-input">{{ t('apps.mail_organizer.desktop.meeting_transcript_label') }}</label>
+        <textarea id="meeting-transcript-input" name="transcript_text" rows="3"></textarea>
+        <label for="meeting-audio-input">{{ t('apps.mail_organizer.desktop.meeting_audio_label') }}</label>
+        <input id="meeting-audio-input" type="file" name="audio_file" accept="audio/*">
+        <label for="meeting-consent-checkbox">
+          <input id="meeting-consent-checkbox" type="checkbox" name="all_parties_consented" value="true" required>
+          {{ t('apps.mail_organizer.desktop.meeting_consent_checkbox') }}
+        </label>
+        <button type="submit" class="btn-primary">{{ t('apps.mail_organizer.desktop.meeting_submit_btn') }}</button>
+      </form>
+    </details>
+
     <aside class="pane" id="pane-1-zones" aria-label="{{ t('apps.mail_organizer.a11y.pane_zones') }}" data-ui-guard="pane-1-zones">
       <h2>{{ t('apps.mail_organizer.desktop.pane1_heading') }}</h2>
 
@@ -495,6 +522,25 @@
         <p>{{ t('apps.mail_organizer.desktop.empty_zone') }}</p>
         {% endif %}
       </section>
+
+      {% if desktop_staged_threads %}
+      <section aria-label="{{ t('apps.mail_organizer.desktop.desktop_staged_heading') }}" data-ui-guard="desktop-staged-list">
+        <h3>{{ t('apps.mail_organizer.desktop.desktop_staged_heading') }}</h3>
+        <ul>
+          {% for thr in desktop_staged_threads %}
+          <li>
+            <a
+              href="{{ admin_app_prefix }}/workspace?thread_id={{ thr.thread_id }}"
+              data-thread-link="{{ thr.thread_id }}"
+              {% if selected_thread_id == thr.thread_id %}aria-current="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.desktop.desktop_staged_item', slot=thr.desktop_staged_slot_short, subject=thr.subject) }}
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}</h3>
@@ -1363,21 +1409,34 @@
         }
 
         const actionPath = form.getAttribute("action") || "";
-        const mutatesZones = /\/(approve|undo|resolve)$/.test(actionPath);
+        const isMultipart = (form.getAttribute("enctype") || "").toLowerCase() === "multipart/form-data";
+        const mutatesZones = /\/(approve|undo|resolve)$/.test(actionPath) || /\/api\/meetings\/capture$/.test(actionPath);
         const csrfTok = mainEl.getAttribute("data-csrf-token") || "";
 
         try {
-          const resp = await window.fetch(form.action, {
-            method: "POST",
-            headers: {
-              "Accept": "text/html",
-              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-              "X-Partial-Panes": "1",
-              "X-CSRF-Token": csrfTok
-            },
-            body: params.toString(),
-            credentials: "same-origin"
-          });
+          const fetchOpts = isMultipart
+            ? {
+                method: "POST",
+                headers: {
+                  "Accept": "text/html",
+                  "X-Partial-Panes": "1",
+                  "X-CSRF-Token": csrfTok
+                },
+                body: fd,
+                credentials: "same-origin"
+              }
+            : {
+                method: "POST",
+                headers: {
+                  "Accept": "text/html",
+                  "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                  "X-Partial-Panes": "1",
+                  "X-CSRF-Token": csrfTok
+                },
+                body: params.toString(),
+                credentials: "same-origin"
+              };
+          const resp = await window.fetch(form.action, fetchOpts);
           const htmlText = await resp.text();
           syncWorkspaceFromHtml(htmlText, {
             refreshPane1: mutatesZones,

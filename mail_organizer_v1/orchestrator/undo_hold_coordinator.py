@@ -45,6 +45,7 @@ from mail_organizer_v1.contracts.enums import (
     ThreadWorkflowState,
     UiZone,
 )
+from mail_organizer_v1.adapters.whatsapp_adapter import WhatsAppAdapter
 from mail_organizer_v1.cognition.jev_question_specs import (
     build_jev_sibling_resolution_spec,
     outbound_expects_counterparty_reply,
@@ -493,7 +494,7 @@ class OutboxTransmitterDispatcher:
         try:
             if norm_target in {"gmail_api", "gmail_send", "internal_email", "internal_email_o1"}:
                 return await self._transmit_mail(norm_target, payload)
-            if norm_target in {"whatsapp", "whatsapp_api", "whatsapp_o1"}:
+            if norm_target in {"whatsapp", "whatsapp_api", "whatsapp_o1", "whatsapp_v21"}:
                 return await self._transmit_whatsapp(payload)
             if norm_target in {"google_calendar", "calendar"}:
                 return await self._transmit_calendar(payload)
@@ -818,25 +819,132 @@ class OutboxTransmitterDispatcher:
 
         tenant_id = str(payload.get("tenant_id", "default_tenant")).strip()
         user_id = int(payload.get("user_id", 1))
-        recipient = canonicalize_handle(str(payload.get("recipient_phone_e164", "")))
-        body_text = str(payload.get("body_text", ""))
+        raw_recipient = str(
+            payload.get("recipient_phone_e164") or payload.get("recipient_e164") or ""
+        )
+        recipient = canonicalize_handle(raw_recipient)
+        operation = str(payload.get("operation", "")).strip()
+        raw_params = payload.get("body_parameters")
+        first_param = (
+            str(raw_params[0])
+            if isinstance(raw_params, list) and len(raw_params) > 0
+            else ""
+        )
+        body_text = str(
+            payload.get("body_text") or payload.get("text") or first_param or ""
+        )
         chase_id = str(payload.get("chase_id", "")).strip()
         raw_last = payload.get("last_inbound_utc")
         last_dt = parse_utc_iso(str(raw_last)) if isinstance(raw_last, str) and raw_last else None
+        if last_dt is None:
+            try:
+                from mail_organizer_v1.storage.vault_models import UserProfileModel
+
+                async with self._vault_pool.acquire_user_session(
+                    tenant_id, user_id, write=False
+                ) as p_handle:
+                    p_row = p_handle.session.get(UserProfileModel, user_id)
+                    if p_row is not None and p_row.last_wa_inbound_utc:
+                        last_dt = parse_utc_iso(p_row.last_wa_inbound_utc)
+            except Exception:
+                last_dt = None
         template_name = (
             str(payload["template_name"]) if payload.get("template_name") else None
         )
         now_utc = self._clock.now_utc()
 
-        wamid = await self._whatsapp_port.send_session_or_template_msg(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            recipient_phone_e164=recipient,
-            body_text=body_text,
-            last_inbound_utc=last_dt,
-            now_utc=now_utc,
-            template_name=template_name,
-        )
+        if operation == "send_cta_url" and isinstance(self._whatsapp_port, WhatsAppAdapter):
+            eff_last_cta = last_dt if last_dt is not None else now_utc
+            wamid_cta = await self._whatsapp_port.send_cta_url_card(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=recipient,
+                prompt_text=body_text,
+                display_text=str(payload.get("display_text") or "Open ResQ Deck"),
+                url=str(payload.get("url") or ""),
+                header_text=(
+                    str(payload["header_text"]) if payload.get("header_text") else None
+                ),
+                footer_text=(
+                    str(payload["footer_text"]) if payload.get("footer_text") else None
+                ),
+                last_inbound_utc=eff_last_cta,
+                now_utc=now_utc,
+                template_name=template_name,
+            )
+            if wamid_cta.startswith("OUTBOX:"):
+                return False, "Meta CTA URL endpoint unavailable; remains queued in outbox."
+            return True, wamid_cta
+
+        if operation in {"send_interactive_buttons", "send_template_buttons"}:
+            raw_buttons = payload.get("buttons")
+            options: list[tuple[str, str]] = []
+            if isinstance(raw_buttons, list):
+                for item in raw_buttons:
+                    if isinstance(item, Mapping):
+                        options.append(
+                            (
+                                str(item.get("id", "")).strip(),
+                                str(item.get("title", "")).strip(),
+                            )
+                        )
+            elif isinstance(payload.get("quick_reply_payloads"), list):
+                options = [
+                    (str(bid).strip(), str(bid).strip()[:20])
+                    for bid in payload["quick_reply_payloads"]
+                ]
+            eff_last_btn = (
+                last_dt
+                if last_dt is not None
+                else (None if operation == "send_template_buttons" else now_utc)
+            )
+            if isinstance(self._whatsapp_port, WhatsAppAdapter):
+                wamid = await self._whatsapp_port.send_disambiguation_buttons(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=recipient,
+                    prompt_text=body_text,
+                    options=options,
+                    header_text=(
+                        str(payload["header_text"])
+                        if isinstance(payload.get("header_text"), str)
+                        else None
+                    ),
+                    footer_text=(
+                        str(payload["footer_text"])
+                        if isinstance(payload.get("footer_text"), str)
+                        else None
+                    ),
+                    last_inbound_utc=eff_last_btn,
+                    now_utc=now_utc,
+                    template_name=template_name,
+                )
+            else:
+                wamid = await self._whatsapp_port.send_disambiguation_buttons(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    recipient_phone_e164=recipient,
+                    prompt_text=body_text,
+                    options=options,
+                )
+        else:
+            eff_last_txt = (
+                now_utc
+                if operation == "send_session_text" and last_dt is None
+                else last_dt
+            )
+            wamid = await self._whatsapp_port.send_session_or_template_msg(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                recipient_phone_e164=recipient,
+                body_text=body_text,
+                last_inbound_utc=eff_last_txt,
+                now_utc=now_utc,
+                template_name=template_name,
+            )
+
+        if wamid.startswith("OUTBOX:"):
+            return False, f"DEFERRED_IN_OUTBOX:{wamid}"
 
         if chase_id:
             async with self._vault_pool.acquire_user_session(
