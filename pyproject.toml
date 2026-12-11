@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "release100-cartridge-mail-organizer"
-version = "2.0.2"
+version = "2.0.3"
 description = "AI Email & Omnichannel Organizer Cartridge (V2) for release100-core v3.0.32"
 authors = [{ name = "Mahendra GURAV" }]
 requires-python = ">=3.11"

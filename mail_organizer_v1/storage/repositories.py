@@ -4650,6 +4650,7 @@ def assemble_four_leg_thread_evidence(
         ov_c = contact_repo.get_by_handle(ov_sh)
         if ov_c is not None and ov_c.contact_id not in participant_cids:
             participant_cids.append(ov_c.contact_id)
+    direct_participant_cids = frozenset(participant_cids)
 
     org_domain_hmacs: set[str] = set()
     for cid in list(participant_cids):
@@ -4712,6 +4713,7 @@ def assemble_four_leg_thread_evidence(
 
     query_str = f"{thread.subject}\n{combined_ask_context}".strip()[:400]
     q_sparse = extract_sparse_tokens(query_str)
+    q_sparse_content = frozenset(tok for tok in q_sparse if len(tok) >= 4)
     owns_temp_idx = ram_index is None or bool(getattr(ram_index, "is_closed", False))
     eff_idx = (
         ram_index
@@ -4830,16 +4832,38 @@ def assemble_four_leg_thread_evidence(
                 or (parent_t is not None and parent_t.situation_id == thread.situation_id)
             )
         )
+        same_proj = bool(
+            thread.project_id
+            and (
+                dec_ev.project_id == thread.project_id
+                or (parent_t is not None and parent_t.project_id == thread.project_id)
+            )
+        )
         if not use_pinned_overlay:
             # Wide high-recall candidate pool for SYS2 semantic selection: retain all project/situation/participant hits!
             bucket_key = ev_facets[0] if ev_facets else "general_alignment"
             facet_buckets.setdefault(bucket_key, []).append(dec_ev)
             continue
 
-        matched_facets = (
-            ev_facets
-            if is_general
-            else tuple(
+        direct_sender_match = bool(
+            dec_ev.sender_contact_id and dec_ev.sender_contact_id in direct_participant_cids
+        )
+        shared_content_tokens = (
+            q_sparse_content
+            & frozenset(tok for tok in extract_sparse_tokens(f"{p_subj}\n{ev_txt}"[:400]) if len(tok) >= 4)
+        )
+        if is_general:
+            # Never dump unanchored `general_alignment` vault hits into UI corroboration (`use_pinned_overlay=True`):
+            # require an explicit shared non-None situation, OR same project + direct counterparty with either
+            # cross-channel context or genuine shared lexical topic tokens (>= 2 content tokens).
+            allow_general_hit = same_sit or (
+                same_proj
+                and direct_sender_match
+                and (dec_ev.channel != ChannelKind.EMAIL or len(shared_content_tokens) >= 2)
+            )
+            matched_facets: tuple[str, ...] = ev_facets if allow_general_hit else ()
+        else:
+            raw_matched = tuple(
                 f
                 for f in ev_facets
                 if f in target_facets
@@ -4848,7 +4872,20 @@ def assemble_four_leg_thread_evidence(
                     or transcript_has_facet_parameter(ev_txt, f)
                 )
             )
-        )
+            # Even with a matched numeric/domain slot facet, unpinned UI EMAIL display requires
+            # shared situation, shared project, direct counterparty, or >= 2 shared topic tokens
+            # so unrelated Leg-3 vault emails cannot cross-bleed on coincidental numbers/dates.
+            has_provenance = (
+                same_sit
+                or same_proj
+                or direct_sender_match
+                or len(shared_content_tokens) >= 2
+            )
+            matched_facets = (
+                raw_matched
+                if (dec_ev.channel != ChannelKind.EMAIL or has_provenance)
+                else ()
+            )
         if not matched_facets and not (same_sit and ev_facets == ("general_alignment",)):
             continue
         bucket_key = matched_facets[0] if matched_facets else "general_alignment"
@@ -4886,7 +4923,7 @@ def assemble_four_leg_thread_evidence(
         if isinstance(raw_pinned_at, str) and raw_pinned_at.strip()
         else None
     )
-    if use_pinned_overlay and isinstance(raw_pinned_eids, list) and len(raw_pinned_eids) > 0:
+    if use_pinned_overlay and isinstance(raw_pinned_eids, list) and (len(raw_pinned_eids) > 0 or pinned_dt is not None):
         pinned_eid_set = {str(x).strip() for x in raw_pinned_eids if str(x).strip()}
         raw_eval_pool = thread.overlay_meta.get("verified_candidate_pool_eids")
         eval_pool_set = (
@@ -4905,7 +4942,7 @@ def assemble_four_leg_thread_evidence(
             )
             if c_ev.event_id in pinned_eid_set or is_fresh_arrival:
                 filtered_corr.append(c_ev)
-        if filtered_corr:
+        if filtered_corr or pinned_dt is not None:
             corroborating_events = tuple(filtered_corr)
 
     all_scoped_events = tuple(

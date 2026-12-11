@@ -769,24 +769,56 @@ async def run_bootstrap_job(
     for env in all_envelopes:
         events_by_ext_tid[env.external_thread_id].append(env)
 
-    # Optional Stage-2 JEV-01 active-tail refinement (<= 25 recent unanswered EMAIL threads, 0 SYS2 calls!)
+    # Optional Stage-2 JEV-01 active-tail refinement (<= 35 recent <=14d non-bulk inbound EMAIL threads, 0 SYS2 calls!)
     jev_refined_zones: dict[str, tuple[UiZone, ThreadWorkflowState]] = {}
+    jev_refined_actions: dict[str, tuple[RecipientAction, UrgencyTier]] = {}
     if inference_port is not None:
         from mail_organizer_v1.contracts.enums import PriorityLane
 
-        active_tail = [
-            s
-            for s in base_report.thread_summaries
-            if s.ui_zone == UiZone.ACTION_QUEUE
-            and s.channel == ChannelKind.EMAIL
-            and s.pre_t0_bucket == PreT0Bucket.RECENT_HIGH_INFLOW_ACTIVE_1_TO_14D
-        ][:25]
-        jev_specs = build_jev01_inbound_triage_specs()
-        for tail_sum in active_tail:
-            tail_evts = events_by_ext_tid.get(tail_sum.external_thread_id, [])
+        self_aliases_set = frozenset(canonicalize_handle(a) for a in merged_aliases if a.strip())
+        active_tail_candidates: list[tuple[int, datetime, ColdStartThreadSummary, RawIngressEnvelope]] = []
+        recent_cutoff = t_start - timedelta(days=14)
+        for s in base_report.thread_summaries:
+            if s.channel != ChannelKind.EMAIL:
+                continue
+            if s.counterparty_tier == RelationshipTier.BULK_SWEEP:
+                continue
+            tail_evts = events_by_ext_tid.get(s.external_thread_id, [])
             if not tail_evts:
                 continue
+            # Multi-message unrequited cold threads (>= 2 ignored followups, 0 owner replies) stay swept
+            if (
+                s.pre_t0_bucket == PreT0Bucket.INTENTIONALLY_IGNORED_COLD_1_TO_90D
+                and len(tail_evts) >= 2
+            ):
+                continue
             last_e = sorted(tail_evts, key=lambda x: _ensure_utc(x.occurred_at_utc))[-1]
+            last_dt = _ensure_utc(last_e.occurred_at_utc)
+            if last_dt < recent_cutoff:
+                continue
+            last_sender_c = canonicalize_handle(last_e.sender_handle)
+            if last_e.direction != EventDirection.INBOUND or last_sender_c in self_aliases_set:
+                continue
+            if is_automated_system_notice(last_e.subject, last_e.sender_handle, last_e.headers_map):
+                continue
+            hdr_gate = evaluate_header_gate(
+                last_e,
+                self_handles=self_aliases_set,
+                contact_tier=s.counterparty_tier,
+            )
+            if hdr_gate.bypass_llm and hdr_gate.ui_zone == UiZone.AUTO_SWEPT:
+                continue
+            prio_rank = (
+                0
+                if s.ui_zone == UiZone.ACTION_QUEUE
+                else (1 if s.ui_zone == UiZone.BRIEFING_WAITING else 2)
+            )
+            active_tail_candidates.append((prio_rank, last_dt, s, last_e))
+
+        active_tail_candidates.sort(key=lambda item: (item[0], -item[1].timestamp()))
+        active_tail = active_tail_candidates[:35]
+        jev_specs = build_jev01_inbound_triage_specs()
+        for _, _, tail_sum, last_e in active_tail:
             clean_tail = strip_quotes_and_boilerplate(last_e.body_text).authored_body_clean or last_e.body_text
             try:
                 raw_j = await inference_port.classify_jev_heads(
@@ -800,6 +832,10 @@ async def run_bootstrap_job(
                     raw_j,
                     authored_text=clean_tail,
                     contact_tier=tail_sum.counterparty_tier,
+                )
+                jev_refined_actions[tail_sum.external_thread_id] = (
+                    j_res.recipient_action,
+                    j_res.urgency_tier,
                 )
                 if j_res.recipient_action == RecipientAction.ARCHIVE_IGNORE:
                     jev_refined_zones[tail_sum.external_thread_id] = (
@@ -815,6 +851,11 @@ async def run_bootstrap_job(
                     jev_refined_zones[tail_sum.external_thread_id] = (
                         UiZone.COLD_SCREENER,
                         tail_sum.workflow_state,
+                    )
+                elif j_zone == UiZone.ACTION_QUEUE:
+                    jev_refined_zones[tail_sum.external_thread_id] = (
+                        UiZone.ACTION_QUEUE,
+                        ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
                     )
             except Exception:
                 continue
@@ -893,6 +934,15 @@ async def run_bootstrap_job(
             boot_overlay["sender_handle"] = cp_canon
             boot_overlay["sender_display_name"] = cp_canon
             boot_overlay["recipient_tier"] = summary.counterparty_tier.value
+        refined_act, refined_urg = jev_refined_actions.get(
+            summary.external_thread_id,
+            (
+                RecipientAction.ARCHIVE_IGNORE
+                if eff_wf == ThreadWorkflowState.SWEPT
+                else RecipientAction.DECIDE_APPROVE,
+                UrgencyTier.NORMAL,
+            ),
+        )
         t_rec = thread_repo.upsert_thread(
             external_thread_id=summary.external_thread_id,
             channel=summary.channel,
@@ -902,9 +952,9 @@ async def run_bootstrap_job(
             recipient_action=(
                 RecipientAction.ARCHIVE_IGNORE
                 if eff_wf == ThreadWorkflowState.SWEPT
-                else RecipientAction.DECIDE_APPROVE
+                else refined_act
             ),
-            urgency_tier=UrgencyTier.NORMAL,
+            urgency_tier=refined_urg,
             subject=summary.subject or "(no subject)",
             project_id=proj_id,
             situation_id=sit_id,
@@ -989,8 +1039,6 @@ async def run_bootstrap_job(
             persisted_boot_commitments.append(c_dto)
 
     # 3. Release PENDING_BOOTSTRAP_GATE threads & run single post-boot delta sync
-    from mail_organizer_v1.cognition.header_gate import evaluate_header_gate
-
     final_hid = init_history_id
     delta_count = 0
     if init_history_id is not None:

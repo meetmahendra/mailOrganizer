@@ -597,3 +597,331 @@ async def test_gmail_403_skip_rate_limit_backoff_and_boot_local_0_recovery(
         assert [e.external_msg_id for e in envs] == ["m_ok_1", "m_rate"]
         assert attempts["/gmail/v1/users/me/messages/m_rate"] == 2
 
+
+
+@pytest.mark.asyncio
+async def test_unpinned_ui_corroboration_blocks_unrelated_general_threads_preserving_wide_sys2_pool(
+    tmp_path: Path,
+) -> None:
+    """v2.0.3: Unpinned UI display (`use_pinned_overlay=True`) blocks `is_general` / Leg-3 bleed while wide Sys-2 pool keeps recall."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.orm import Session
+
+    from mail_organizer_v1.contracts.clock import ManualSteppingClock
+    from mail_organizer_v1.platform_ext.vault_cipher import VaultCipher
+    from mail_organizer_v1.contracts.enums import (
+        ChannelKind,
+        DekScope,
+        EventDirection,
+        PrivacyMode,
+        RecipientAction,
+        RelationshipTier,
+        ThreadWorkflowState,
+        UiZone,
+        UrgencyTier,
+    )
+    from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
+    from mail_organizer_v1.storage.migrations import create_vault_sqlite_engine, ensure_vault_schema
+    from mail_organizer_v1.storage.repositories import (
+        ContactAndIdentityRepo,
+        ThreadAndEventRepo,
+        assemble_four_leg_thread_evidence,
+    )
+
+    now = datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+    engine = create_vault_sqlite_engine(tmp_path / "unpinned_bleed.db")
+    ensure_vault_schema(engine)
+    cipher = VaultCipher(b"\x55" * 32)
+    keys = UnlockedVaultKeys(
+        tenant_id="t_bleed",
+        user_id=4,
+        privacy_mode=PrivacyMode.MODE_A_STRICT_ZERO_KNOWLEDGE,
+        dek_work=b"\x11" * 32,
+        dek_personal=b"\x22" * 32,
+        k_hmac=b"\x33" * 32,
+    )
+
+    with Session(engine) as session:
+        c_repo = ContactAndIdentityRepo(session, cipher, keys, clock=clock)
+        t_repo = ThreadAndEventRepo(session, cipher, keys, clock=clock)
+
+        nobroker = c_repo.upsert_contact(
+            handle="support@nobroker.in",
+            display_name="NoBroker Support",
+            relationship_tier=RelationshipTier.VENDOR,
+            now_utc=now,
+        )
+        school = c_repo.upsert_contact(
+            handle="teacher@school.edu",
+            display_name="Class Teacher",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=now,
+        )
+        assert nobroker is not None and school is not None
+
+        t_nb = t_repo.upsert_thread(
+            external_thread_id="ext_nb",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="NoBroker Society Maintenance Update",
+            project_id=None,
+            situation_id=None,
+            now_utc=now,
+        )
+        t_repo.append_event(
+            thread_id=t_nb.thread_id,
+            external_msg_id="m_nb_1",
+            root_claim_hash="rch_nb_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now,
+            raw_body="Society maintenance notice posted for block B.",
+            normalized_text="Society maintenance notice posted for block B.",
+            dense_embedding=(1.0, 0.0, 0.0, 0.0),
+            sender_contact_id=nobroker.contact_id,
+            project_id=None,
+            situation_id=None,
+        )
+
+        t_joy = t_repo.upsert_thread(
+            external_thread_id="ext_joy",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.RESOLVED,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Re: Joys annual day",
+            project_id=None,
+            situation_id=None,
+            now_utc=now,
+        )
+        t_repo.append_event(
+            thread_id=t_joy.thread_id,
+            external_msg_id="m_joy_1",
+            root_claim_hash="rch_joy_1",
+            direction=EventDirection.INBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=now,
+            raw_body="Annual day costume rehearsal starts Friday morning.",
+            normalized_text="Annual day costume rehearsal starts Friday morning.",
+            dense_embedding=(0.95, 0.25, 0.0, 0.0),
+            sender_contact_id=school.contact_id,
+            project_id=None,
+            situation_id=None,
+        )
+
+        ui_ev4 = assemble_four_leg_thread_evidence(
+            session,
+            cipher,
+            keys,
+            thread_id=t_nb.thread_id,
+            self_aliases=("owner@family.in",),
+            clock=clock,
+            now_utc=now,
+            use_pinned_overlay=True,
+        )
+        assert ui_ev4.corroborating_events == ()
+
+        wide_ev4 = assemble_four_leg_thread_evidence(
+            session,
+            cipher,
+            keys,
+            thread_id=t_nb.thread_id,
+            self_aliases=("owner@family.in",),
+            clock=clock,
+            now_utc=now,
+            use_pinned_overlay=False,
+        )
+        assert any("Annual day costume rehearsal" in ev.normalized_text for ev in wide_ev4.corroborating_events)
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_runs_jev01_on_recent_non_bulk_unscreened_inbound_without_regex_cues(
+    tmp_path: Path,
+) -> None:
+    """v2.0.3: Recent non-bulk UNSCREENED inbound emails without regex cues still get JEV-01 triaged & promoted."""
+    from datetime import datetime, timedelta, timezone
+    from typing import Any, Sequence
+
+    from sqlalchemy.orm import Session
+
+    from mail_organizer_v1.cognition.cold_start_profiler import run_bootstrap_job
+    from mail_organizer_v1.cognition.llm_schema_adapter import DeterministicOfflineInferenceAdapter
+    from mail_organizer_v1.platform_ext.vault_cipher import VaultCipher
+    from mail_organizer_v1.contracts.clock import ManualSteppingClock
+    from mail_organizer_v1.contracts.enums import (
+        ChannelKind,
+        DekScope,
+        EventDirection,
+        PrivacyMode,
+        PriorityLane,
+        ThreadWorkflowState,
+        UiZone,
+    )
+    from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope
+    from mail_organizer_v1.contracts.ports import MailProviderPort, QuestionSpecPort
+    from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
+    from mail_organizer_v1.storage.migrations import create_vault_sqlite_engine, ensure_vault_schema
+    from mail_organizer_v1.storage.repositories import ThreadAndEventRepo
+
+    now = datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc)
+    clock = ManualSteppingClock(now)
+
+    envs = [
+        RawIngressEnvelope(
+            tenant_id="t_jev",
+            user_id=4,
+            external_msg_id="m_school_unscreened",
+            external_thread_id="thr_school_unscreened",
+            channel=ChannelKind.EMAIL,
+            direction=EventDirection.INBOUND,
+            occurred_at_utc=now - timedelta(days=2),
+            sender_handle="teacher@school.edu",
+            sender_display_name="Class Teacher",
+            to_handles=("owner@family.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            subject="Re: Joys annual day",
+            body_text="Parents attendance note for auditorium seating.",
+            headers_map={},
+            spf_dkim_status="PASS",
+        ),
+        RawIngressEnvelope(
+            tenant_id="t_jev",
+            user_id=4,
+            external_msg_id="m_bulk_promo",
+            external_thread_id="thr_bulk_promo",
+            channel=ChannelKind.EMAIL,
+            direction=EventDirection.INBOUND,
+            occurred_at_utc=now - timedelta(days=1),
+            sender_handle="deals@shop.example",
+            sender_display_name="Shop Deals",
+            to_handles=("owner@family.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            subject="Weekend Mega Sale",
+            body_text="Click here to unsubscribe from promotional offers.",
+            headers_map={"List-Unsubscribe": "<https://shop.example/unsub>"},
+            spf_dkim_status="PASS",
+        ),
+        RawIngressEnvelope(
+            tenant_id="t_jev",
+            user_id=4,
+            external_msg_id="m_old_cold",
+            external_thread_id="thr_old_cold",
+            channel=ChannelKind.EMAIL,
+            direction=EventDirection.INBOUND,
+            occurred_at_utc=now - timedelta(days=30),
+            sender_handle="sdr@cold-outreach.biz",
+            sender_display_name="Cold SDR",
+            to_handles=("owner@family.in",),
+            cc_handles=(),
+            bcc_detected=False,
+            subject="Scale your B2B outbound pipeline",
+            body_text="Quick 15-min chat on outbound demos.",
+            headers_map={},
+            spf_dkim_status="PASS",
+        ),
+    ]
+
+    class _StubBootMailPort(MailProviderPort):
+        async def fetch_send_as_aliases(self, tenant_id: str, user_id: int) -> tuple[str, ...]:
+            _ = tenant_id, user_id
+            return ("owner@family.in",)
+
+        async def fetch_stratified_90d(
+            self, tenant_id: str, user_id: int, since_utc: datetime
+        ) -> tuple[list[RawIngressEnvelope], str]:
+            _ = tenant_id, user_id, since_utc
+            return (envs, "hist_100")
+
+        async def fetch_history_delta(
+            self, tenant_id: str, user_id: int, start_history_id: str
+        ) -> tuple[list[RawIngressEnvelope], str]:
+            _ = tenant_id, user_id, start_history_id
+            return ([], "hist_100")
+
+        async def fetch_thread_messages(
+            self, tenant_id: str, user_id: int, external_thread_id: str
+        ) -> list[RawIngressEnvelope]:
+            _ = tenant_id, user_id, external_thread_id
+            return []
+
+        async def send_email_reply(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        async def apply_gmail_label(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+    class _StubJevPort(DeterministicOfflineInferenceAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.jev_call_ids: list[str] = []
+
+        async def classify_jev_heads(
+            self,
+            call_id: str,
+            lane: PriorityLane,
+            text: str,
+            context: str,
+            specs: Sequence[QuestionSpecPort],
+        ) -> dict[str, Any]:
+            self.jev_call_ids.append(call_id)
+            if call_id == "boot_jev01_m_school_unscreened":
+                return {
+                    "answers": {
+                        "q1_role": {"selected_choice": "DIRECT_TO_ACTION", "confidence": 0.94, "top2_margin": 0.8},
+                        "q2_action": {"selected_choice": "DECIDE_APPROVE", "confidence": 0.93, "top2_margin": 0.78},
+                        "q3_urgency": {"selected_choice": "NORMAL", "confidence": 0.90, "top2_margin": 0.70},
+                        "q4_dek_scope": {"selected_choice": "WORK", "confidence": 0.92, "top2_margin": 0.75},
+                        "q5_cold_kind": {"selected_choice": "PRIORITY_COLD_INBOUND", "confidence": 0.91, "top2_margin": 0.72},
+                        "q6_tone": {"selected_choice": "NEUTRAL", "confidence": 0.98, "top2_margin": 0.90},
+                    }
+                }
+            return await super().classify_jev_heads(call_id, lane, text, context, specs)
+
+    jev_inf = _StubJevPort()
+    engine = create_vault_sqlite_engine(tmp_path / "boot_jev.db")
+    ensure_vault_schema(engine)
+    cipher = VaultCipher(b"\x66" * 32)
+    keys = UnlockedVaultKeys(
+        tenant_id="t_jev",
+        user_id=4,
+        privacy_mode=PrivacyMode.MODE_A_STRICT_ZERO_KNOWLEDGE,
+        dek_work=b"\x11" * 32,
+        dek_personal=b"\x22" * 32,
+        k_hmac=b"\x33" * 32,
+    )
+
+    with Session(engine) as session:
+        await run_bootstrap_job(
+            tenant_id="t_jev",
+            user_id=4,
+            owner_title="Director",
+            mail_port=_StubBootMailPort(),
+            session=session,
+            cipher=cipher,
+            keys=keys,
+            inference_port=jev_inf,
+            clock=clock,
+        )
+        assert "boot_jev01_m_school_unscreened" in jev_inf.jev_call_ids
+        assert "boot_jev01_m_bulk_promo" not in jev_inf.jev_call_ids
+        assert "boot_jev01_m_old_cold" not in jev_inf.jev_call_ids
+
+        t_repo = ThreadAndEventRepo(session, cipher, keys, clock=clock)
+        by_ext = {t.external_thread_id: t for t in t_repo.list_threads_by_zone()}
+        school_t = by_ext["thr_school_unscreened"]
+        assert school_t.ui_zone == UiZone.ACTION_QUEUE
+        assert school_t.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+        assert by_ext["thr_bulk_promo"].ui_zone == UiZone.AUTO_SWEPT
+        assert by_ext["thr_old_cold"].ui_zone == UiZone.AUTO_SWEPT
