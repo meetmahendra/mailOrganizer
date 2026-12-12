@@ -34,6 +34,7 @@ from mail_organizer_v1.contracts.enums import (
     UiZone,
     UrgencyTier,
 )
+from mail_organizer_v1.cognition.jev_question_specs import has_obligation_or_question_signal
 from mail_organizer_v1.cognition.llm_schema_adapter import DeterministicOfflineInferenceAdapter
 from mail_organizer_v1.contracts.envelopes import RawIngressEnvelope, StagedDraftDto
 from mail_organizer_v1.contracts.errors import VaultIntegrityOrTamperError
@@ -41,6 +42,7 @@ from mail_organizer_v1.orchestrator.async_enrichment_worker import AsyncEnrichme
 from mail_organizer_v1.domain.triage_decision_policy import (
     classify_card_kind,
     compute_snooze_resurface_utc,
+    evaluate_triage_policy,
     extract_alert_timeline_steps,
     extract_safe_source_url,
     group_similar_threads,
@@ -833,3 +835,168 @@ async def test_v205_legacy_26table_vault_auto_migrates_owner_action_events(tmp_p
     finally:
         chk.close()
     assert int(after_cnt) == 27
+
+
+def test_v206_unpunctuated_human_question_and_uncertain_reply_escalation() -> None:
+    """Verify unpunctuated human questions & System-2 asks escalate cleanly without waking bulk/FYI."""
+    # 1. Unpunctuated conversational question cue detected identically in domain & JEV specs
+    assert has_obligation_or_question_signal("Are we going tomorrow anywhere") is True
+    dec_q = evaluate_triage_policy(
+        subject="About tomorrow",
+        body_text="Are we going tomorrow anywhere",
+        sender_handle="family@home.example",
+        contact_tier=RelationshipTier.CLIENT,
+        jev_action=RecipientAction.READ_KEEP_REF,
+        jev_confidence=0.72,
+        jev_margin=0.08,
+    )
+    assert "direct_ask" in dec_q.risk_flags
+    assert dec_q.ui_zone == UiZone.ACTION_QUEUE
+    assert dec_q.draft_eligible is True
+    assert dec_q.reason == "UNCERTAIN_DIRECT_ASK_ESCALATED_TO_TIER1"
+
+    # 2. Known non-automated sender with low-conf ANSWER_QUESTION (e.g. WORK/PERSONAL ambiguity) stays ACTION_QUEUE
+    dec_low_conf = evaluate_triage_policy(
+        subject="Schedule sync",
+        body_text="Checking availability for Friday afternoon.",
+        sender_handle="colleague@partner.example",
+        contact_tier=RelationshipTier.CLIENT,
+        jev_action=RecipientAction.ANSWER_QUESTION,
+        jev_confidence=0.74,
+        jev_margin=0.09,
+    )
+    assert dec_low_conf.ui_zone == UiZone.ACTION_QUEUE
+    assert dec_low_conf.recipient_action == RecipientAction.ANSWER_QUESTION
+    assert dec_low_conf.draft_eligible is True
+
+    # 3. High-confidence READ_KEEP_REF overridden by System-2 owner_ask_detected on human sender
+    dec_sys2 = evaluate_triage_policy(
+        subject="Weekend note",
+        body_text="Planning the trip.",
+        sender_handle="family@home.example",
+        contact_tier=RelationshipTier.CLIENT,
+        jev_action=RecipientAction.READ_KEEP_REF,
+        jev_confidence=0.95,
+        jev_margin=0.70,
+        owner_ask_detected=True,
+    )
+    assert dec_sys2.ui_zone == UiZone.ACTION_QUEUE
+    assert dec_sys2.recipient_action == RecipientAction.ANSWER_QUESTION
+    assert dec_sys2.draft_eligible is True
+    assert dec_sys2.reason == "OWNER_ASK_ESCALATED_FROM_READ_REF"
+
+    # 4. Negative guards: Diwali greeting, CAS statement w/ FAQ, & promo "Are you ready?" stay Tier 2/3
+    dec_fyi_greet = evaluate_triage_policy(
+        subject="Warm Diwali Wishes!!!",
+        body_text="Wishing you and your family a prosperous year ahead.",
+        sender_handle="rep@builder.example",
+        contact_tier=RelationshipTier.VENDOR,
+        jev_action=RecipientAction.READ_KEEP_REF,
+        jev_confidence=0.71,
+        jev_margin=0.07,
+    )
+    assert dec_fyi_greet.ui_zone == UiZone.BRIEFING_WAITING
+
+    dec_cas = evaluate_triage_policy(
+        subject="November 2026 Consolidated Account Statement (CAS)",
+        body_text="Need Assistance? View your monthly statement.",
+        sender_handle="donotreply@statements.example",
+        contact_tier=RelationshipTier.VENDOR,
+        jev_action=RecipientAction.READ_KEEP_REF,
+        jev_confidence=0.75,
+        jev_margin=0.10,
+        owner_ask_detected=True,
+    )
+    assert dec_cas.ui_zone == UiZone.BRIEFING_WAITING
+    assert dec_cas.draft_eligible is False
+
+    dec_promo = evaluate_triage_policy(
+        subject="Are you ready for 40% savings?",
+        body_text="Limited time offer! Click unsubscribe to opt out.",
+        sender_handle="offers@shop.example",
+        contact_tier=RelationshipTier.BULK_SWEEP,
+        jev_action=RecipientAction.ARCHIVE_IGNORE,
+        jev_confidence=0.70,
+        jev_margin=0.05,
+    )
+    assert dec_promo.ui_zone == UiZone.AUTO_SWEPT
+    assert dec_promo.draft_eligible is False
+
+
+@pytest.mark.asyncio
+async def test_v206_worker_promotes_human_unpunctuated_ask_to_action_queue(tmp_path: Path) -> None:
+    """Verify `AsyncEnrichmentWorker` routes an unpunctuated human question with low JEV margin to ACTION_QUEUE."""
+    clock = ManualSteppingClock(initial_utc=FIXED_NOW)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        Path(tmp_path) / "vaults_v206",
+        clock=clock,
+        mail_port=_make_noop_mail_port(),
+    )
+    container.ensure_user_vault("tenant_206", 4)
+    async with container.vault_pool.acquire_user_session("tenant_206", 4, write=True) as h_c:
+        ContactAndIdentityRepo(h_c.session, container.cipher, h_c.keys, clock=clock).upsert_contact(
+            handle="family@home.example",
+            display_name="Family Contact",
+            relationship_tier=RelationshipTier.CLIENT,
+            now_utc=FIXED_NOW,
+        )
+
+    class _UncertainHumanJevPort(DeterministicOfflineInferenceAdapter):
+        async def classify_jev_heads(
+            self,
+            *,
+            call_id: str,
+            lane: Any,
+            text: str,
+            context: str,
+            specs: Any,
+        ) -> dict[str, Any]:
+            _ = (call_id, lane, text, context, specs)
+            return {
+                "q1_role": {"selected_choice": "PRIMARY_TO", "confidence": 0.96, "top2_margin": 0.80},
+                "q2_action": {"selected_choice": "READ_KEEP_REF", "confidence": 0.72, "top2_margin": 0.08},
+                "q3_urgency": {"selected_choice": "NORMAL", "confidence": 0.70, "top2_margin": 0.05},
+                "q4_dek_scope": {"selected_choice": "PERSONAL", "confidence": 0.71, "top2_margin": 0.06},
+                "q5_cold_kind": {"selected_choice": "KNOWN", "confidence": 0.95, "top2_margin": 0.85},
+                "q6_tone": {"selected_choice": "NEUTRAL", "confidence": 0.98, "top2_margin": 0.90},
+            }
+
+    worker = AsyncEnrichmentWorker(
+        vault_pool=container.vault_pool,
+        inbound_queue=container.inbound_queue,
+        cipher=container.cipher,
+        inference_port=_UncertainHumanJevPort(),
+        clock=clock,
+    )
+    env = RawIngressEnvelope(
+        tenant_id="tenant_206",
+        user_id=4,
+        external_msg_id="m_about_tmrw",
+        external_thread_id="ext_about_tmrw",
+        channel=ChannelKind.EMAIL,
+        direction=EventDirection.INBOUND,
+        occurred_at_utc=FIXED_NOW,
+        sender_handle="family@home.example",
+        sender_display_name="Family Contact",
+        to_handles=("owner@acme.example",),
+        cc_handles=(),
+        bcc_detected=False,
+        subject="About tomorrow",
+        body_text="Are we going tomorrow anywhere",
+        headers_map={},
+        spf_dkim_status="PASS",
+    )
+    await worker.process_omnichannel_envelope(env)
+
+    async with container.vault_pool.acquire_user_session("tenant_206", 4, write=False) as h_chk:
+        thrs = ThreadAndEventRepo(h_chk.session, container.cipher, h_chk.keys, clock=clock).list_threads_by_zone(None)
+        assert len(thrs) == 1
+        thr = thrs[0]
+        assert thr.ui_zone == UiZone.ACTION_QUEUE
+        assert thr.overlay_meta.get("triage_tier") == "TIER_1_NEEDS_YOU"
+        assert thr.overlay_meta.get("draft_eligible") is True
+        assert classify_card_kind(
+            ui_zone=thr.ui_zone,
+            draft_eligible=bool(thr.overlay_meta.get("draft_eligible")),
+            sender_is_automated=bool(thr.overlay_meta.get("sender_is_automated")),
+        ) == CardKind.REPLY

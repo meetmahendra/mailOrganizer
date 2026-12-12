@@ -2312,6 +2312,20 @@ class AsyncEnrichmentWorker:
             eff_ui_zone = UiZone.ACTION_QUEUE
             eff_wf_state = ThreadWorkflowState.NEEDS_DECISION
 
+        owner_decision_opts_cnt = (
+            len(route_res.sys2_gaps.owner_decision_options)
+            if route_res.sys2_gaps is not None
+            else 0
+        )
+        owner_ask_detected = bool(
+            not owner_in_cc
+            and not subordinate_clean_resolution
+            and (
+                bool(sender_asks)
+                or owner_decision_opts_cnt > 0
+                or consensus_res.owner_directly_tasked
+            )
+        )
         pol_dec = evaluate_triage_policy(
             subject=env.subject or "",
             body_text=authored_clean,
@@ -2350,6 +2364,7 @@ class AsyncEnrichmentWorker:
             ),
             workflow_state_hint=eff_wf_state,
             to_handles=norm_to_handles,
+            owner_ask_detected=owner_ask_detected,
         )
         has_special_mgr_override = (
             eff_mgr_mode

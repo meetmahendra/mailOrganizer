@@ -42,8 +42,12 @@ JEV03_UNSUBSCRIBED_CONF_MIN: Final[float] = 0.80
 MAX_SINGLE_STEP_ACTION_CHOICES: Final[int] = 12
 
 _OBLIGATION_OR_QUESTION_CUE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\?|\b(?:please\s+(?:confirm|approve|send|share|review|advise|let\s+me\s+know)"
-    r"|can\s+you|could\s+you|would\s+you|by\s+(?:eod|cob|tomorrow|friday|monday)"
+    r"(?:\?|"
+    r"(?:^|[.!\n]\s*)(?:are|is|do|did|does|can|could|will|would|shall|should|have|has|when|where|what|who|which|how)\s+"
+    r"(?:you|we|u|i|there|it|they|this|that)\b|"
+    r"\b(?:please\s+(?:confirm|approve|send|share|review|advise|respond|revert|reply|let\s+me\s+know)"
+    r"|let\s+(?:me|us)\s+know"
+    r"|can\s+you|can\s+we|could\s+you|would\s+you|by\s+(?:eod|cob|tomorrow|friday|monday)"
     r"|action\s+required|approval\s+needed|need\s+your\s+sign[- ]?off)\b)",
     re.IGNORECASE,
 )

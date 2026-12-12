@@ -87,8 +87,14 @@ _RISK_CRITICAL_STATE_RE = re.compile(
     re.IGNORECASE,
 )
 _RISK_DIRECT_ASK_RE = re.compile(
-    r"(?:\?|\b(?:please\s+(?:confirm|approve|review|sign|send|share|reply)|"
-    r"can\s+you\s+(?:confirm|approve|share|send)|could\s+you\s+(?:please|confirm|send))\b)",
+    r"(?:\?|"
+    r"(?:^|[.!\n]\s*)(?:are|is|do|did|does|can|could|will|would|shall|should|have|has|when|where|what|who|which|how)\s+"
+    r"(?:you|we|u|i|there|it|they|this|that)\b|"
+    r"\b(?:please\s+(?:confirm|approve|review|sign|send|share|reply|advise|respond|revert|update)|"
+    r"can\s+(?:you|we)\s+(?:confirm|approve|share|send|meet|talk|go)|"
+    r"could\s+you\s+(?:please|confirm|send|share|check)|"
+    r"let\s+(?:me|us)\s+know|"
+    r"waiting\s+for\s+your\s+(?:reply|confirmation|decision|response))\b)",
     re.IGNORECASE,
 )
 _FYI_CALENDAR_OR_STATEMENT_RE = re.compile(
@@ -330,6 +336,7 @@ def evaluate_triage_policy(
     workflow_state_hint: ThreadWorkflowState | None = None,
     series_escalated: bool = False,
     to_handles: Sequence[str] = (),
+    owner_ask_detected: bool = False,
 ) -> TriagePolicyDecision:
     """Evaluate single shared Decision Gate + Invariant Enforcement for both bootstrap & polling."""
     risk_flags = extract_triage_risk_flags(subject, body_text, contact_tier=contact_tier)
@@ -454,6 +461,15 @@ def evaluate_triage_policy(
         or jev_confidence < 0.85
         or jev_margin < 0.15
     )
+    has_human_direct_ask = bool(
+        ("direct_ask" in risk_flags)
+        or (owner_ask_detected and not sender_is_auto)
+    )
+    has_human_reply_intent = bool(
+        not sender_is_auto
+        and jev_action in _REPLY_NEEDED_ACTIONS
+        and contact_tier != RelationshipTier.UNSCREENED
+    )
 
     if is_critical_alert:
         needs_owner: NeedsOwnerVerdict = "YES"
@@ -466,7 +482,7 @@ def evaluate_triage_policy(
         cand_wf = workflow_state_hint or ThreadWorkflowState.NEEDS_DECISION
         reason = "CRITICAL_STATE_OR_THRESHOLD_ESCALATION"
     elif is_uncertain:
-        if has_material_risk or "direct_ask" in risk_flags:
+        if has_material_risk or has_human_direct_ask or has_human_reply_intent:
             needs_owner = "UNCERTAIN"
             cand_zone = UiZone.ACTION_QUEUE
             cand_act = (
@@ -474,8 +490,16 @@ def evaluate_triage_policy(
                 if jev_action in _REPLY_NEEDED_ACTIONS
                 else RecipientAction.DECIDE_APPROVE
             )
-            cand_wf = workflow_state_hint or ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
-            reason = "UNCERTAIN_WITH_RISK_ESCALATED_TO_TIER1"
+            cand_wf = workflow_state_hint or (
+                ThreadWorkflowState.NEEDS_DECISION
+                if has_human_direct_ask
+                else ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+            )
+            reason = (
+                "UNCERTAIN_WITH_RISK_ESCALATED_TO_TIER1"
+                if has_material_risk
+                else "UNCERTAIN_DIRECT_ASK_ESCALATED_TO_TIER1"
+            )
         else:
             needs_owner = "UNCERTAIN"
             cand_zone = UiZone.BRIEFING_WAITING
@@ -496,7 +520,13 @@ def evaluate_triage_policy(
             cand_wf = ThreadWorkflowState.SWEPT
             reason = "HIGH_CONF_ARCHIVE_CLEARED"
     elif jev_action == RecipientAction.READ_KEEP_REF:
-        if sender_is_auto or jev_short_circuit or jev_zone == UiZone.BRIEFING_WAITING:
+        if owner_ask_detected and not sender_is_auto:
+            needs_owner = "YES"
+            cand_zone = UiZone.ACTION_QUEUE
+            cand_act = RecipientAction.ANSWER_QUESTION
+            cand_wf = ThreadWorkflowState.NEEDS_DECISION
+            reason = "OWNER_ASK_ESCALATED_FROM_READ_REF"
+        elif sender_is_auto or jev_short_circuit or jev_zone == UiZone.BRIEFING_WAITING:
             needs_owner = "NO"
             cand_zone = UiZone.BRIEFING_WAITING
             cand_act = RecipientAction.READ_KEEP_REF
