@@ -787,3 +787,49 @@ async def test_v205_worker_series_fold_stale_tier_invariant_and_severity_reopen(
         assert t80_late.ui_zone == UiZone.BRIEFING_WAITING
         assert t80_late.overlay_meta.get("needs_owner") == "NO"
         assert t80_late.overlay_meta.get("triage_tier") == "TIER_2_HANDLED_FOR_YOU"
+
+
+@pytest.mark.asyncio
+async def test_v205_legacy_26table_vault_auto_migrates_owner_action_events(tmp_path: Path) -> None:
+    """Verify opening a pre-v2.0.5 26-table vault automatically creates `mo2_owner_action_events`."""
+    clock = ManualSteppingClock(initial_utc=FIXED_NOW)
+    vault_dir = Path(tmp_path) / "vaults_upgrade"
+    container1 = MailOrganizerContainer.create_sqlite_test_container(
+        vault_dir,
+        clock=clock,
+        mail_port=_make_noop_mail_port(),
+    )
+    container1.ensure_user_vault("t_up", 12)
+    vault_db = next(p for p in vault_dir.rglob("vault.db") if p.is_file())
+
+    # Simulate legacy v2.0.4 26-table vault by dropping mo2_owner_action_events
+    raw = sqlite3.connect(str(vault_db))
+    try:
+        raw.execute("DROP TABLE mo2_owner_action_events")
+        raw.commit()
+        before_cnt = raw.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mo2_%'"
+        ).fetchone()[0]
+    finally:
+        raw.close()
+    assert int(before_cnt) == 26
+
+    # Fresh container opens existing vault -> pool detects < 27 tables & invokes ensure_vault_schema
+    container2 = MailOrganizerContainer.create_sqlite_test_container(
+        vault_dir,
+        clock=clock,
+        mail_port=_make_noop_mail_port(),
+    )
+    container2.ensure_user_vault("t_up", 12)
+    async with container2.vault_pool.acquire_user_session("t_up", 12, write=True) as h:
+        ev_repo = OwnerActionEventRepo(h.session, container2.cipher, h.keys, clock=clock)
+        assert ev_repo.count_events() == 0
+
+    chk = sqlite3.connect(str(vault_db))
+    try:
+        after_cnt = chk.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'mo2_%'"
+        ).fetchone()[0]
+    finally:
+        chk.close()
+    assert int(after_cnt) == 27

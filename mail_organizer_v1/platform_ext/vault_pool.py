@@ -545,7 +545,7 @@ class SovereignVaultPool:
                 }
                 has_all_tables = (
                     cnt_row is not None
-                    and int(cnt_row[0]) >= 26
+                    and int(cnt_row[0]) >= 27
                     and "external_thread_id_enc" in thr_cols
                     and "overlay_meta_enc" in thr_cols
                     and "ai_baseline_body_enc" in drf_cols
@@ -607,7 +607,7 @@ class SovereignVaultPool:
                 }
                 has_all_tables = (
                     cnt_row is not None
-                    and int(cnt_row[0]) >= 26
+                    and int(cnt_row[0]) >= 27
                     and "external_thread_id_enc" in thr_cols
                     and "overlay_meta_enc" in thr_cols
                     and "ai_baseline_body_enc" in drf_cols
@@ -1162,7 +1162,7 @@ class SovereignVaultPool:
                 }
                 already_provisioned = (
                     cnt_row is not None
-                    and int(cnt_row[0]) >= 26
+                    and int(cnt_row[0]) >= 27
                     and "external_thread_id_enc" in thr_cols
                     and "overlay_meta_enc" in thr_cols
                     and "ai_baseline_body_enc" in drf_cols
