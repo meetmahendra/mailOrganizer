@@ -79,7 +79,8 @@ _RISK_LEGAL_RE = re.compile(
 )
 _RISK_CRITICAL_STATE_RE = re.compile(
     r"(?:\b(?:service\s+paused|100%\s+of\s+spend\s+cap|account\s+suspended|payment\s+failed|"
-    r"action\s+required|action\s+advised|access\s+has\s+been\s+paused|verify\s+your\s+account)\b)",
+    r"action\s+required|action\s+advised|access\s+has\s+been\s+paused|verify\s+your\s+account|"
+    r"unauthorized|fraudulent\s+(?:charge|transaction|debit)|transaction\s+declined)\b)",
     re.IGNORECASE,
 )
 _RISK_DIRECT_ASK_RE = re.compile(
@@ -88,14 +89,22 @@ _RISK_DIRECT_ASK_RE = re.compile(
     re.IGNORECASE,
 )
 _FYI_CALENDAR_OR_STATEMENT_RE = re.compile(
-    r"(?:^(?:canceled|cancelled|accepted|declined|updated invitation)\s*:|"
+    r"(?:^(?:canceled|cancelled|accepted|declined|updated invitation)(?:\s+event)?(?:\s+with\s+note)?\s*:|"
     r"\b(?:consolidated\s+account\s+statement|smart\s+account\s+statement|"
-    r"we['’]?ve\s+received\s+your\s+payment|payment\s+received|receipt\s+for)\b)",
+    r"credit\s+card\s+statement|automated\s+statement|account\s+statement\s+for|"
+    r"we['’]?ve\s+received\s+your\s+payment|payment\s+received|receipt\s+for|"
+    r"transaction\s+alert\s+for\s+your|transaction\s+with\s+bank|"
+    r"imps\s+transaction|upi\s+transaction|reversal\s+processed|"
+    r"quarterly\s+(?:reminder|notice)|monthly\s+portfolio\s+disclosure|"
+    r"systematic\s+investment\s+plan|confirmation\s+of\s+purchase|"
+    r"order\s+was\s+successfully\s+delivered|your\s+tickets|"
+    r"service\s+has\s+been\s+completed|you\s+shared\s+some\s+google\s+account\s+data)\b)",
     re.IGNORECASE,
 )
 _MARKETING_BULK_RE = re.compile(
     r"(?:\b(?:unsubscribe|flash\s+sale|mega\s+sale|limited\s+time\s+offer|flat\s+\d+%\s+off|"
-    r"promo\s+code|shop\s+now|newsletter|digest\s+offers)\b)",
+    r"promo\s+code|shop\s+now|newsletter|digest\s+offers|dear\s+investor|nfo\s+open|"
+    r"lifetime\s+free|joining\s+fee|annual\s+fee|wealthier\s+tomorrow)\b)",
     re.IGNORECASE,
 )
 
