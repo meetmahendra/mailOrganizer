@@ -358,7 +358,7 @@ async def test_top3_wa_digest_short_links_distinct_buttons_failed_draft_hold_and
     )
     assert refused["outcome"] == "OFF_TOPIC_REFUSE"
 
-    # 3. Owner "triage" query returns MAX Top 3 + "+2 more in ResQ Deck" + Daily Sweep receipt + Launch ResQ Deck button
+    # 3. Owner "triage" query returns MAX Top 3 + "+2 more in ResQ Deck" + compact cleared indicator + Launch ResQ Deck button
     digest = await wa_svc.build_owner_router_reply(
         tenant_id="default_tenant",
         user_id=1,
@@ -369,7 +369,7 @@ async def test_top3_wa_digest_short_links_distinct_buttons_failed_draft_hold_and
     assert digest["coalesced_count"] == 5
     assert len(digest["preview_thread_ids"]) == 3
     assert "+2 more in ResQ Deck" in digest["reply_message"]
-    assert "Daily Sweep: 2 bulk/newsletters auto-swept" in digest["reply_message"]
+    assert "🧹 2 cleared" in digest["reply_message"]
     assert "/mail/triage/r_" in digest["resq_url"]
     btn_titles = [b["title"] for b in digest["interactive_buttons"]]
     assert btn_titles == ["Launch ResQ Deck", "Vocal Brief"]

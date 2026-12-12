@@ -620,6 +620,20 @@ class WhatsAppSurfaceService:
             )
             return len(thr_repo.list_threads_by_zone(UiZone.AUTO_SWEPT))
 
+    async def _count_handled_summary_threads(self, *, tenant_id: str, user_id: int) -> int:
+        keys = self._card_service.resolve_keys(tenant_id, user_id)
+        async with self._card_service.open_vault_session(
+            tenant_id, user_id, write=False
+        ) as session:
+            thr_repo = ThreadAndEventRepo(
+                session, self._card_service._cipher, keys, clock=self._clock
+            )
+            return sum(
+                1
+                for t in thr_repo.list_threads_by_zone(UiZone.BRIEFING_WAITING)
+                if not t.overlay_meta.get("series_superseded_by")
+            )
+
     @staticmethod
     def _format_top3_digest_body(
         *,
@@ -628,6 +642,7 @@ class WhatsAppSurfaceService:
         swept_count: int,
         resq_url: str,
         include_inline_url: bool = True,
+        handled_count: int = 0,
     ) -> str:
         bullets: list[str] = []
         for idx, item in enumerate(top_items[:3]):
@@ -646,8 +661,13 @@ class WhatsAppSurfaceService:
         remaining = max(0, total_count - len(bullets))
         if remaining > 0:
             lines.append(f"➕ +{remaining} more in ResQ Deck")
+        indication_parts: list[str] = []
+        if handled_count > 0:
+            indication_parts.append(f"📥 {handled_count} handled in ResQ summary")
         if swept_count > 0:
-            lines.append(f"🧹 Daily Sweep: {swept_count} bulk/newsletters auto-swept")
+            indication_parts.append(f"🧹 {swept_count} cleared")
+        if indication_parts:
+            lines.append(" • ".join(indication_parts))
         if include_inline_url:
             lines.append(f"Launch ResQ Deck: {resq_url}")
         return "\n".join(lines)
@@ -853,6 +873,9 @@ class WhatsAppSurfaceService:
             base_url=eff_base_url,
         )
         swept_count = await self._count_auto_swept_threads(
+            tenant_id=tenant_id, user_id=user_id
+        )
+        handled_count = await self._count_handled_summary_threads(
             tenant_id=tenant_id, user_id=user_id
         )
         summary_body = self._format_top3_digest_body(
@@ -1672,6 +1695,9 @@ class WhatsAppSurfaceService:
         swept_count = await self._count_auto_swept_threads(
             tenant_id=tenant_id, user_id=user_id
         )
+        handled_count = await self._count_handled_summary_threads(
+            tenant_id=tenant_id, user_id=user_id
+        )
 
         if not ranked:
             q_summary = await self._card_service.resolve_queue_head_or_staged_summary(
@@ -1689,11 +1715,12 @@ class WhatsAppSurfaceService:
             if staff_n > 0:
                 staged_parts.append(f"⏳ Awaiting Staff Reply: {staff_n}")
             staged_suffix = f"\n{' • '.join(staged_parts)}" if staged_parts else ""
-            sweep_suffix = (
-                f"\n🧹 Daily Sweep: {swept_count} bulk/newsletters auto-swept."
-                if swept_count > 0
-                else ""
-            )
+            sweep_parts: list[str] = []
+            if handled_count > 0:
+                sweep_parts.append(f"📥 {handled_count} handled in ResQ summary")
+            if swept_count > 0:
+                sweep_parts.append(f"🧹 {swept_count} cleared")
+            sweep_suffix = f"\n{' • '.join(sweep_parts)}" if sweep_parts else ""
             empty_msg = (
                 f"✅ Mail Organizer Action Queue is clear (0 pending decisions)."
                 f"{staged_suffix}{sweep_suffix}"
@@ -1751,6 +1778,7 @@ class WhatsAppSurfaceService:
             swept_count=swept_count,
             resq_url=resq_url,
             include_inline_url=not self._cta_url_webview_mode,
+            handled_count=handled_count,
         )
         if self._cta_url_webview_mode:
             return {

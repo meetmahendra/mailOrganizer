@@ -141,6 +141,7 @@ from mail_organizer_v1.contracts.envelopes import (
     extract_topic_slot_facets,
     format_faceted_situation_title,
     has_explicit_parameter_token,
+    is_automated_or_noreply_handle,
     is_automated_system_notice_text,
     is_trivial_chat_ack_noise,
     slot_matches_facets,
@@ -365,6 +366,7 @@ __all__ = [
     "format_faceted_situation_title",
     "slot_matches_facets",
     "transcript_has_facet_parameter",
+    "is_automated_or_noreply_handle",
     "is_automated_system_notice_text",
     "is_trivial_chat_ack_noise",
     # Ports

@@ -59,3 +59,11 @@ Routes: `GET /mail/voice-brief/{token}` & `WS /mail/voice-brief/{token}/stream`.
   - `PARTIAL_ACK` $\to$ keeps `StaffChaseStatus.PENDING_REPLY` and `ThreadWorkflowState.AWAITING_INTERNAL_INPUT`.
   - `AMOUNT_MISMATCH` $\to$ sets `StaffChaseStatus.AMOUNT_MISMATCH_HOLD`, keeps `AWAITING_INTERNAL_INPUT`, blocks auto-confirming full fulfillment, and sends 1-line clarification prompt.
   - `COMPLETE_ANSWER` $\to$ writes `SemanticAtom`, advances `barrier_group_id`, and transitions thread to `READY_TO_SEND` when barrier completes.
+
+---
+
+## 5. `PROC-U05` (v2.0.4 Amendment): ResQ Deck Daily Summary & WhatsApp Count-Only Indication
+
+1. **Draft-Eligibility Gate in Card Controller (`mobile_card_routes.py` & `decision_orchestrator.py`):** Auto-staging or manual `POST .../stage` MUST refuse draft creation/promotion to `READY_TO_SEND` when `ui_zone != ACTION_QUEUE`, `recipient_action in {READ_KEEP_REF, ARCHIVE_IGNORE}`, or the reply target is an automated/`noreply`-pattern mailbox; non-reply Tier 1 cards render decision controls only.
+2. **ResQ Deck Daily Summary & Cleared Drawer (`mobile_card.html`):** Render Tier 2 (`BRIEFING_WAITING`) consolidated into a crisp **Handled For You** summary section (grouped by alert/topic series with latest state and expandable members) plus a collapsible **Cleared** (`AUTO_SWEPT`) count drawer, both offering a 1-tap **"This needed me"** promote action (`POST .../reopen`).
+3. **WhatsApp Indication Only (`wa_coex_ingress.py` / `whatsapp_surface.py`):** WhatsApp pushes short actionable counts + top indicator + `cta_url` **"Open ResQ Deck"** button only (`0` full Tier 2 daily-summary prose inside WhatsApp); nonexistent Meta utility templates MUST NOT loop infinitely in `platform_outbox.db` (`404 #132001`).

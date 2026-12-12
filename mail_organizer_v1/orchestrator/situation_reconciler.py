@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from mail_organizer_v1.cognition.jev_question_specs import outbound_expects_counterparty_reply
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
+    AtomKind,
     BallInCourt,
     ChannelKind,
     CommitmentDirection,
@@ -637,6 +638,14 @@ class DeterministicSituationReconciler:
             contact_ids_by_init_facet: dict[tuple[str, str], set[str]] = {}
             display_names_by_init_facet: dict[tuple[str, str], set[str]] = {}
 
+            manual_note_ev_ids = set(
+                session.scalars(
+                    select(SemanticAtomModel.source_event_id).where(
+                        SemanticAtomModel.atom_kind == AtomKind.MANUAL_NOTE.value
+                    )
+                ).all()
+            )
+
             decoded_threads: list[tuple[ThreadModel, ThreadRecord, list[Any]]] = []
             for thr_row in session.scalars(select(ThreadModel)).all():
                 if thr_row.dek_scope == DekScope.PERSONAL.value and keys.dek_personal is None:
@@ -682,8 +691,13 @@ class DeterministicSituationReconciler:
                     thr_row.ball_in_court = fsm_sup.ball_in_court.value
                 elif (
                     thr.channel == ChannelKind.EMAIL
-                    and evs
-                    and evs[-1].direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                    and (
+                        real_email_evs := [
+                            e for e in evs if e.event_id not in manual_note_ev_ids
+                        ]
+                    )
+                    and real_email_evs[-1].direction
+                    in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
                 ):
                     has_active_draft = (
                         session.scalar(
@@ -723,7 +737,7 @@ class DeterministicSituationReconciler:
                             is not None
                         )
                         expects_rep = has_waiting_cmt or outbound_expects_counterparty_reply(
-                            evs[-1].normalized_text
+                            real_email_evs[-1].normalized_text
                         )
                         fsm_out = resolve_fsm_outbound_posture_state(
                             thr.workflow_state,
@@ -1289,18 +1303,21 @@ class DeterministicSituationReconciler:
                     linked_count += 1
 
             for t_row_chk, t_dto_chk, t_evs_chk in decoded_threads:
+                real_chk_evs = [
+                    e for e in t_evs_chk if e.event_id not in manual_note_ev_ids
+                ]
                 if (
                     t_dto_chk.channel == ChannelKind.EMAIL
                     and t_row_chk.situation_id is not None
-                    and t_evs_chk
-                    and t_evs_chk[-1].direction == EventDirection.OUTBOUND
+                    and real_chk_evs
+                    and real_chk_evs[-1].direction == EventDirection.OUTBOUND
                 ):
                     resolved_sibs = resolve_superseded_sibling_threads_on_outbound(
                         session,
                         self._cipher,
                         keys,
                         replied_thread_id=t_row_chk.thread_id,
-                        outbound_utc=t_evs_chk[-1].occurred_at_utc,
+                        outbound_utc=real_chk_evs[-1].occurred_at_utc,
                         self_aliases=owner_aliases,
                         owned_domains=owner_domains,
                         clock=self._clock,
@@ -1351,9 +1368,12 @@ class DeterministicSituationReconciler:
                     or not t_evs_hist
                 ):
                     continue
-                last_thr_utc = t_evs_hist[-1].occurred_at_utc
+                real_hist_evs = [
+                    e for e in t_evs_hist if e.event_id not in manual_note_ev_ids
+                ]
+                last_thr_utc = (real_hist_evs or t_evs_hist)[-1].occurred_at_utc
                 has_outbound_ev = any(
-                    ev_h.direction == EventDirection.OUTBOUND for ev_h in t_evs_hist
+                    ev_h.direction == EventDirection.OUTBOUND for ev_h in real_hist_evs
                 )
                 if (
                     not has_outbound_ev

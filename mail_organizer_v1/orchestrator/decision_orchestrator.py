@@ -40,6 +40,7 @@ from mail_organizer_v1.adapters.pm_tracker_adapter import (
     sanitize_title_short,
 )
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
+from mail_organizer_v1.domain.triage_decision_policy import is_draft_eligible_for_thread
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
     AtomRelationKind,
@@ -357,6 +358,25 @@ class UserDecisionOrchestrator:
                 )
 
             primary_target = resolved_to[0] if resolved_to else sender_handle
+            if not is_draft_eligible_for_thread(
+                ui_zone=thread.ui_zone,
+                recipient_action=thread.recipient_action,
+                to_handles=resolved_to,
+                sender_handle=sender_handle,
+                channel=thread.channel,
+                workflow_state=thread.workflow_state,
+                allow_sent_waiting_followup=True,
+            ):
+                raise InvalidHandoverPayloadError(
+                    "Reply drafts are disabled for informational, swept, or automated no-reply emails.",
+                    details={
+                        "ui_zone": thread.ui_zone.value,
+                        "workflow_state": thread.workflow_state.value,
+                        "recipient_action": thread.recipient_action.value,
+                        "sender_handle": sender_handle,
+                        "to_handles": list(resolved_to),
+                    },
+                )
             rcpt_contact = (
                 contact_repo.get_by_handle(primary_target) if primary_target else None
             )

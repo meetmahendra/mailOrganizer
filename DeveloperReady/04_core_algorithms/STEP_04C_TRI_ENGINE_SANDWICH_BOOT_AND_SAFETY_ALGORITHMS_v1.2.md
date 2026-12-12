@@ -67,3 +67,15 @@ Purity Law  : Domain-neutral, example-free formal algorithms; all model I/O cros
 2. **7-Gate Deterministic Verifier (`PROC-C07`):**
    - `GATE-1` `BccReplyLeakBlockedError` (`HTTP 422`); `GATE-2` `DQ2 == 0` cliché check; `GATE-3` `DQ4 == 100%` ask coverage; `GATE-4` `DQ5` `rev_current_value` grounding (`0` superseded `cnt_baseline_value`); `GATE-5` attachment-cue check (raises **`MissingPromisedAttachmentError` `HTTP 422`** if send attempted without attachment); `GATE-6` external cloud-URL ACL check (`unshared_cloud_link_warning = True`); `GATE-7` `mixed_domain_warning = True` blast-radius split; `<= 1` `SYS2_SAFETY_REPAIR` call else `DRAFT_GENERATION_FAILED`.
 3. **3-Engine Flywheel (`PROC-C08`):** Updates Stage-1 `HMAC`/`@domain` rules, Stage-2 `mo2_contrastive_profiles`, and Stage-4 cohort-partitioned style + scalar `DQ1`.
+
+---
+
+## 6. `PROC-C09` (v2.0.4 Amendment): Shared Decision-Gate Triage, Hard Invariants, Draft Eligibility, Consolidation & Reopen Engine
+
+1. **Unified Two-Entry Core (`Bootstrap` & `Polling/Webhook`):** Both `cold_start_profiler` and `async_enrichment_worker` (`tri_engine_router`) MUST invoke the same decision-gate policy evaluator (`needs_owner: YES | NO | UNCERTAIN`, plus deterministic risk flags `money | deadline | account_access | legal | vip | direct_ask | critical_state_change`).
+2. **Asymmetric Risk Escalation:** `UNCERTAIN` with any risk flag routes to `ACTION_QUEUE` (Tier 1) rather than `AUTO_SWEPT`. Lower-tier decisions store provisional metadata and reopen automatically upon later triggers (`new_inbound_reply`, `tier_upgrade_or_owner_reply`, `related_situation_open`, `deadline_near`, `commitment_linked`) — triggers may only **promote** (`AUTO_SWEPT -> BRIEFING_WAITING/ACTION_QUEUE`, `BRIEFING_WAITING -> ACTION_QUEUE`).
+3. **Hard Zone / Action / State Invariants (`0` contradictions):**
+   - `READ_KEEP_REF` and `ACKNOWLEDGE_RECEIPT` route only to `BRIEFING_WAITING` (`RESOLVED` / `SENT_WAITING_THEM`) unless promoted for explicit decision/reply.
+   - `ARCHIVE_IGNORE` routes only to `AUTO_SWEPT` (`SWEPT`).
+   - `READY_TO_SEND` requires `ui_zone == ACTION_QUEUE`, a reply-needed `recipient_action`, and a reply-able non-automated `To:` recipient (`0` drafts on `BRIEFING_WAITING`, `AUTO_SWEPT`, `READ_KEEP_REF`, `ARCHIVE_IGNORE`, or `*-noreply@` / `donotreply@` senders).
+4. **Dedupe & Alert-Series Consolidation:** Pre-triage fingerprint (`canonicalize_handle(sender)` + normalized subject template) reuses existing verdicts on duplicate sends; recurring automated alert series (e.g. cloud spend-cap `50% -> 80% -> 100% paused`) consolidate into one rolled-up series keeping latest severity, promoting critical threshold crossings (`paused` / `suspended`) to `ACTION_QUEUE` without staging a reply draft.

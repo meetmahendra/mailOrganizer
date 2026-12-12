@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
 from typing import Any
@@ -39,6 +39,7 @@ from mail_organizer_v1.adapters.whatsapp_adapter import WhatsAppAdapter
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
     BallInCourt,
+    CommitmentStatus,
     DraftDispatchMode,
     DraftMode,
     DraftStatus,
@@ -46,6 +47,8 @@ from mail_organizer_v1.contracts.enums import (
     OAuthHealthStatus,
     PriorityLane,
     QueueJobKind,
+    RecipientAction,
+    RelationshipTier,
     StaffChaseStatus,
     ThreadWorkflowState,
     TwoLaneMaxLowConcurrency,
@@ -69,6 +72,7 @@ from mail_organizer_v1.domain.commitment_machine import (
     evaluate_owed_to_me_chaser_staging,
 )
 from mail_organizer_v1.domain.managerial_oversight import NO_CC_REPLY_CHECK_PHRASE
+from mail_organizer_v1.domain.triage_decision_policy import evaluate_monotonic_reopen_promotion
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import OAuthReauthRequiredError
 from mail_organizer_v1.platform_ext.vault_pool import SovereignVaultPool, format_utc_iso, parse_utc_iso
 from mail_organizer_v1.storage.repositories import (
@@ -147,6 +151,7 @@ class PollerDaemon:
         self._cycles_completed = 0
         self._enqueued_deltas_total = 0
         self._backfilled_ext_tids_users: set[tuple[str, int]] = set()
+        self._last_drift_check_by_thread: dict[tuple[str, int, str], datetime] = {}
 
     @property
     def is_running(self) -> bool:
@@ -540,6 +545,12 @@ class PollerDaemon:
                     thr_rec = thr_repo_r.get_thread_by_id(d_row.thread_id)
                     if thr_rec is None or thr_rec.channel.value != "EMAIL":
                         continue
+                    if thr_rec.ui_zone != UiZone.ACTION_QUEUE:
+                        continue
+                    drift_key = (clean_tid, user_id, thr_rec.thread_id)
+                    last_chk = self._last_drift_check_by_thread.get(drift_key)
+                    if last_chk is not None and (now_utc - last_chk) < timedelta(minutes=5):
+                        continue
                     ext_tid = thr_rec.external_thread_id or (
                         self._external_thread_id_resolver(
                             clean_tid, user_id, thr_rec.thread_id
@@ -549,6 +560,7 @@ class PollerDaemon:
                     )
                     if ext_tid.startswith(("wa:", "call:", "mtg:", "meeting:", "tr_thr:")):
                         continue
+                    self._last_drift_check_by_thread[drift_key] = now_utc
                     drift_candidates.append(
                         (thr_rec.thread_id, ext_tid, thr_rec.updated_at_utc)
                     )
@@ -857,6 +869,90 @@ class PollerDaemon:
                         now_utc=now_utc,
                     )
 
+            # 3e. Model-free Provisional Reopen Engine (triggers promote swept/digest threads -> ACTION_QUEUE)
+            reopened_threads = 0
+            all_vault_thrs = thr_repo.list_threads_by_zone(None)
+            open_action_sids = {
+                t.situation_id
+                for t in all_vault_thrs
+                if t.ui_zone == UiZone.ACTION_QUEUE and t.situation_id is not None
+            }
+            active_cmt_tids = {
+                c.thread_id
+                for c in owed_to_me
+                if c.thread_id is not None
+                and c.status
+                in {
+                    CommitmentStatus.COMMITTED,
+                    CommitmentStatus.REQUESTED,
+                    CommitmentStatus.PARTIAL_OPEN,
+                }
+            }
+            for cand_thr in all_vault_thrs:
+                if cand_thr.ui_zone == UiZone.ACTION_QUEUE:
+                    continue
+                ov = cand_thr.overlay_meta or {}
+                if ov.get("manual_resolved") or ov.get("series_superseded_by"):
+                    continue
+                sh = str(ov.get("sender_handle") or "").strip()
+                cp_c = contact_repo.get_by_handle(sh) if sh else None
+                tier_upgraded = bool(
+                    cand_thr.ui_zone == UiZone.AUTO_SWEPT
+                    and cp_c is not None
+                    and cp_c.relationship_tier in {RelationshipTier.VIP, RelationshipTier.CLIENT}
+                )
+                deadline_near = bool(
+                    cand_thr.sla_due_utc is not None
+                    and now_utc <= cand_thr.sla_due_utc <= (now_utc + timedelta(hours=48))
+                )
+                should_reopen, reopen_why = evaluate_monotonic_reopen_promotion(
+                    current_ui_zone=cand_thr.ui_zone,
+                    tier_upgraded_to_active=tier_upgraded,
+                    related_situation_open=bool(
+                        cand_thr.ui_zone == UiZone.AUTO_SWEPT
+                        and cand_thr.situation_id is not None
+                        and cand_thr.situation_id in open_action_sids
+                        and cand_thr.recipient_action != RecipientAction.ARCHIVE_IGNORE
+                    ),
+                    deadline_approaching=deadline_near,
+                    commitment_linked=(cand_thr.thread_id in active_cmt_tids),
+                )
+                if should_reopen and reopen_why:
+                    upd_ov = {
+                        **ov,
+                        "reopened_from_zone": cand_thr.ui_zone.value,
+                        "reopen_reason": reopen_why,
+                        "triage_tier": "TIER_1_NEEDS_YOU",
+                    }
+                    thr_repo.upsert_thread(
+                        external_thread_id=cand_thr.external_thread_id or f"ext:{cand_thr.thread_id}",
+                        channel=cand_thr.channel,
+                        dek_scope=cand_thr.dek_scope,
+                        ui_zone=UiZone.ACTION_QUEUE,
+                        workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                        recipient_action=RecipientAction.DECIDE_APPROVE,
+                        urgency_tier=cand_thr.urgency_tier,
+                        subject=cand_thr.subject,
+                        project_id=cand_thr.project_id,
+                        situation_id=cand_thr.situation_id,
+                        managerial_mode=cand_thr.managerial_mode,
+                        ball_in_court=BallInCourt.USER,
+                        pre_t0_bucket=cand_thr.pre_t0_bucket,
+                        is_bcc_recipient=cand_thr.is_bcc_recipient,
+                        allow_one_tap_approve=False,
+                        sla_due_utc=cand_thr.sla_due_utc,
+                        resurface_at_utc=cand_thr.resurface_at_utc,
+                        desktop_staged_slot_utc=cand_thr.desktop_staged_slot_utc,
+                        card_summary=cand_thr.card_summary,
+                        precomputed_diff=cand_thr.precomputed_diff,
+                        cnt_rev_rows=cand_thr.cnt_rev_rows,
+                        loss_aversion_banner=cand_thr.loss_aversion_banner,
+                        overlay_meta=upd_ov,
+                        thread_id=cand_thr.thread_id,
+                        now_utc=now_utc,
+                    )
+                    reopened_threads += 1
+
         if self._pending_synthesis_sweeper is not None:
             try:
                 enqueued_deltas += await self._pending_synthesis_sweeper(
@@ -890,6 +986,7 @@ class PollerDaemon:
             "m2_escalated": m2_escalated,
             "chasers_staged": chasers_staged,
             "o1_timeouts_escalated": o1_timeouts_escalated,
+            "reopened_threads": reopened_threads,
             "owner_digest_pushes": owner_digest_pushes,
             "oauth_reauth_required": oauth_reauth,
         }

@@ -339,6 +339,8 @@ class WhatsAppAdapter:
         )
         if tpl_msg_id is not None:
             return str(tpl_msg_id)
+        if resolved_tpl == DEFAULT_WA_UTILITY_TEMPLATE:
+            return f"WA_TEMPLATE_UNAVAILABLE:{resolved_tpl}"
 
         return self._enqueue_wa_outbox(
             operation="send_utility_template",
@@ -406,6 +408,8 @@ class WhatsAppAdapter:
             )
             if tpl_id is not None:
                 return str(tpl_id)
+            if resolved_tpl == DEFAULT_WA_UTILITY_TEMPLATE:
+                return f"WA_TEMPLATE_UNAVAILABLE:{resolved_tpl}"
             return self._enqueue_wa_outbox(
                 operation="send_template_buttons",
                 tenant_id=tenant_id,
@@ -492,6 +496,8 @@ class WhatsAppAdapter:
             )
             if tpl_id is not None:
                 return str(tpl_id)
+            if resolved_tpl == DEFAULT_WA_UTILITY_TEMPLATE:
+                return f"WA_TEMPLATE_UNAVAILABLE:{resolved_tpl}"
             return self._enqueue_wa_outbox(
                 operation="send_utility_template",
                 tenant_id=tenant_id,

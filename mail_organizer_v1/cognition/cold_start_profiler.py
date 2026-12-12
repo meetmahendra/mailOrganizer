@@ -35,6 +35,10 @@ from mail_organizer_v1.cognition.jev_question_specs import (
     has_obligation_or_question_signal,
     parse_jev01_triage_result,
 )
+from mail_organizer_v1.cognition.unified_triage_core import (
+    build_triage_overlay_meta,
+    triage_envelope_unified,
+)
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
@@ -80,6 +84,12 @@ from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys
 from mail_organizer_v1.domain.thread_state_machine import (
     ThreadFsmSignal,
     advance_thread_workflow_state,
+)
+from mail_organizer_v1.domain.triage_decision_policy import (
+    TriagePolicyDecision,
+    enforce_zone_action_state_invariants,
+    evaluate_triage_policy,
+    extract_triage_risk_flags,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import (
     compute_root_claim_hash,
@@ -769,13 +779,16 @@ async def run_bootstrap_job(
     for env in all_envelopes:
         events_by_ext_tid[env.external_thread_id].append(env)
 
-    # Optional Stage-2 JEV-01 active-tail refinement (<= 35 recent <=14d non-bulk inbound EMAIL threads, 0 SYS2 calls!)
+    # Optional Stage-2 JEV-01 active-tail refinement via Unified Triage Core (`<= 35` recent <=14d non-bulk inbound threads)
     jev_refined_zones: dict[str, tuple[UiZone, ThreadWorkflowState]] = {}
     jev_refined_actions: dict[str, tuple[RecipientAction, UrgencyTier]] = {}
+    unified_decisions: dict[str, TriagePolicyDecision] = {}
+    fp_cache: dict[str, TriagePolicyDecision] = {}
+    self_aliases_set = frozenset(canonicalize_handle(a) for a in merged_aliases if a.strip())
+
     if inference_port is not None:
         from mail_organizer_v1.contracts.enums import PriorityLane
 
-        self_aliases_set = frozenset(canonicalize_handle(a) for a in merged_aliases if a.strip())
         active_tail_candidates: list[tuple[int, datetime, ColdStartThreadSummary, RawIngressEnvelope]] = []
         recent_cutoff = t_start - timedelta(days=14)
         for s in base_report.thread_summaries:
@@ -799,66 +812,130 @@ async def run_bootstrap_job(
             last_sender_c = canonicalize_handle(last_e.sender_handle)
             if last_e.direction != EventDirection.INBOUND or last_sender_c in self_aliases_set:
                 continue
-            if is_automated_system_notice(last_e.subject, last_e.sender_handle, last_e.headers_map):
+            tail_risk_flags = extract_triage_risk_flags(
+                last_e.subject,
+                last_e.body_text,
+                contact_tier=s.counterparty_tier,
+            )
+            has_critical_risk = "critical_state_change" in tail_risk_flags
+            if (
+                not has_critical_risk
+                and is_automated_system_notice(last_e.subject, last_e.sender_handle, last_e.headers_map)
+            ):
                 continue
             hdr_gate = evaluate_header_gate(
                 last_e,
                 self_handles=self_aliases_set,
                 contact_tier=s.counterparty_tier,
             )
-            if hdr_gate.bypass_llm and hdr_gate.ui_zone == UiZone.AUTO_SWEPT:
+            if not has_critical_risk and hdr_gate.bypass_llm and hdr_gate.ui_zone == UiZone.AUTO_SWEPT:
                 continue
             prio_rank = (
                 0
-                if s.ui_zone == UiZone.ACTION_QUEUE
+                if s.ui_zone == UiZone.ACTION_QUEUE or has_critical_risk
                 else (1 if s.ui_zone == UiZone.BRIEFING_WAITING else 2)
             )
             active_tail_candidates.append((prio_rank, last_dt, s, last_e))
 
         active_tail_candidates.sort(key=lambda item: (item[0], -item[1].timestamp()))
         active_tail = active_tail_candidates[:35]
-        jev_specs = build_jev01_inbound_triage_specs()
         for _, _, tail_sum, last_e in active_tail:
-            clean_tail = strip_quotes_and_boilerplate(last_e.body_text).authored_body_clean or last_e.body_text
             try:
-                raw_j = await inference_port.classify_jev_heads(
-                    call_id=f"boot_jev01_{last_e.external_msg_id}",
-                    lane=PriorityLane.LOW,
-                    text=f"{last_e.subject}\n{clean_tail}".strip()[:600],
-                    context=f"channel=EMAIL; tier={tail_sum.counterparty_tier.value}",
-                    specs=jev_specs,
-                )
-                j_res, j_zone = parse_jev01_triage_result(
-                    raw_j,
-                    authored_text=clean_tail,
+                decision, _ = await triage_envelope_unified(
+                    last_e,
                     contact_tier=tail_sum.counterparty_tier,
+                    self_handles=self_aliases_set,
+                    inference_port=inference_port,
+                    lane=PriorityLane.LOW,
+                    fingerprint_cache=fp_cache,
+                    is_cold_multi_followup=bool(
+                        tail_sum.pre_t0_bucket == PreT0Bucket.INTENTIONALLY_IGNORED_COLD_1_TO_90D
+                        and len(events_by_ext_tid.get(tail_sum.external_thread_id, [])) >= 2
+                    ),
+                    call_id_prefix="boot_jev01_",
                 )
+                unified_decisions[tail_sum.external_thread_id] = decision
                 jev_refined_actions[tail_sum.external_thread_id] = (
-                    j_res.recipient_action,
-                    j_res.urgency_tier,
+                    decision.recipient_action,
+                    decision.urgency_tier,
                 )
-                if j_res.recipient_action == RecipientAction.ARCHIVE_IGNORE:
-                    jev_refined_zones[tail_sum.external_thread_id] = (
-                        UiZone.AUTO_SWEPT,
-                        ThreadWorkflowState.SWEPT,
-                    )
-                elif j_res.recipient_action == RecipientAction.READ_KEEP_REF and j_res.short_circuit_sys2:
-                    jev_refined_zones[tail_sum.external_thread_id] = (
-                        UiZone.BRIEFING_WAITING,
-                        ThreadWorkflowState.RESOLVED,
-                    )
-                elif j_zone == UiZone.COLD_SCREENER:
-                    jev_refined_zones[tail_sum.external_thread_id] = (
-                        UiZone.COLD_SCREENER,
-                        tail_sum.workflow_state,
-                    )
-                elif j_zone == UiZone.ACTION_QUEUE:
-                    jev_refined_zones[tail_sum.external_thread_id] = (
-                        UiZone.ACTION_QUEUE,
-                        ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
-                    )
+                jev_refined_zones[tail_sum.external_thread_id] = (
+                    decision.ui_zone,
+                    (
+                        tail_sum.workflow_state
+                        if decision.ui_zone == UiZone.COLD_SCREENER
+                        else decision.workflow_state
+                    ),
+                )
             except Exception:
                 continue
+
+    # Ensure deterministic unified policy + invariants for any thread not in `active_tail` & consolidate alert series
+    series_groups: dict[str, list[tuple[int, datetime, str]]] = defaultdict(list)
+    thread_last_dt: dict[str, datetime] = {}
+    for s in base_report.thread_summaries:
+        s_evts = events_by_ext_tid.get(s.external_thread_id, [])
+        last_dt = (
+            max(_ensure_utc(ev.occurred_at_utc) for ev in s_evts)
+            if s_evts
+            else t_start
+        )
+        thread_last_dt[s.external_thread_id] = last_dt
+        if s.external_thread_id not in unified_decisions and s_evts:
+            last_ev = sorted(s_evts, key=lambda x: _ensure_utc(x.occurred_at_utc))[-1]
+            owner_last = (
+                last_ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                or canonicalize_handle(last_ev.sender_handle) in self_aliases_set
+            )
+            fallback_action = (
+                RecipientAction.ARCHIVE_IGNORE
+                if s.ui_zone == UiZone.AUTO_SWEPT
+                else (
+                    RecipientAction.READ_KEEP_REF
+                    if s.ui_zone == UiZone.BRIEFING_WAITING
+                    else RecipientAction.DECIDE_APPROVE
+                )
+            )
+            is_cold_multi = bool(
+                s.pre_t0_bucket == PreT0Bucket.INTENTIONALLY_IGNORED_COLD_1_TO_90D
+                and len(s_evts) >= 2
+            )
+            pol_dec = evaluate_triage_policy(
+                subject=last_ev.subject,
+                body_text=last_ev.body_text,
+                sender_handle=last_ev.sender_handle,
+                contact_tier=s.counterparty_tier,
+                channel=s.channel,
+                jev_action=fallback_action,
+                jev_zone=s.ui_zone,
+                is_bulk_or_sweep=(s.counterparty_tier == RelationshipTier.BULK_SWEEP),
+                owner_sent_last=owner_last,
+                is_cold_multi_followup=is_cold_multi,
+                workflow_state_hint=s.workflow_state,
+                to_handles=last_ev.to_handles,
+            )
+            unified_decisions[s.external_thread_id] = pol_dec
+            if "critical_state_change" in pol_dec.risk_flags or pol_dec.series_severity >= 90:
+                jev_refined_zones[s.external_thread_id] = (pol_dec.ui_zone, pol_dec.workflow_state)
+                jev_refined_actions[s.external_thread_id] = (pol_dec.recipient_action, pol_dec.urgency_tier)
+        dec_obj = unified_decisions.get(s.external_thread_id)
+        if dec_obj is not None and dec_obj.series_key:
+            series_groups[dec_obj.series_key].append(
+                (dec_obj.series_severity, last_dt, s.external_thread_id)
+            )
+
+    series_lead_by_ext: dict[str, tuple[str, int, int]] = {}
+    series_superseded_by_ext: dict[str, str] = {}
+    for _, members in series_groups.items():
+        if len(members) <= 1:
+            continue
+        members_sorted = sorted(members, key=lambda m: (m[0], m[1]), reverse=True)
+        lead_sev, _, lead_tid = members_sorted[0]
+        series_lead_by_ext[lead_tid] = (lead_tid, len(members_sorted), lead_sev)
+        for _, _, sub_tid in members_sorted[1:]:
+            series_superseded_by_ext[sub_tid] = lead_tid
+            jev_refined_zones[sub_tid] = (UiZone.BRIEFING_WAITING, ThreadWorkflowState.RESOLVED)
+            jev_refined_actions[sub_tid] = (RecipientAction.READ_KEEP_REF, UrgencyTier.LOW)
 
     # Batch neural `gemini-embedding-001` embeddings (64 texts/call) across non-SWEPT bootstrap events
     swept_ext_tids = {
@@ -939,31 +1016,43 @@ async def run_bootstrap_job(
             (
                 RecipientAction.ARCHIVE_IGNORE
                 if eff_wf == ThreadWorkflowState.SWEPT
-                else RecipientAction.DECIDE_APPROVE,
+                else (
+                    RecipientAction.READ_KEEP_REF
+                    if eff_zone == UiZone.BRIEFING_WAITING
+                    else RecipientAction.DECIDE_APPROVE
+                ),
                 UrgencyTier.NORMAL,
             ),
         )
+        inv_zone, inv_act, inv_wf, inv_ball = enforce_zone_action_state_invariants(
+            ui_zone=eff_zone,
+            recipient_action=refined_act,
+            workflow_state=eff_wf,
+            owner_sent_last=(eff_wf == ThreadWorkflowState.SENT_WAITING_THEM),
+        )
+        dec_for_meta = unified_decisions.get(summary.external_thread_id)
+        if dec_for_meta is not None:
+            boot_overlay.update(build_triage_overlay_meta(dec_for_meta))
+        if summary.external_thread_id in series_superseded_by_ext:
+            boot_overlay["series_superseded_by"] = series_superseded_by_ext[summary.external_thread_id]
+            boot_overlay["draft_eligible"] = False
+        if summary.external_thread_id in series_lead_by_ext:
+            _, member_cnt, max_sev = series_lead_by_ext[summary.external_thread_id]
+            boot_overlay["series_member_count"] = member_cnt
+            boot_overlay["series_latest_severity"] = max_sev
         t_rec = thread_repo.upsert_thread(
             external_thread_id=summary.external_thread_id,
             channel=summary.channel,
             dek_scope=DekScope.WORK,
-            ui_zone=eff_zone,
-            workflow_state=eff_wf,
-            recipient_action=(
-                RecipientAction.ARCHIVE_IGNORE
-                if eff_wf == ThreadWorkflowState.SWEPT
-                else refined_act
-            ),
+            ui_zone=inv_zone,
+            workflow_state=inv_wf,
+            recipient_action=inv_act,
             urgency_tier=refined_urg,
             subject=summary.subject or "(no subject)",
             project_id=proj_id,
             situation_id=sit_id,
             pre_t0_bucket=summary.pre_t0_bucket,
-            ball_in_court=(
-                BallInCourt.USER
-                if eff_zone == UiZone.ACTION_QUEUE
-                else BallInCourt.NONE
-            ),
+            ball_in_court=inv_ball,
             overlay_meta=boot_overlay,
             now_utc=t_start,
         )

@@ -629,6 +629,10 @@ class DeterministicOfflineInferenceAdapter:
                     "share ",
                     "review",
                     "action required",
+                    "medical leave",
+                    "leave request",
+                    "applying for leave",
+                    "applying for 2 days",
                 )
             )
         )

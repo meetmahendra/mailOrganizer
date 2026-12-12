@@ -57,7 +57,14 @@ from mail_organizer_v1.cognition.tri_engine_router import (
     TriEngineRouteResult,
     TriEngineSandwichRouter,
 )
+from mail_organizer_v1.cognition.unified_triage_core import build_triage_overlay_meta
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
+from mail_organizer_v1.domain.triage_decision_policy import (
+    enforce_zone_action_state_invariants,
+    evaluate_monotonic_reopen_promotion,
+    evaluate_triage_policy,
+    is_draft_eligible_for_thread,
+)
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
     BallInCourt,
@@ -2304,48 +2311,105 @@ class AsyncEnrichmentWorker:
         }:
             eff_ui_zone = UiZone.ACTION_QUEUE
             eff_wf_state = ThreadWorkflowState.NEEDS_DECISION
-        is_noreply_statutory_fyi = bool(
-            env.channel == ChannelKind.EMAIL
-            and (
-                re.search(
-                    r"(?:^|[._+-])(?:no[-_]?reply|donotreply|do[-_]?not[-_]?reply|intimation|automated|system[-_]?alert)@",
-                    sender_canon,
-                    re.IGNORECASE,
-                )
-                is not None
-                or (
-                    (env.subject or "").strip().lower().startswith("intimation:")
-                    and "eway" in (env.subject or "").lower().replace("-", "")
-                )
-            )
-            and not sender_asks
-            and (
-                route_res.sys2_gaps is None
-                or (
-                    len(route_res.sys2_gaps.owner_decision_options) == 0
-                    and len(route_res.sys2_gaps.staff_asks) == 0
-                )
-            )
-            and not consensus_res.contested_slot_keys
-            and eff_mgr_mode
-            not in {
+
+        pol_dec = evaluate_triage_policy(
+            subject=env.subject or "",
+            body_text=authored_clean,
+            sender_handle=sender_canon or env.sender_handle,
+            contact_tier=eff_tier,
+            channel=env.channel,
+            jev_action=route_res.recipient_action,
+            jev_zone=eff_ui_zone,
+            jev_confidence=(
+                route_res.jev_triage.min_confidence
+                if route_res.jev_triage is not None
+                else 1.0
+            ),
+            jev_margin=(
+                route_res.jev_triage.min_top2_margin
+                if route_res.jev_triage is not None
+                else 1.0
+            ),
+            jev_short_circuit=(
+                route_res.jev_triage.short_circuit_sys2
+                if route_res.jev_triage is not None
+                else False
+            ),
+            cold_subkind=(
+                route_res.jev_triage.cold_subkind
+                if route_res.jev_triage is not None
+                else ColdSubkind.KNOWN
+            ),
+            urgency_tier=route_res.urgency_tier,
+            is_bulk_or_sweep=(
+                route_res.header_gate.bypass_llm
+                and route_res.header_gate.ui_zone == UiZone.AUTO_SWEPT
+            ),
+            is_rfc_auto_responder=(
+                route_res.header_gate.gate_reason == "STAGE1_RFC_AUTO_RESPONDER"
+            ),
+            workflow_state_hint=eff_wf_state,
+            to_handles=norm_to_handles,
+        )
+        has_special_mgr_override = (
+            eff_mgr_mode
+            in {
+                ManagerialMode.M1_QUIET_WATCH,
                 ManagerialMode.M3_OOO_INTERCEPT,
                 ManagerialMode.M4_CAP_EXCEEDED,
                 ManagerialMode.M5_FACT_RESCUE,
                 ManagerialMode.M6_VIP_HOSTILE_HOLD,
                 ManagerialMode.M7_MULTI_OWNER_ASSIGN,
             }
+            or mut_type
+            in {
+                SituationMutationType.AMBIGUOUS_DUPLICATE_OR_NEW,
+                SituationMutationType.REVOKES_TERMINATES,
+                SituationMutationType.REVOKES_AND_SPAWNS_SUCCESSOR,
+            }
+            or subordinate_clean_resolution
+            or has_homonym_hold
+            or (
+                matched_sit_candidate is not None
+                and mut_type
+                in {
+                    SituationMutationType.FORWARDED_COPY,
+                    SituationMutationType.CORROBORATES_EXISTING,
+                }
+                and eff_ui_zone == UiZone.BRIEFING_WAITING
+            )
+            or owner_in_cc
+            or consensus_res.primary_weigh_in_trigger != WeighInTrigger.NONE
+            or (
+                existing_thread_id is not None
+                and prior_wf_state in {ThreadWorkflowState.RESOLVED, ThreadWorkflowState.SENT_WAITING_THEM}
+                and not consensus_res.owner_directly_tasked
+                and not sender_asks
+                and _COURTESY_STORM_RE.match(authored_clean) is not None
+            )
         )
-        if is_noreply_statutory_fyi:
-            eff_ui_zone = UiZone.BRIEFING_WAITING
-            eff_wf_state = ThreadWorkflowState.RESOLVED
+        eff_recipient_action = route_res.recipient_action
+        if not has_special_mgr_override and env.channel == ChannelKind.EMAIL:
+            eff_ui_zone = pol_dec.ui_zone
+            eff_wf_state = pol_dec.workflow_state
+            eff_recipient_action = pol_dec.recipient_action
+
+        eff_ui_zone, eff_recipient_action, eff_wf_state, _ = enforce_zone_action_state_invariants(
+            ui_zone=eff_ui_zone,
+            recipient_action=eff_recipient_action,
+            workflow_state=eff_wf_state,
+            allow_needs_decision_review=has_special_mgr_override,
+        )
+        if pol_dec.sender_is_automated and not pol_dec.draft_eligible:
+            allow_1tap = False
 
         eff_dek_scope = route_res.dek_scope
 
         # ── Step G: Drafting & 7-Gate Safety Verifier (`PROC-C06..C07`) ───────────
         draft_to_persist: StagedDraftDto | None = None
         allow_1tap = (
-            not route_res.header_gate.spoof_warning
+            not (pol_dec.sender_is_automated and not pol_dec.draft_eligible)
+            and not route_res.header_gate.spoof_warning
             and (
                 route_res.jev_triage is None
                 or route_res.jev_triage.tone_flag not in {"HOSTILE", "BEREAVEMENT"}
@@ -2547,7 +2611,7 @@ class AsyncEnrichmentWorker:
                 dek_scope=eff_dek_scope,
                 ui_zone=eff_ui_zone,
                 workflow_state=eff_wf_state,
-                recipient_action=route_res.recipient_action,
+                recipient_action=eff_recipient_action,
                 urgency_tier=route_res.urgency_tier,
                 subject=env.subject or "(no subject)",
                 project_id=existing_project_id,
@@ -3072,6 +3136,14 @@ class AsyncEnrichmentWorker:
         if (
             not route_res.header_gate.bypass_llm
             and eff_ui_zone == UiZone.ACTION_QUEUE
+            and is_draft_eligible_for_thread(
+                ui_zone=eff_ui_zone,
+                recipient_action=eff_recipient_action,
+                to_handles=(sender_canon,) if sender_canon else (),
+                sender_handle=sender_canon or env.sender_handle,
+                channel=env.channel,
+                series_escalated_non_reply=(pol_dec.sender_is_automated and not pol_dec.draft_eligible),
+            )
             and not persisted_chases
             and not has_owner_decision_gap
             and sender_canon
@@ -3240,8 +3312,22 @@ class AsyncEnrichmentWorker:
                     draft_to_persist is not None
                     and eff_wf_state == ThreadWorkflowState.NEEDS_DECISION
                     and allow_1tap
+                    and is_draft_eligible_for_thread(
+                        ui_zone=eff_ui_zone,
+                        recipient_action=eff_recipient_action,
+                        to_handles=draft_to_persist.to_handles,
+                        sender_handle=sender_canon or env.sender_handle,
+                        channel=env.channel,
+                        series_escalated_non_reply=(pol_dec.sender_is_automated and not pol_dec.draft_eligible),
+                    )
                 )
                 else eff_wf_state
+            )
+            eff_ui_zone, eff_recipient_action, final_wf, _ = enforce_zone_action_state_invariants(
+                ui_zone=eff_ui_zone,
+                recipient_action=eff_recipient_action,
+                workflow_state=final_wf,
+                allow_needs_decision_review=has_special_mgr_override,
             )
             prior_refs_raw = (
                 existing_thr.overlay_meta.get("rfc_references_ids")
@@ -3318,7 +3404,23 @@ class AsyncEnrichmentWorker:
                     if route_res.verified_atom_ids
                     else {}
                 ),
+                **build_triage_overlay_meta(pol_dec),
             }
+            if existing_thr is not None and existing_thr.ui_zone != eff_ui_zone:
+                reopened, reopen_why = evaluate_monotonic_reopen_promotion(
+                    current_ui_zone=existing_thr.ui_zone,
+                    new_inbound_reply=bool(
+                        env.direction == EventDirection.INBOUND
+                        and (sender_asks or "?" in authored_clean)
+                    ),
+                    tier_upgraded_to_active=bool(
+                        eff_tier in {RelationshipTier.VIP, RelationshipTier.CLIENT}
+                    ),
+                )
+                if reopened and eff_ui_zone == UiZone.ACTION_QUEUE and reopen_why:
+                    durable_overlay_meta["reopened_from_zone"] = existing_thr.ui_zone.value
+                    durable_overlay_meta["reopen_reason"] = reopen_why
+
             eff_ball_in_court = (
                 BallInCourt.NONE
                 if final_wf in {ThreadWorkflowState.RESOLVED, ThreadWorkflowState.SWEPT}
@@ -3334,7 +3436,7 @@ class AsyncEnrichmentWorker:
                 dek_scope=eff_dek_scope,
                 ui_zone=eff_ui_zone,
                 workflow_state=final_wf,
-                recipient_action=route_res.recipient_action,
+                recipient_action=eff_recipient_action,
                 urgency_tier=route_res.urgency_tier,
                 subject=persisted_subj,
                 project_id=existing_project_id,
@@ -3351,6 +3453,69 @@ class AsyncEnrichmentWorker:
                 thread_id=persisted_thread_id,
                 now_utc=now_utc,
             )
+            if pol_dec.series_key and env.channel == ChannelKind.EMAIL:
+                series_sibs = [
+                    t
+                    for t in f_thr_repo.list_threads_by_zone(None)
+                    if t.overlay_meta.get("series_key") == pol_dec.series_key
+                    and t.thread_id != persisted_thread_id
+                ]
+                if series_sibs:
+                    all_series = [
+                        (
+                            int(t.overlay_meta.get("series_severity") or 0),
+                            t.updated_at_utc,
+                            t,
+                        )
+                        for t in series_sibs
+                    ]
+                    all_series.append((pol_dec.series_severity, now_utc, f_thr_repo.get_thread_by_id(persisted_thread_id) or thr_rec))
+                    all_series.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    lead_sev, _, lead_thr = all_series[0]
+                    for _, _, sub_thr in all_series[1:]:
+                        sub_meta = {**sub_thr.overlay_meta, "series_superseded_by": lead_thr.thread_id, "draft_eligible": False}
+                        f_thr_repo.upsert_thread(
+                            external_thread_id=sub_thr.external_thread_id or f"ext:{sub_thr.thread_id}",
+                            channel=sub_thr.channel,
+                            dek_scope=sub_thr.dek_scope,
+                            ui_zone=UiZone.BRIEFING_WAITING,
+                            workflow_state=ThreadWorkflowState.RESOLVED,
+                            recipient_action=RecipientAction.READ_KEEP_REF,
+                            urgency_tier=UrgencyTier.LOW,
+                            subject=sub_thr.subject,
+                            project_id=sub_thr.project_id,
+                            situation_id=sub_thr.situation_id,
+                            managerial_mode=sub_thr.managerial_mode,
+                            ball_in_court=BallInCourt.NONE,
+                            allow_one_tap_approve=False,
+                            overlay_meta=sub_meta,
+                            thread_id=sub_thr.thread_id,
+                            now_utc=now_utc,
+                        )
+                    lead_meta = {
+                        **lead_thr.overlay_meta,
+                        "series_member_count": len(all_series),
+                        "series_latest_severity": lead_sev,
+                    }
+                    lead_meta.pop("series_superseded_by", None)
+                    f_thr_repo.upsert_thread(
+                        external_thread_id=lead_thr.external_thread_id or f"ext:{lead_thr.thread_id}",
+                        channel=lead_thr.channel,
+                        dek_scope=lead_thr.dek_scope,
+                        ui_zone=lead_thr.ui_zone,
+                        workflow_state=lead_thr.workflow_state,
+                        recipient_action=lead_thr.recipient_action,
+                        urgency_tier=lead_thr.urgency_tier,
+                        subject=lead_thr.subject,
+                        project_id=lead_thr.project_id,
+                        situation_id=lead_thr.situation_id,
+                        managerial_mode=lead_thr.managerial_mode,
+                        ball_in_court=lead_thr.ball_in_court,
+                        allow_one_tap_approve=lead_thr.allow_one_tap_approve,
+                        overlay_meta=lead_meta,
+                        thread_id=lead_thr.thread_id,
+                        now_utc=now_utc,
+                    )
             if (
                 env.channel == ChannelKind.EMAIL
                 and eff_ui_zone == UiZone.ACTION_QUEUE

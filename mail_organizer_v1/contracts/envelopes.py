@@ -909,14 +909,20 @@ _AUTOMATED_SYSTEM_SUBJECT_RE: re.Pattern[str] = re.compile(
     r"^(?:instaalert:\s*update\s+on\s+your\s+hdfc\s+bank\s+account|hdfc\s+bank\s+credit\s+advice:\s*inward\s+remittance|account\s+alert:\s*inr\s+[\d,]+\s+credited\s+to\s+your\s+current\s+account)\b)",
     re.IGNORECASE,
 )
-_NOREPLY_PREFIXES: tuple[str, ...] = (
-    "noreply@",
-    "no-reply@",
-    "donotreply@",
-    "do-not-reply@",
-    "notifications@",
-    "alerts@",
+_AUTOMATED_NOREPLY_HANDLE_RE: re.Pattern[str] = re.compile(
+    r"(?:^|[._+-])(?:no[-_]?reply|donotreply|do[-_]?not[-_]?reply|notifications?|alerts?|intimation|automated|system[-_]?alert|mailer[-_]?daemon|postmaster)@",
+    re.IGNORECASE,
 )
+
+
+def is_automated_or_noreply_handle(sender_handle: str) -> bool:
+    """Return True if an email handle is an automated, no-reply, or do-not-reply mailbox."""
+    sender_c = (sender_handle or "").strip().lower()
+    if "<" in sender_c and ">" in sender_c:
+        sender_c = sender_c.split("<", 1)[1].split(">", 1)[0].strip()
+    if not sender_c or "@" not in sender_c:
+        return False
+    return _AUTOMATED_NOREPLY_HANDLE_RE.search(sender_c) is not None
 _TRIVIAL_CHAT_ACK_WORDS: frozenset[str] = frozenset(
     {
         "ok",
@@ -968,7 +974,7 @@ def is_automated_system_notice_text(
     if "<" in sender_c and ">" in sender_c:
         sender_c = sender_c.split("<", 1)[1].split(">", 1)[0].strip()
     hdrs = {k.strip().lower(): v.strip().lower() for k, v in (headers_map or {}).items()}
-    is_noreply = sender_c.startswith(_NOREPLY_PREFIXES)
+    is_noreply = is_automated_or_noreply_handle(sender_c)
     if _AUTOMATED_SYSTEM_SUBJECT_RE.search(subj) is not None:
         return True
     if is_noreply and (
@@ -1180,6 +1186,7 @@ __all__ = [
     "has_explicit_parameter_token",
     "format_faceted_situation_title",
     "slot_matches_facets",
+    "is_automated_or_noreply_handle",
     "is_automated_system_notice_text",
     "is_trivial_chat_ack_noise",
     "select_winning_active_atoms",

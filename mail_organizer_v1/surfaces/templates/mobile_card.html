@@ -647,6 +647,38 @@
         </ul>
       </details>
       {% endif %}
+      {% if handled_summary_items %}
+      <details data-ui-guard="handled-summary-drawer">
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.handled_summary_heading', count=handled_count | default(0)) }}</span></summary>
+        <ul>
+          {% for h_item in handled_summary_items %}
+          <li>
+            <a href="{{ h_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=h_item.subject, members=h_item.member_count) }}</a>
+            <form method="post" action="{{ h_item.reopen_url }}" style="display:inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+      {% if cleared_items %}
+      <details data-ui-guard="cleared-swept-drawer">
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.cleared_drawer_summary', count=swept_count | default(0)) }}</span></summary>
+        <ul>
+          {% for c_item in cleared_items %}
+          <li>
+            <a href="{{ c_item.card_url }}">{{ c_item.subject }}</a>
+            <form method="post" action="{{ c_item.reopen_url }}" style="display:inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
     </nav>
 
     <div id="live-status-region" class="banner banner--ok" role="status" aria-live="polite" {% if not flash_code %}hidden{% endif %}>

@@ -39,14 +39,6 @@ _AUTOMATED_PORTAL_SUBJECT_RE: re.Pattern[str] = re.compile(
     r"\bautomated\s+notification\s+from\s+the\s+e-?way\s+bill\b)",
     re.IGNORECASE,
 )
-_NOREPLY_HANDLE_PREFIXES: tuple[str, ...] = (
-    "noreply@",
-    "no-reply@",
-    "donotreply@",
-    "do-not-reply@",
-    "notifications@",
-    "alerts@",
-)
 
 
 def is_automated_system_notice(
