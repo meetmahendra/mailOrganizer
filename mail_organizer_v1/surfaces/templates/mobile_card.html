@@ -529,6 +529,54 @@
       padding: 0.7rem 0;
       font-size: 0.96rem;
     }
+    .sticky-action-bar {
+      position: sticky;
+      inset-block-end: 0;
+      z-index: 25;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      border-radius: 0.9rem 0.9rem 0 0;
+      padding: 0.75rem 0.85rem calc(0.75rem + env(safe-area-inset-bottom, 0px));
+      box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.1);
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    .action-3col {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.45rem;
+    }
+    .action-3col > form,
+    .action-3col > button {
+      display: flex;
+      min-inline-size: 0;
+    }
+    .snooze-sheet {
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      background: var(--surface-subtle);
+      padding: 0.55rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+    .alert-steps {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+      margin: 0.45rem 0;
+    }
+    .group-card-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      padding: 0.45rem 0;
+      border-top: 1px solid var(--border);
+    }
     .hint-text {
       color: var(--muted);
       font-size: 0.92rem;
@@ -616,14 +664,19 @@
       <div class="deck-toolbar">
         <strong>{{ t('apps.mail_organizer.mobile_card.deck_progress', current=deck_position | default(1), total=deck_total | default(1)) }}</strong>
         <div class="deck-nav-links">
-          {% if whatsapp_chat_url %}
-          <a class="nav-pill" href="{{ whatsapp_chat_url }}" data-nav="back-to-whatsapp">{{ t('apps.mail_organizer.mobile_card.back_to_wa_btn') }}</a>
-          {% endif %}
           {% if prev_card_url %}
           <a class="nav-pill" href="{{ prev_card_url }}" data-nav="prev-card">{{ t('apps.mail_organizer.mobile_card.prev_btn') }}</a>
           {% endif %}
           {% if next_card_url %}
-          <a class="nav-pill" href="{{ next_card_url }}" data-nav="next-card">{{ t('apps.mail_organizer.mobile_card.next_skip_btn') }}</a>
+          <a class="nav-pill" href="{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}" data-nav="next-card">{{ t('apps.mail_organizer.mobile_card.next_skip_btn') }}</a>
+          {% endif %}
+        </div>
+      </div>
+      <details data-ui-guard="mobile-more-sheet">
+        <summary><span>{{ t('apps.mail_organizer.mobile_card.more_sheet_btn') }}</span></summary>
+        <div class="pills">
+          {% if whatsapp_chat_url %}
+          <a class="nav-pill" href="{{ whatsapp_chat_url }}" data-nav="back-to-whatsapp">{{ t('apps.mail_organizer.mobile_card.back_to_wa_btn') }}</a>
           {% endif %}
           {% if vocal_brief_url %}
           <a class="nav-pill nav-pill--accent" href="{{ vocal_brief_url }}" data-nav="vocal-brief">{{ t('apps.mail_organizer.mobile_card.audio_brief_link') }}</a>
@@ -632,53 +685,65 @@
           <span class="badge">{{ t('apps.mail_organizer.mobile_card.swept_pill', count=swept_count) }}</span>
           {% endif %}
         </div>
-      </div>
-      {% if deck_items and (deck_items | length) > 1 %}
-      <details>
-        <summary><span>{{ t('apps.mail_organizer.mobile_card.queue_drawer_summary', total=deck_total) }}</span></summary>
-        <ul>
-          {% for q_item in deck_items %}
-          <li>
-            <a href="{{ q_item.url }}" {% if q_item.is_current %}aria-current="step"{% endif %}>
-              {{ t('apps.mail_organizer.mobile_card.queue_item_label', pos=q_item.position, urgency=q_item.urgency_tier, subject=q_item.subject) }}
-            </a>
-          </li>
-          {% endfor %}
-        </ul>
+        {% if deck_items and (deck_items | length) > 1 %}
+        <details class="sub-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.queue_drawer_summary', total=deck_total) }}</span></summary>
+          <ul>
+            {% for q_item in deck_items %}
+            <li>
+              <a href="{{ q_item.url }}" {% if q_item.is_current %}aria-current="step"{% endif %}>
+                {{ t('apps.mail_organizer.mobile_card.queue_item_label', pos=q_item.position, urgency=q_item.urgency_tier, subject=q_item.subject) }}
+              </a>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+        {% if handled_summary_items %}
+        <details class="sub-drawer" data-ui-guard="handled-summary-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.handled_summary_heading', count=handled_count | default(0)) }}</span></summary>
+          <div>
+            {% for h_item in handled_summary_items %}
+            <div class="group-card-row">
+              <div>
+                <a href="{{ h_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=h_item.subject, members=h_item.member_count) }}</a>
+                {% if h_item.members and (h_item.members | length) > 1 %}
+                <details class="sub-drawer">
+                  <summary><span>{{ t('apps.mail_organizer.mobile_card.related_emails_drawer', count=h_item.member_count) }}</span></summary>
+                  <ul>
+                    {% for gm in h_item.members %}
+                    <li><a href="{{ gm.card_url }}">{{ gm.subject }}</a></li>
+                    {% endfor %}
+                  </ul>
+                </details>
+                {% endif %}
+              </div>
+              <form method="post" action="{{ h_item.reopen_url }}" data-ajax-card="true">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+        </details>
+        {% endif %}
+        {% if cleared_items %}
+        <details class="sub-drawer" data-ui-guard="cleared-swept-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.cleared_drawer_summary', count=swept_count | default(0)) }}</span></summary>
+          <div>
+            {% for c_item in cleared_items %}
+            <div class="group-card-row">
+              <a href="{{ c_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=c_item.subject, members=c_item.member_count | default(1)) }}</a>
+              <form method="post" action="{{ c_item.reopen_url }}" data-ajax-card="true">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+        </details>
+        {% endif %}
       </details>
-      {% endif %}
-      {% if handled_summary_items %}
-      <details data-ui-guard="handled-summary-drawer">
-        <summary><span>{{ t('apps.mail_organizer.mobile_card.handled_summary_heading', count=handled_count | default(0)) }}</span></summary>
-        <ul>
-          {% for h_item in handled_summary_items %}
-          <li>
-            <a href="{{ h_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=h_item.subject, members=h_item.member_count) }}</a>
-            <form method="post" action="{{ h_item.reopen_url }}" style="display:inline">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
-            </form>
-          </li>
-          {% endfor %}
-        </ul>
-      </details>
-      {% endif %}
-      {% if cleared_items %}
-      <details data-ui-guard="cleared-swept-drawer">
-        <summary><span>{{ t('apps.mail_organizer.mobile_card.cleared_drawer_summary', count=swept_count | default(0)) }}</span></summary>
-        <ul>
-          {% for c_item in cleared_items %}
-          <li>
-            <a href="{{ c_item.card_url }}">{{ c_item.subject }}</a>
-            <form method="post" action="{{ c_item.reopen_url }}" style="display:inline">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
-            </form>
-          </li>
-          {% endfor %}
-        </ul>
-      </details>
-      {% endif %}
     </nav>
 
     <div id="live-status-region" class="banner banner--ok" role="status" aria-live="polite" {% if not flash_code %}hidden{% endif %}>
@@ -800,6 +865,14 @@
 
     <header class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_summary') }}">
       <div class="badges">
+        {% if card_kind == "ALERT" %}
+        <span class="badge badge--critical" data-badge="card-kind">{{ t('apps.mail_organizer.mobile_card.alert_kind_badge') }}</span>
+        <span class="badge" data-badge="no-reply">{{ t('apps.mail_organizer.mobile_card.no_reply_needed_badge') }}</span>
+        {% if series_member_count and series_member_count > 1 %}
+        <span class="badge" data-badge="related-count">{{ t('apps.mail_organizer.mobile_card.related_count_badge', count=series_member_count) }}</span>
+        {% endif %}
+        {% else %}
+        <span class="badge" data-badge="card-kind">{{ t('apps.mail_organizer.mobile_card.reply_kind_badge') }}</span>
         <span
           class="badge {% if card.urgency_tier.value == 'CRITICAL_CUTOFF' %}badge--critical{% elif card.urgency_tier.value == 'HIGH' %}badge--high{% endif %}"
           data-badge="urgency"
@@ -814,6 +887,7 @@
             {{ t('apps.mail_organizer.mobile_card.badge_urgency_low') }}
           {% endif %}
         </span>
+        {% endif %}
         <span class="badge" data-badge="workflow">
           {% if card.workflow_state.value == "READY_TO_SEND" %}
             {{ t('apps.mail_organizer.mobile_card.badge_wf_ready') }}
@@ -874,6 +948,95 @@
       {% endif %}
     </header>
 
+    {% if card_kind == "ALERT" %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.mobile_card.what_changed_heading') }}" data-ui-guard="alert-what-changed">
+      <h2>{{ t('apps.mail_organizer.mobile_card.what_changed_heading') }}</h2>
+      {% if alert_timeline_steps %}
+      <div class="alert-steps">
+        {% for step_lbl in alert_timeline_steps %}
+          {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
+          <span class="badge {% if loop.last %}badge--critical{% endif %}">{{ step_lbl }}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if clean_card_summary or card_summary %}
+      <p>{{ clean_card_summary or card_summary }}</p>
+      {% endif %}
+    </section>
+
+    {% if why_needs_you %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.mobile_card.why_needs_you_heading') }}" data-ui-guard="alert-why-needs-you">
+      <h2>{{ t('apps.mail_organizer.mobile_card.why_needs_you_heading') }}</h2>
+      <p>{{ why_needs_you }}</p>
+    </section>
+    {% endif %}
+
+    {% if series_members_view %}
+    <details data-ui-guard="mobile-similar-emails">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.related_emails_drawer', count=(series_members_view | length)) }}</span></summary>
+      {% for sm in series_members_view %}
+      <div class="group-card-row">
+        <div>
+          <a href="{{ sm.card_url }}">{{ sm.subject }}</a>
+          <p class="hint-text">{{ sm.occurred_short }} {{ '·' }} {{ sm.state_label }}</p>
+        </div>
+        {% if not sm.is_current %}
+        <form method="post" action="{{ sm.reopen_url }}" data-ajax-card="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </details>
+    {% endif %}
+
+    {% if timeline_events_view %}
+    <details aria-label="{{ t('apps.mail_organizer.a11y.mobile_timeline_360') }}">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.full_email_drawer') }}</span></summary>
+      {% for ev_v in timeline_events_view %}
+      <article class="timeline-item">
+        <strong>{{ t('apps.mail_organizer.mobile_card.timeline_event_meta', channel=ev_v.channel, speaker=ev_v.speaker_name, time=ev_v.occurred_short) }}</strong>
+        <p>{{ ev_v.display_text }}</p>
+      </article>
+      {% endfor %}
+    </details>
+    {% endif %}
+
+    <div class="sticky-action-bar" data-ui-guard="alert-action-bar">
+      <div id="mobile-snooze-sheet" class="snooze-sheet" hidden>
+        {% for sp in snooze_presets %}
+        <form method="post" action="/mail/triage/{{ card_token }}/snooze" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="preset" value="{{ sp.value }}">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" class="btn-block">{{ sp.label }}</button>
+        </form>
+        {% endfor %}
+      </div>
+
+      <form method="post" action="/mail/triage/{{ card_token }}/open-source" target="_blank">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn-primary btn-block" data-action="open-source">{{ source_label }} {{ '↗' }}</button>
+      </form>
+
+      <div class="action-3col">
+        <form method="post" action="/mail/triage/{{ card_token }}/done" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" class="btn-block" data-action="mark-done">{{ '✓' }} {{ t('apps.mail_organizer.mobile_card.done_btn') }}</button>
+        </form>
+
+        <button type="button" id="mobile-snooze-toggle-btn" class="btn-block" aria-expanded="false" aria-controls="mobile-snooze-sheet" data-action="toggle-snooze">{{ '💤' }} {{ t('apps.mail_organizer.mobile_card.snooze_btn') }}</button>
+
+        <form method="post" action="/mail/triage/{{ card_token }}/not-needed" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" class="btn-block" data-action="not-needed">{{ '✕' }} {{ t('apps.mail_organizer.mobile_card.not_needed_btn') }}</button>
+        </form>
+      </div>
+    </div>
+    {% else %}
     {% if sender_asks_view or decision_option_pills %}
     <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_asks_options') }}">
       {% if sender_asks_view %}
@@ -1295,8 +1458,8 @@
       </form>
     </details>
 
-    <section class="card" aria-label="{{ t('apps.mail_organizer.a11y.mobile_escape_actions') }}">
-      <h2>{{ t('apps.mail_organizer.mobile_card.escape_heading') }}</h2>
+    <details aria-label="{{ t('apps.mail_organizer.a11y.mobile_escape_actions') }}" data-ui-guard="mobile-escape-actions">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.escape_heading') }}</span></summary>
       <div class="btn-grid">
         <form method="post" action="/mail/triage/{{ card_token }}/stage-desktop" data-ajax-card="true" data-auto-advance="true">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -1315,7 +1478,35 @@
           <button type="submit" data-action="mark-resolved">{{ t('apps.mail_organizer.mobile_card.mark_resolved_btn') }}</button>
         </form>
       </div>
-    </section>
+    </details>
+
+    <div class="sticky-action-bar" data-ui-guard="reply-action-bar">
+      <div class="action-3col">
+        {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
+        <form method="post" action="/mail/triage/{{ card_token }}/approve" data-ajax-card="true" data-auto-advance="true" style="grid-column: span 2;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="etag" value="{{ etag }}">
+          <input type="hidden" name="draft_id" value="{{ card.staged_draft.draft_id }}">
+          <input type="hidden" name="expected_draft_version" value="{{ card.staged_draft.draft_version }}">
+          <button type="submit" name="dispatch_mode" value="SEND_30S_UNDO" class="btn-primary btn-block" {% if not card.allow_one_tap_approve %}disabled aria-disabled="true"{% endif %}>
+            {{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=undo_window_seconds) }}
+          </button>
+        </form>
+        {% else %}
+        <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true" style="grid-column: span 2;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" name="reply_all" value="false" class="btn-primary btn-block">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/mail/triage/{{ card_token }}/snooze" data-ajax-card="true" data-auto-advance="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="preset" value="TOMORROW_0900">
+          <input type="hidden" name="next_card_url" value="{{ next_card_url or '' }}">
+          <button type="submit" class="btn-block" data-action="later-snooze">{{ t('apps.mail_organizer.mobile_card.later_btn') }}</button>
+        </form>
+      </div>
+    </div>
+    {% endif %}
   </main>
 
   <script>
@@ -1681,6 +1872,20 @@
               submitter?.removeAttribute("disabled");
             }
           });
+        });
+
+        const snoozeToggle = document.getElementById("mobile-snooze-toggle-btn");
+        const snoozeSheet = document.getElementById("mobile-snooze-sheet");
+        snoozeToggle?.addEventListener("click", () => {
+          if (!snoozeSheet) return;
+          const nextHidden = !snoozeSheet.hasAttribute("hidden");
+          if (nextHidden) {
+            snoozeSheet.setAttribute("hidden", "");
+            snoozeToggle.setAttribute("aria-expanded", "false");
+          } else {
+            snoozeSheet.removeAttribute("hidden");
+            snoozeToggle.setAttribute("aria-expanded", "true");
+          }
         });
 
         startUndoCountdownIfActive();

@@ -892,7 +892,56 @@ class PollerDaemon:
                 if cand_thr.ui_zone == UiZone.ACTION_QUEUE:
                     continue
                 ov = cand_thr.overlay_meta or {}
-                if ov.get("manual_resolved") or ov.get("series_superseded_by"):
+                if (
+                    cand_thr.ui_zone == UiZone.BRIEFING_WAITING
+                    and ov.get("snooze_preset")
+                    and cand_thr.resurface_at_utc is not None
+                    and cand_thr.resurface_at_utc <= now_utc
+                ):
+                    upd_snooze = {
+                        **ov,
+                        "reopened_from_zone": cand_thr.ui_zone.value,
+                        "reopen_reason": "SNOOZE_RESURFACED",
+                        "triage_tier": "TIER_1_NEEDS_YOU",
+                    }
+                    upd_snooze.pop("snooze_preset", None)
+                    upd_snooze.pop("snoozed_until_utc", None)
+                    upd_snooze.pop("manual_resolved", None)
+                    thr_repo.upsert_thread(
+                        external_thread_id=cand_thr.external_thread_id or f"ext:{cand_thr.thread_id}",
+                        channel=cand_thr.channel,
+                        dek_scope=cand_thr.dek_scope,
+                        ui_zone=UiZone.ACTION_QUEUE,
+                        workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                        recipient_action=(
+                            cand_thr.recipient_action
+                            if cand_thr.recipient_action
+                            not in {RecipientAction.READ_KEEP_REF, RecipientAction.ARCHIVE_IGNORE}
+                            else RecipientAction.DECIDE_APPROVE
+                        ),
+                        urgency_tier=cand_thr.urgency_tier,
+                        subject=cand_thr.subject,
+                        project_id=cand_thr.project_id,
+                        situation_id=cand_thr.situation_id,
+                        managerial_mode=cand_thr.managerial_mode,
+                        ball_in_court=BallInCourt.USER,
+                        pre_t0_bucket=cand_thr.pre_t0_bucket,
+                        is_bcc_recipient=cand_thr.is_bcc_recipient,
+                        allow_one_tap_approve=False,
+                        sla_due_utc=cand_thr.sla_due_utc,
+                        resurface_at_utc=None,
+                        desktop_staged_slot_utc=cand_thr.desktop_staged_slot_utc,
+                        card_summary=cand_thr.card_summary,
+                        precomputed_diff=cand_thr.precomputed_diff,
+                        cnt_rev_rows=cand_thr.cnt_rev_rows,
+                        loss_aversion_banner=cand_thr.loss_aversion_banner,
+                        overlay_meta=upd_snooze,
+                        thread_id=cand_thr.thread_id,
+                        now_utc=now_utc,
+                    )
+                    reopened_threads += 1
+                    continue
+                if ov.get("manual_resolved") or ov.get("cleared_by_owner") or ov.get("series_superseded_by"):
                     continue
                 sh = str(ov.get("sender_handle") or "").strip()
                 cp_c = contact_repo.get_by_handle(sh) if sh else None

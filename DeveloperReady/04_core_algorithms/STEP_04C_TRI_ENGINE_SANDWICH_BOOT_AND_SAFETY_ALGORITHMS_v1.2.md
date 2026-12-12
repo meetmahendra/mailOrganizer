@@ -79,3 +79,11 @@ Purity Law  : Domain-neutral, example-free formal algorithms; all model I/O cros
    - `ARCHIVE_IGNORE` routes only to `AUTO_SWEPT` (`SWEPT`).
    - `READY_TO_SEND` requires `ui_zone == ACTION_QUEUE`, a reply-needed `recipient_action`, and a reply-able non-automated `To:` recipient (`0` drafts on `BRIEFING_WAITING`, `AUTO_SWEPT`, `READ_KEEP_REF`, `ARCHIVE_IGNORE`, or `*-noreply@` / `donotreply@` senders).
 4. **Dedupe & Alert-Series Consolidation:** Pre-triage fingerprint (`canonicalize_handle(sender)` + normalized subject template) reuses existing verdicts on duplicate sends; recurring automated alert series (e.g. cloud spend-cap `50% -> 80% -> 100% paused`) consolidate into one rolled-up series keeping latest severity, promoting critical threshold crossings (`paused` / `suspended`) to `ACTION_QUEUE` without staging a reply draft.
+
+---
+
+## 7. `PROC-C10` (v2.0.5 Amendment): Owner-Action Telemetry & Guarded Priority Learning Contracts
+
+1. **Per-User Vault Telemetry (`mo2_owner_action_events`):** Every explicit and implicit owner action across mobile, desktop, and WhatsApp (`OPEN`, `DONE`, `SNOOZE`, `NOT_NEEDED`, `THIS_NEEDED_ME`, `OPEN_SOURCE`, `REPLY_STAGED`, `APPROVED`, `SKIPPED`, `STAGE_DESKTOP`, `HOLDING_REPLY`, `MANUAL_RESOLVE`, `MANUAL_SWEEP`) is persisted inside the user's encrypted `vault.db` (`feature_snapshot_enc` encrypted via `AAD`, keyed HMACs only — zero cross-user sharing, zero unencrypted text).
+2. **`Not Needed` vs. Hard Domain Sweep:** `NOT_NEEDED` moves an alert/thread to `BRIEFING_WAITING` (`RESOLVED` + `READ_KEEP_REF`, `cleared_by_owner=True`) and groups future equal-or-lower-severity members of the same series, rather than marking the sender `BULK_SWEEP` / `DECLINED_UNSUBSCRIBED`; higher-severity state escalations and `THIS_NEEDED_ME` still surface in `ACTION_QUEUE`.
+3. **Priority Learning Safety Floor (`LearningMode`: `OFF | SHADOW | ACTIVE`):** Learned priority scores remain advisory; emails with `money`, `deadline`, `account_access`, `legal`, or `critical_state_change` risk flags are NEVER demoted below `BRIEFING_WAITING` by a learned score. Activation requires statistical false-clear certification (`<= 2%` upper 95% confidence bound, Rule-of-Three minimum `n >= 150` at `0` false clears).

@@ -46,6 +46,7 @@ from mail_organizer_v1.contracts.enums import (
     AtomRelationKind,
     AttachmentSourceKind,
     BallInCourt,
+    CardKind,
     ChannelKind,
     CommitmentDirection,
     CommitmentStatus,
@@ -71,6 +72,7 @@ from mail_organizer_v1.contracts.enums import (
     MemoryTier,
     OAuthHealthStatus,
     OccasionKind,
+    OwnerActionKind,
     PastDisposition,
     Polarity,
     PreT0Bucket,
@@ -80,6 +82,7 @@ from mail_organizer_v1.contracts.enums import (
     RecipientRole,
     RelationshipTier,
     SituationStatus,
+    SnoozePreset,
     StaffChaseChannel,
     StaffChaseStatus,
     StanceProvenance,
@@ -139,6 +142,7 @@ from mail_organizer_v1.storage.vault_models import (
     IdentityExclusionModel,
     InteractionEventModel,
     OccasionEventModel,
+    OwnerActionEventModel,
     PersonalKnowledgeChunkModel,
     ProjectModel,
     SemanticAtomModel,
@@ -256,6 +260,23 @@ class ConsentAuditRecord(BaseModel):
     consent_granted: bool
     proof_sha256: str
     recorded_at_utc: datetime
+
+
+class OwnerActionEventRecord(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_id: str
+    thread_id: str
+    action_kind: OwnerActionKind
+    card_kind: CardKind
+    surface: str
+    sender_hmac: str
+    domain_hmac: str
+    series_key_hmac: str | None = None
+    snooze_preset: SnoozePreset | None = None
+    time_to_action_ms: int | None = None
+    feature_snapshot: dict[str, Any]
+    occurred_at_utc: datetime
 
 
 class ContactAliasRecord(BaseModel):
@@ -1045,6 +1066,94 @@ class VaultProfileAndConsentRepo(_BaseEncryptedRepo):
             proof_sha256=row.proof_sha256,
             recorded_at_utc=parse_utc_iso(row.recorded_at_utc),
         )
+
+
+class OwnerActionEventRepo(_BaseEncryptedRepo):
+    """Encrypted repository for per-user `mo2_owner_action_events` (`PROC-C10`)."""
+
+    def record_action(
+        self,
+        *,
+        thread_id: str,
+        action_kind: OwnerActionKind,
+        card_kind: CardKind,
+        surface: str,
+        sender_handle: str,
+        series_key: str | None = None,
+        snooze_preset: SnoozePreset | None = None,
+        time_to_action_ms: int | None = None,
+        feature_snapshot: Mapping[str, Any] | None = None,
+        occurred_at_utc: datetime | None = None,
+        event_id: str | None = None,
+    ) -> OwnerActionEventRecord:
+        eid = (event_id or "").strip() or f"oa_{uuid.uuid4().hex[:16]}"
+        now_utc = occurred_at_utc if occurred_at_utc is not None else self._clock.now_utc()
+        canon_sender = canonicalize_handle(sender_handle or "")
+        dom = canon_sender.rsplit("@", 1)[1] if "@" in canon_sender else ""
+        s_hmac = self._hmac(canon_sender) if canon_sender else self._hmac("__unknown_sender__")
+        d_hmac = self._hmac(dom) if dom else self._hmac("__unknown_domain__")
+        sk_hmac = self._hmac(series_key.strip()) if series_key and series_key.strip() else None
+        snap = dict(feature_snapshot or {})
+        snap_enc = self._enc(
+            json.dumps(snap, sort_keys=True, separators=(",", ":")),
+            "mo2_owner_action_events",
+            eid,
+            "feature_snapshot_enc",
+            DekScope.WORK,
+        )
+        row = OwnerActionEventModel(
+            event_id=eid,
+            thread_id=thread_id,
+            action_kind=action_kind.value,
+            card_kind=card_kind.value,
+            surface=(surface or "mobile").strip().lower()[:32],
+            sender_hmac=s_hmac,
+            domain_hmac=d_hmac,
+            series_key_hmac=sk_hmac,
+            snooze_preset=snooze_preset.value if snooze_preset is not None else None,
+            time_to_action_ms=int(time_to_action_ms) if time_to_action_ms is not None else None,
+            feature_snapshot_enc=snap_enc,
+            occurred_at_utc=format_utc_iso(now_utc),
+        )
+        self._session.add(row)
+        self._session.flush()
+        return self._decode_event(row)
+
+    def _decode_event(self, row: OwnerActionEventModel) -> OwnerActionEventRecord:
+        raw_snap = self._dec(
+            row.feature_snapshot_enc,
+            "mo2_owner_action_events",
+            row.event_id,
+            "feature_snapshot_enc",
+            DekScope.WORK,
+        )
+        snap = json.loads(raw_snap) if raw_snap else {}
+        return OwnerActionEventRecord(
+            event_id=row.event_id,
+            thread_id=row.thread_id,
+            action_kind=OwnerActionKind(row.action_kind),
+            card_kind=CardKind(row.card_kind),
+            surface=row.surface,
+            sender_hmac=row.sender_hmac,
+            domain_hmac=row.domain_hmac,
+            series_key_hmac=row.series_key_hmac,
+            snooze_preset=SnoozePreset(row.snooze_preset) if row.snooze_preset else None,
+            time_to_action_ms=row.time_to_action_ms,
+            feature_snapshot=snap if isinstance(snap, dict) else {},
+            occurred_at_utc=parse_utc_iso(row.occurred_at_utc),
+        )
+
+    def list_events(self, *, thread_id: str | None = None, limit: int = 500) -> list[OwnerActionEventRecord]:
+        stmt = select(OwnerActionEventModel)
+        if thread_id is not None:
+            stmt = stmt.where(OwnerActionEventModel.thread_id == thread_id)
+        stmt = stmt.order_by(OwnerActionEventModel.occurred_at_utc.desc()).limit(limit)
+        return [self._decode_event(r) for r in self._session.scalars(stmt).all()]
+
+    def count_events(self) -> int:
+        from sqlalchemy import func
+        val = self._session.scalar(select(func.count(OwnerActionEventModel.event_id)))
+        return int(val or 0)
 
 
 # ============================================================================
@@ -5214,6 +5323,7 @@ __all__ = [
     "UserConnectorAccountRecord",
     "ContrastiveProfileRecord",
     "ConsentAuditRecord",
+    "OwnerActionEventRecord",
     "ContactAliasRecord",
     "ContactRecord",
     "EffectiveTeamMemberRecord",
@@ -5229,6 +5339,7 @@ __all__ = [
     "StaffChaseRecord",
     # Repositories
     "VaultProfileAndConsentRepo",
+    "OwnerActionEventRepo",
     "ContactAndIdentityRepo",
     "ProjectAndSituationRepo",
     "ThreadAndEventRepo",

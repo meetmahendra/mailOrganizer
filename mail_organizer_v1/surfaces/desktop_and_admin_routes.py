@@ -85,12 +85,14 @@ from mail_organizer_v1.contracts.enums import (
     FactVolatility,
     MaxCommitmentTitleWords,
     MemoryTier,
+    OwnerActionKind,
     Polarity,
     PreT0Bucket,
     PrivacyMode,
     QueueJobKind,
     RelationshipTier,
     ResolutionChannelTag,
+    SnoozePreset,
     SovereigntyMode,
     ThreadWorkflowState,
     UiZone,
@@ -149,6 +151,13 @@ from mail_organizer_v1.domain.semantic_atom_graph import (
 from mail_organizer_v1.domain.thread_state_machine import (
     ThreadFsmSignal,
     advance_thread_workflow_state,
+)
+from mail_organizer_v1.domain.triage_decision_policy import (
+    classify_card_kind,
+    extract_alert_timeline_steps,
+    extract_safe_source_url,
+    group_similar_threads,
+    series_group_key_for_thread,
 )
 from mail_organizer_v1.platform_ext.media_and_embedding_bridge import zero_ram_audio_buffer
 from mail_organizer_v1.platform_ext.oauth_webhook_broker import CLOUD_DRIVE_PROVIDERS
@@ -847,6 +856,7 @@ class DesktopAndAdminSurfaceService:
                 "is_bcc_recipient": thr.is_bcc_recipient,
                 "allow_reply_all": not thr.is_bcc_recipient,
                 "card_summary": thr.card_summary or "",
+                "similar_count": int(thr.overlay_meta.get("series_member_count") or 1),
                 "pre_t0_bucket": thr.pre_t0_bucket.value if thr.pre_t0_bucket else None,
                 "desktop_staged_slot_utc": (
                     format_utc_iso(thr.desktop_staged_slot_utc)
@@ -1281,12 +1291,113 @@ class DesktopAndAdminSurfaceService:
                     "loss_aversion_banner": card_vm.loss_aversion_banner or "",
                 }
 
+        active_similar_emails: list[dict[str, Any]] = []
+        active_timeline_steps: tuple[str, ...] = ()
+        active_source_url = ""
+        active_source_label = "Open Gmail thread"
+        active_card_kind = "REPLY"
+        active_draft_eligible = True
+        active_why_needs_you = ""
+        if active_state is not None and active_tid is not None:
+            active_card_kind = str(active_state.get("card_kind") or "REPLY")
+            active_draft_eligible = bool(active_state.get("draft_eligible", True))
+            active_source_url = str(active_state.get("source_url") or "")
+            active_source_label = str(active_state.get("source_label") or "Open Gmail thread")
+            active_why_needs_you = str(active_state.get("why_needs_you") or "")
+
+        def _to_group_vms(raw_list: Sequence[Any]) -> list[dict[str, Any]]:
+            grouped = group_similar_threads(raw_list)
+            out: list[dict[str, Any]] = []
+            for grp in grouped:
+                lead_t = grp.lead
+                out.append(
+                    {
+                        "group_key": grp.group_key,
+                        "thread_id": lead_t.thread_id,
+                        "subject": lead_t.subject or "(no subject)",
+                        "urgency_tier": lead_t.urgency_tier.value,
+                        "member_count": grp.member_count,
+                        "latest_short": lead_t.updated_at_utc.strftime("%b %d"),
+                        "members": [
+                            {
+                                "thread_id": m.thread_id,
+                                "subject": m.subject or "(no subject)",
+                                "urgency_tier": m.urgency_tier.value,
+                                "workflow_state": m.workflow_state.value,
+                                "ui_zone": m.ui_zone.value,
+                                "occurred_short": m.updated_at_utc.strftime("%b %d"),
+                                "is_current": m.thread_id == active_tid,
+                            }
+                            for m in grp.members[:15]
+                        ],
+                    }
+                )
+            return out
+
+        action_queue_groups = _to_group_vms([t for t in all_threads if t.ui_zone == UiZone.ACTION_QUEUE])
+        waiting_groups = _to_group_vms(
+            [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING and t.workflow_state != ThreadWorkflowState.RESOLVED]
+        )
+        resolved_groups = _to_group_vms(
+            [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING and t.workflow_state == ThreadWorkflowState.RESOLVED]
+        )
+        swept_groups = _to_group_vms([t for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT])
+
+        if active_tid is not None and all_threads:
+            active_thr_obj = next((t for t in all_threads if t.thread_id == active_tid), None)
+            if active_thr_obj is not None:
+                cur_gk = series_group_key_for_thread(
+                    thread_id=active_thr_obj.thread_id,
+                    subject=active_thr_obj.subject or "",
+                    sender_handle=str(active_thr_obj.overlay_meta.get("sender_handle") or ""),
+                    overlay_meta=active_thr_obj.overlay_meta,
+                )
+                same_group = [
+                    t
+                    for t in all_threads
+                    if series_group_key_for_thread(
+                        thread_id=t.thread_id,
+                        subject=t.subject or "",
+                        sender_handle=str(t.overlay_meta.get("sender_handle") or ""),
+                        overlay_meta=t.overlay_meta,
+                    )
+                    == cur_gk
+                ]
+                same_group.sort(key=lambda t: t.updated_at_utc, reverse=True)
+                active_timeline_steps = extract_alert_timeline_steps([t.subject or "" for t in same_group])
+                if len(same_group) > 1 or int(active_thr_obj.overlay_meta.get("series_member_count") or 1) > 1:
+                    active_similar_emails = [
+                        {
+                            "thread_id": sm.thread_id,
+                            "subject": sm.subject or sm.thread_id,
+                            "occurred_short": sm.updated_at_utc.strftime("%b %d, %H:%M UTC"),
+                            "is_current": sm.thread_id == active_tid,
+                            "state_label": (
+                                "This one"
+                                if sm.thread_id == active_tid
+                                else ("Cleared" if sm.ui_zone == UiZone.AUTO_SWEPT else "Folded")
+                            ),
+                        }
+                        for sm in same_group[:25]
+                    ]
+
         return {
             "zones": zones_map,
             "waiting_threads": waiting_threads,
             "resolved_threads": resolved_threads,
             "rescued_forgotten": rescued_forgotten,
             "desktop_staged_threads": desktop_staged_threads,
+            "action_queue_groups": action_queue_groups,
+            "waiting_groups": waiting_groups,
+            "resolved_groups": resolved_groups,
+            "swept_groups": swept_groups,
+            "active_similar_emails": active_similar_emails,
+            "active_timeline_steps": active_timeline_steps,
+            "active_card_kind": active_card_kind,
+            "active_draft_eligible": active_draft_eligible,
+            "active_source_url": active_source_url,
+            "active_source_label": active_source_label,
+            "active_why_needs_you": active_why_needs_you,
             "selected_zone": (selected_zone or UiZone.ACTION_QUEUE).value,
             "selected_thread_id": active_tid,
             "active_state": active_state,
@@ -1333,6 +1444,7 @@ class DesktopAndAdminSurfaceService:
             attached_vault_ids=attached_vault_ids,
             expected_draft_version=expected_draft_version,
             if_match=if_match,
+            surface="desktop",
         )
         keys = self._card_service.resolve_keys(tenant_id, user_id)
         is_bcc = False
@@ -1442,6 +1554,7 @@ class DesktopAndAdminSurfaceService:
             acknowledge_amount_mismatch=acknowledge_amount_mismatch,
             edited_owner_body=edited_owner_body,
             if_match=if_match,
+            surface="desktop",
         )
 
     async def undo_thread_draft(
@@ -1467,6 +1580,25 @@ class DesktopAndAdminSurfaceService:
             "etag": etag,
         }, etag
 
+    async def perform_desktop_thread_action(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+        action: OwnerActionKind,
+        snooze_preset: SnoozePreset | None = None,
+    ) -> dict[str, Any]:
+        """Shared desktop alert/card action handler delegating to `MobileCardSurfaceService` (`PROC-C10`)."""
+        claims = self._claims_for(tenant_id, user_id, thread_id)
+        self.vault_session_open_count += 1
+        return await self._card_service.perform_card_action(
+            claims,
+            action=action,
+            snooze_preset=snooze_preset,
+            surface="desktop",
+        )
+
     async def resolve_thread_manually(
         self,
         *,
@@ -1475,76 +1607,12 @@ class DesktopAndAdminSurfaceService:
         thread_id: str,
     ) -> dict[str, Any]:
         """Transition thread to `ThreadWorkflowState.RESOLVED` (`MANUAL_RESOLVE`) & close open commitments."""
-        now_utc = self._clock.now_utc()
-        keys = self._card_service.resolve_keys(tenant_id, user_id)
-        self.vault_session_open_count += 1
-        async with self._card_service.open_vault_session(tenant_id, user_id, write=True) as session:
-            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
-            cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
-            draft_repo = DraftAndChaseRepo(session, self._cipher, keys, clock=self._clock)
-
-            thread = thr_repo.get_thread_by_id(thread_id)
-            if thread is None:
-                raise KeyError(f"Unknown thread_id: {thread_id}")
-
-            fsm_res = advance_thread_workflow_state(
-                thread.workflow_state,
-                ThreadFsmSignal(
-                    trigger="MANUAL_RESOLVE",
-                    channel=thread.channel,
-                ),
-            )
-            draft_repo.invalidate_if_external_sent(thread.thread_id, now_utc=now_utc)
-            updated = thr_repo.upsert_thread(
-                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
-                channel=thread.channel,
-                dek_scope=thread.dek_scope,
-                ui_zone=fsm_res.ui_zone,
-                workflow_state=fsm_res.next_state,
-                recipient_action=thread.recipient_action,
-                urgency_tier=thread.urgency_tier,
-                subject=thread.subject,
-                project_id=thread.project_id,
-                situation_id=thread.situation_id,
-                managerial_mode=thread.managerial_mode,
-                ball_in_court=BallInCourt.NONE,
-                pre_t0_bucket=thread.pre_t0_bucket,
-                is_bcc_recipient=thread.is_bcc_recipient,
-                allow_one_tap_approve=False,
-                sla_due_utc=thread.sla_due_utc,
-                resurface_at_utc=thread.resurface_at_utc,
-                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
-                card_summary=thread.card_summary,
-                precomputed_diff=thread.precomputed_diff,
-                cnt_rev_rows=thread.cnt_rev_rows,
-                loss_aversion_banner=thread.loss_aversion_banner,
-                overlay_meta=thread.overlay_meta,
-                thread_id=thread.thread_id,
-                now_utc=now_utc,
-            )
-            for cmt in cmt_repo.list_commitments_by_filter(thread_id=thread.thread_id):
-                if cmt.status in {
-                    CommitmentStatus.COMMITTED,
-                    CommitmentStatus.REQUESTED,
-                    CommitmentStatus.PARTIAL_OPEN,
-                    CommitmentStatus.PENDING_BOOT_CONFIRM,
-                }:
-                    if cmt.direction == CommitmentDirection.OWED_BY_ME:
-                        cmt_repo.upsert_commitment(
-                            fulfill_commitment_cross_channel(
-                                cmt, channel=ResolutionChannelTag.EMAIL
-                            )
-                        )
-                    else:
-                        cmt_repo.upsert_commitment(
-                            cmt.model_copy(update={"status": CommitmentStatus.FULFILLED})
-                        )
-        return {
-            "status": "RESOLVED",
-            "thread_id": updated.thread_id,
-            "ui_zone": updated.ui_zone.value,
-            "workflow_state": updated.workflow_state.value,
-        }
+        return await self.perform_desktop_thread_action(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            thread_id=thread_id,
+            action=OwnerActionKind.MANUAL_RESOLVE,
+        )
 
     async def export_thread_work_item(
         self,
@@ -3265,6 +3333,142 @@ def create_desktop_and_admin_router(
                 status_code=404,
                 content={"error_code": "THREAD_NOT_FOUND", "message": str(exc)},
             )
+
+    @router.post("/api/threads/{thread_id}/done")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/done")
+    async def post_done_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:send")),
+    ) -> Response:
+        return await post_resolve_thread(thread_id, request, ctx)
+
+    @router.post("/api/threads/{thread_id}/snooze")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/snooze")
+    async def post_snooze_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            raw_p = str(payload.get("preset") or payload.get("snooze_preset") or SnoozePreset.TOMORROW_0900.value).strip().upper()
+            out = await svc.perform_desktop_thread_action(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+                action=OwnerActionKind.SNOOZE,
+                snooze_preset=SnoozePreset(raw_p),
+            )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message="SNOOZED",
+                )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(f"{ADMIN_APP_PREFIX}/workspace", thread_id=thread_id, flash="SNOOZED")
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
+        except ValueError as exc:
+            return JSONResponse(status_code=422, content={"error_code": "VALIDATION_ERROR", "message": str(exc)})
+
+    @router.post("/api/threads/{thread_id}/not-needed")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/not-needed")
+    async def post_not_needed_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            out = await svc.perform_desktop_thread_action(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+                action=OwnerActionKind.NOT_NEEDED,
+            )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message="NOT_NEEDED",
+                )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(f"{ADMIN_APP_PREFIX}/workspace", thread_id=thread_id, flash="NOT_NEEDED")
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
+
+    @router.post("/api/threads/{thread_id}/reopen")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/reopen")
+    async def post_reopen_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            out = await svc.perform_desktop_thread_action(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+                action=OwnerActionKind.THIS_NEEDED_ME,
+            )
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message="REOPENED",
+                )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(f"{ADMIN_APP_PREFIX}/workspace", thread_id=thread_id, flash="REOPENED")
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
+
+    @router.post("/api/threads/{thread_id}/open-source")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/open-source")
+    async def post_open_source_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:inbox:read")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            out = await svc.perform_desktop_thread_action(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+                action=OwnerActionKind.OPEN_SOURCE,
+            )
+            if prefers_html_redirect(request):
+                return RedirectResponse(url=str(out["source_url"]), status_code=303)
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
 
     # ── 5. Thread 1-Tap Export API (`/api/threads/{thread_id}/export` + prefixed) ──
     @router.post("/api/threads/{thread_id}/export")

@@ -774,6 +774,32 @@ class ConsentAuditModel(UserVaultBase):
     recorded_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class OwnerActionEventModel(UserVaultBase):
+    """22. `mo2_owner_action_events` — Encrypted per-user owner triage telemetry (`PROC-C10`)."""
+
+    __tablename__ = "mo2_owner_action_events"
+    __table_args__ = (
+        Index("idx_mo2_owner_action_occurred", "occurred_at_utc"),
+        Index("idx_mo2_owner_action_sender_hmac", "sender_hmac"),
+        Index("idx_mo2_owner_action_kind", "action_kind"),
+    )
+
+    event_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    thread_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("mo2_threads.thread_id"), nullable=False
+    )
+    action_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    card_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    surface: Mapped[str] = mapped_column(Text, nullable=False)
+    sender_hmac: Mapped[str] = mapped_column(Text, nullable=False)
+    domain_hmac: Mapped[str] = mapped_column(Text, nullable=False)
+    series_key_hmac: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snooze_preset: Mapped[str | None] = mapped_column(Text, nullable=True)
+    time_to_action_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    feature_snapshot_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    occurred_at_utc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 # ============================================================================
 # 5.1 Volatile `:memory:` FTS5 Virtual Table DDL (NEVER Created on Disk)
 # ============================================================================
@@ -822,6 +848,7 @@ EXPECTED_USER_VAULT_TABLES: Final[frozenset[str]] = frozenset(
         "mo2_staged_drafts",
         "mo2_staff_chases",
         "mo2_consent_audit",
+        "mo2_owner_action_events",
     }
 )
 
@@ -853,6 +880,7 @@ __all__ = [
     "StagedDraftModel",
     "StaffChaseModel",
     "ConsentAuditModel",
+    "OwnerActionEventModel",
     "RAM_FTS5_TABLE_NAME",
     "RAM_FTS5_DDL",
     "EXPECTED_USER_VAULT_TABLES",

@@ -6,8 +6,8 @@ Version     : 1.2.0 (Unified DDL & crypto spec; syncs header references & OAuthH
 Coding Pass : Pass 1 (Load alongside active 00_shared/SHARED_01, SHARED_02, SHARED_03 per Manifest)
 Target Code : mail_organizer_v1/platform_ext/vault_cipher.py
               mail_organizer_v1/storage/{tenant_models.py, vault_models.py, migrations.py}
-Scope Note  : Unifies SPEC_01 + SPEC_05 schema deltas inline so all 6 Shared Tables + 26 Per-User Vault
-              SQLite Tables are created cleanly in a single pass with zero retroactive ALTER patches.
+Scope Note  : Unifies SPEC_01 + SPEC_05 + v2.0.5 schema deltas inline so all 6 Shared Tables + 27 Per-User Vault
+              SQLite Tables are created cleanly with additive idempotent provisioning (`mo2_owner_action_events`).
 ```
 
 ---
@@ -106,6 +106,7 @@ Scope Note  : Unifies SPEC_01 + SPEC_05 schema deltas inline so all 6 Shared Tab
 | **21a. `mo2_staged_drafts`**<br>PK: `draft_id TEXT` | `thread_id TEXT NOT NULL REFERENCES mo2_threads(thread_id)`, `draft_version INT NOT NULL DEFAULT 1`, `status TEXT NOT NULL`, `dispatch_mode TEXT NOT NULL DEFAULT 'SEND_30S_UNDO'`, `draft_mode TEXT NOT NULL`, `mixed_domain_warning INT NOT NULL DEFAULT 0`, `recipients_enc TEXT NOT NULL`, `subject_enc TEXT NOT NULL`, `body_enc TEXT NOT NULL`, `ai_baseline_body_enc TEXT NULL`, `voice_gist_pills_enc TEXT NULL`, `track_changes_spans_enc TEXT NULL`, `attached_vault_ids_enc TEXT NOT NULL DEFAULT ''`, `native_draft_id_enc TEXT NULL`, `send_after_utc TEXT NULL`, `dq1_edit_distance REAL NULL`, `updated_at_utc TEXT NOT NULL` | `IDX(thread_id, status)`, `IDX(status, send_after_utc)` |
 | **21b. `mo2_staff_chases`**<br>PK: `chase_id TEXT` | `thread_id TEXT NOT NULL REFERENCES mo2_threads(thread_id)`, `barrier_group_id TEXT NULL`, `staff_contact_id TEXT NOT NULL REFERENCES mo2_contacts(contact_id)`, `delivery_channel TEXT NOT NULL DEFAULT 'WHATSAPP'`, `status TEXT NOT NULL`, `redacted_question_enc TEXT NOT NULL`, `answer_enc TEXT NULL`, `outbound_msg_id_enc TEXT NULL`, `sla_cutoff_utc TEXT NOT NULL`, `created_at_utc TEXT NOT NULL` | `IDX(staff_contact_id, status)`, `IDX(barrier_group_id)` |
 | **21c. `mo2_consent_audit`**<br>PK: `audit_id TEXT` | `channel TEXT NOT NULL`, `external_ref_hmac TEXT NOT NULL`, `policy_mode TEXT NOT NULL`, `consent_granted INT NOT NULL`, `proof_sha256 TEXT NOT NULL`, `recorded_at_utc TEXT NOT NULL` | `IDX(external_ref_hmac)` |
+| **22. `mo2_owner_action_events`**<br>PK: `event_id TEXT` | `thread_id TEXT NOT NULL REFERENCES mo2_threads(thread_id)`, `action_kind TEXT NOT NULL`, `card_kind TEXT NOT NULL`, `surface TEXT NOT NULL`, `sender_hmac TEXT NOT NULL`, `domain_hmac TEXT NOT NULL`, `series_key_hmac TEXT NULL`, `snooze_preset TEXT NULL`, `time_to_action_ms INT NULL`, `feature_snapshot_enc TEXT NOT NULL`, `occurred_at_utc TEXT NOT NULL` | `IDX(occurred_at_utc)`, `IDX(sender_hmac)`, `IDX(action_kind)` |
 
 ---
 

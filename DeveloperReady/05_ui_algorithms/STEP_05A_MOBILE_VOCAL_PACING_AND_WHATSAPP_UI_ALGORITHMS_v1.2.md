@@ -67,3 +67,20 @@ Routes: `GET /mail/voice-brief/{token}` & `WS /mail/voice-brief/{token}/stream`.
 1. **Draft-Eligibility Gate in Card Controller (`mobile_card_routes.py` & `decision_orchestrator.py`):** Auto-staging or manual `POST .../stage` MUST refuse draft creation/promotion to `READY_TO_SEND` when `ui_zone != ACTION_QUEUE`, `recipient_action in {READ_KEEP_REF, ARCHIVE_IGNORE}`, or the reply target is an automated/`noreply`-pattern mailbox; non-reply Tier 1 cards render decision controls only.
 2. **ResQ Deck Daily Summary & Cleared Drawer (`mobile_card.html`):** Render Tier 2 (`BRIEFING_WAITING`) consolidated into a crisp **Handled For You** summary section (grouped by alert/topic series with latest state and expandable members) plus a collapsible **Cleared** (`AUTO_SWEPT`) count drawer, both offering a 1-tap **"This needed me"** promote action (`POST .../reopen`).
 3. **WhatsApp Indication Only (`wa_coex_ingress.py` / `whatsapp_surface.py`):** WhatsApp pushes short actionable counts + top indicator + `cta_url` **"Open ResQ Deck"** button only (`0` full Tier 2 daily-summary prose inside WhatsApp); nonexistent Meta utility templates MUST NOT loop infinitely in `platform_outbox.db` (`404 #132001`).
+
+---
+
+## 6. `PROC-U06` (v2.0.5 Amendment): Type-Aware Mobile ResQ Cards & Alert Actions
+
+1. **Three Card Kinds (`CardKind`):**
+   - `REPLY` (`draft_eligible == True`): shows who/what/why, asks & decision option pills, inline voice dictation studio (`Remove last line`, `Clear all`, spoken edits), collapsed draft preview, and sticky bottom bar (`Approve & stage`, `Later`).
+   - `ALERT` (`draft_eligible == False` and automated/critical/alert series): omits the voice dictation studio and all reply/stage-desktop controls; shows **What changed** (series timeline + current state), **Why it needs you**, folded related emails, collapsed full email, and sticky bottom bar (`Open source ↗`, `✓ Done`, `💤 Snooze`, `✕ Not needed`).
+   - `INFO` (`BRIEFING_WAITING` / `AUTO_SWEPT`): surfaced in compact grouped rows inside the **Handled & Cleared** sheet with `This needed me` (`POST .../reopen`), never consuming deck slots as a reply card.
+2. **Snooze Presets & Safe Source Links:** Snooze sets `resurface_at_utc` using `ClockPort` in the owner's timezone (`18:00` today, `09:00` tomorrow, `09:00` next Monday); `PollerDaemon` promotes expired snoozes back to `ACTION_QUEUE`. `Open source` extracts the primary `https://` action URL only when its host matches the sender's domain or an allowlisted console host, falling back to the Gmail thread URL (`0` open redirects).
+
+---
+
+## 7. `PROC-U07` (v2.0.5 Amendment): Desktop 4-Pane Similar-Email Panel & Grouped Lanes
+
+1. **Lead Row & Detail Pane (`desktop_workspace.html`):** Folded lead threads display a `×N similar` badge in Lane 2 and a **Similar emails (N)** table in Lane 3 listing folded series/fingerprint members (newest first) with per-row `Open` and `Reopen` (`This needed me`) controls.
+2. **Grouped Handled / Cleared Lanes:** Lane 2 groups repeated alerts/notices by `series_key` or `triage_fingerprint` (`title ×N`) with inline expand toggle and group `This needed me`, while Lane 4 renders `Open source`, `Mark done`, `Snooze`, `Not needed`, and a `Reply is off` notice when `draft_eligible == False`.

@@ -3461,61 +3461,120 @@ class AsyncEnrichmentWorker:
                     and t.thread_id != persisted_thread_id
                 ]
                 if series_sibs:
-                    all_series = [
-                        (
-                            int(t.overlay_meta.get("series_severity") or 0),
-                            t.updated_at_utc,
-                            t,
+                    cur_thr_obj = f_thr_repo.get_thread_by_id(persisted_thread_id) or thr_rec
+                    dismissed_sevs = [
+                        int(
+                            s.overlay_meta.get("done_at_severity")
+                            or s.overlay_meta.get("cleared_at_severity")
+                            or s.overlay_meta.get("series_severity")
+                            or 0
                         )
-                        for t in series_sibs
+                        for s in series_sibs
+                        if s.overlay_meta.get("manual_resolved") or s.overlay_meta.get("cleared_by_owner")
                     ]
-                    all_series.append((pol_dec.series_severity, now_utc, f_thr_repo.get_thread_by_id(persisted_thread_id) or thr_rec))
-                    all_series.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                    lead_sev, _, lead_thr = all_series[0]
-                    for _, _, sub_thr in all_series[1:]:
-                        sub_meta = {**sub_thr.overlay_meta, "series_superseded_by": lead_thr.thread_id, "draft_eligible": False}
+                    max_dismissed_sev = max(dismissed_sevs, default=-1)
+                    if max_dismissed_sev >= 0 and pol_dec.series_severity <= max_dismissed_sev:
+                        anchor_sib = next(
+                            (
+                                s
+                                for s in series_sibs
+                                if s.overlay_meta.get("manual_resolved") or s.overlay_meta.get("cleared_by_owner")
+                            ),
+                            series_sibs[0],
+                        )
+                        fold_meta = {
+                            **cur_thr_obj.overlay_meta,
+                            "series_superseded_by": anchor_sib.thread_id,
+                            "draft_eligible": False,
+                            "needs_owner": "NO",
+                            "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                            "triage_reason": "SERIES_SUPERSEDED",
+                        }
                         f_thr_repo.upsert_thread(
-                            external_thread_id=sub_thr.external_thread_id or f"ext:{sub_thr.thread_id}",
-                            channel=sub_thr.channel,
-                            dek_scope=sub_thr.dek_scope,
+                            external_thread_id=cur_thr_obj.external_thread_id or f"ext:{cur_thr_obj.thread_id}",
+                            channel=cur_thr_obj.channel,
+                            dek_scope=cur_thr_obj.dek_scope,
                             ui_zone=UiZone.BRIEFING_WAITING,
                             workflow_state=ThreadWorkflowState.RESOLVED,
                             recipient_action=RecipientAction.READ_KEEP_REF,
                             urgency_tier=UrgencyTier.LOW,
-                            subject=sub_thr.subject,
-                            project_id=sub_thr.project_id,
-                            situation_id=sub_thr.situation_id,
-                            managerial_mode=sub_thr.managerial_mode,
+                            subject=cur_thr_obj.subject,
+                            project_id=cur_thr_obj.project_id,
+                            situation_id=cur_thr_obj.situation_id,
+                            managerial_mode=cur_thr_obj.managerial_mode,
                             ball_in_court=BallInCourt.NONE,
                             allow_one_tap_approve=False,
-                            overlay_meta=sub_meta,
-                            thread_id=sub_thr.thread_id,
+                            overlay_meta=fold_meta,
+                            thread_id=cur_thr_obj.thread_id,
                             now_utc=now_utc,
                         )
-                    lead_meta = {
-                        **lead_thr.overlay_meta,
-                        "series_member_count": len(all_series),
-                        "series_latest_severity": lead_sev,
-                    }
-                    lead_meta.pop("series_superseded_by", None)
-                    f_thr_repo.upsert_thread(
-                        external_thread_id=lead_thr.external_thread_id or f"ext:{lead_thr.thread_id}",
-                        channel=lead_thr.channel,
-                        dek_scope=lead_thr.dek_scope,
-                        ui_zone=lead_thr.ui_zone,
-                        workflow_state=lead_thr.workflow_state,
-                        recipient_action=lead_thr.recipient_action,
-                        urgency_tier=lead_thr.urgency_tier,
-                        subject=lead_thr.subject,
-                        project_id=lead_thr.project_id,
-                        situation_id=lead_thr.situation_id,
-                        managerial_mode=lead_thr.managerial_mode,
-                        ball_in_court=lead_thr.ball_in_court,
-                        allow_one_tap_approve=lead_thr.allow_one_tap_approve,
-                        overlay_meta=lead_meta,
-                        thread_id=lead_thr.thread_id,
-                        now_utc=now_utc,
-                    )
+                        all_series = []
+                    else:
+                        all_series = [
+                            (
+                                int(t.overlay_meta.get("series_severity") or 0),
+                                t.updated_at_utc,
+                                t,
+                            )
+                            for t in series_sibs
+                        ]
+                        all_series.append((pol_dec.series_severity, now_utc, cur_thr_obj))
+                        all_series.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    if all_series:
+                        lead_sev, _, lead_thr = all_series[0]
+                        for _, _, sub_thr in all_series[1:]:
+                            sub_meta = {
+                                **sub_thr.overlay_meta,
+                                "series_superseded_by": lead_thr.thread_id,
+                                "draft_eligible": False,
+                                "needs_owner": "NO",
+                                "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                                "triage_reason": "SERIES_SUPERSEDED",
+                            }
+                            f_thr_repo.upsert_thread(
+                                external_thread_id=sub_thr.external_thread_id or f"ext:{sub_thr.thread_id}",
+                                channel=sub_thr.channel,
+                                dek_scope=sub_thr.dek_scope,
+                                ui_zone=UiZone.BRIEFING_WAITING,
+                                workflow_state=ThreadWorkflowState.RESOLVED,
+                                recipient_action=RecipientAction.READ_KEEP_REF,
+                                urgency_tier=UrgencyTier.LOW,
+                                subject=sub_thr.subject,
+                                project_id=sub_thr.project_id,
+                                situation_id=sub_thr.situation_id,
+                                managerial_mode=sub_thr.managerial_mode,
+                                ball_in_court=BallInCourt.NONE,
+                                allow_one_tap_approve=False,
+                                overlay_meta=sub_meta,
+                                thread_id=sub_thr.thread_id,
+                                now_utc=now_utc,
+                            )
+                        lead_meta = {
+                            **lead_thr.overlay_meta,
+                            "series_member_count": len(all_series),
+                            "series_latest_severity": lead_sev,
+                        }
+                        lead_meta.pop("series_superseded_by", None)
+                        lead_meta.pop("manual_resolved", None)
+                        lead_meta.pop("cleared_by_owner", None)
+                        f_thr_repo.upsert_thread(
+                            external_thread_id=lead_thr.external_thread_id or f"ext:{lead_thr.thread_id}",
+                            channel=lead_thr.channel,
+                            dek_scope=lead_thr.dek_scope,
+                            ui_zone=lead_thr.ui_zone,
+                            workflow_state=lead_thr.workflow_state,
+                            recipient_action=lead_thr.recipient_action,
+                            urgency_tier=lead_thr.urgency_tier,
+                            subject=lead_thr.subject,
+                            project_id=lead_thr.project_id,
+                            situation_id=lead_thr.situation_id,
+                            managerial_mode=lead_thr.managerial_mode,
+                            ball_in_court=lead_thr.ball_in_court,
+                            allow_one_tap_approve=lead_thr.allow_one_tap_approve,
+                            overlay_meta=lead_meta,
+                            thread_id=lead_thr.thread_id,
+                            now_utc=now_utc,
+                        )
             if (
                 env.channel == ChannelKind.EMAIL
                 and eff_ui_zone == UiZone.ACTION_QUEUE

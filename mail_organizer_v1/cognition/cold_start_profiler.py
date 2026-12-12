@@ -1036,6 +1036,9 @@ async def run_bootstrap_job(
         if summary.external_thread_id in series_superseded_by_ext:
             boot_overlay["series_superseded_by"] = series_superseded_by_ext[summary.external_thread_id]
             boot_overlay["draft_eligible"] = False
+            boot_overlay["needs_owner"] = "NO"
+            boot_overlay["triage_tier"] = "TIER_2_HANDLED_FOR_YOU"
+            boot_overlay["triage_reason"] = "SERIES_SUPERSEDED"
         if summary.external_thread_id in series_lead_by_ext:
             _, member_cnt, max_sev = series_lead_by_ext[summary.external_thread_id]
             boot_overlay["series_member_count"] = member_cnt

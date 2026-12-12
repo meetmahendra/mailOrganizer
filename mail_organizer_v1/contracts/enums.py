@@ -554,6 +554,40 @@ class McpCqrsTier(StrEnum):
     APPROVE = "APPROVE"
 
 
+class CardKind(StrEnum):
+    REPLY = "REPLY"
+    ALERT = "ALERT"
+    INFO = "INFO"
+
+
+class SnoozePreset(StrEnum):
+    TODAY_1800 = "TODAY_1800"
+    TOMORROW_0900 = "TOMORROW_0900"
+    NEXT_MONDAY_0900 = "NEXT_MONDAY_0900"
+
+
+class OwnerActionKind(StrEnum):
+    OPEN = "OPEN"
+    DONE = "DONE"
+    SNOOZE = "SNOOZE"
+    NOT_NEEDED = "NOT_NEEDED"
+    THIS_NEEDED_ME = "THIS_NEEDED_ME"
+    OPEN_SOURCE = "OPEN_SOURCE"
+    REPLY_STAGED = "REPLY_STAGED"
+    APPROVED = "APPROVED"
+    SKIPPED = "SKIPPED"
+    STAGE_DESKTOP = "STAGE_DESKTOP"
+    HOLDING_REPLY = "HOLDING_REPLY"
+    MANUAL_RESOLVE = "MANUAL_RESOLVE"
+    MANUAL_SWEEP = "MANUAL_SWEEP"
+
+
+class LearningMode(StrEnum):
+    OFF = "OFF"
+    SHADOW = "SHADOW"
+    ACTIVE = "ACTIVE"
+
+
 # ============================================================================
 # 5. System-Wide Deterministic Constants (SHARED_01 § 5 & STEP_01 § 2)
 # ============================================================================
@@ -700,6 +734,10 @@ __all__ = [
     "VocalEpisodeKind",
     "AdminOpsAction",
     "McpCqrsTier",
+    "CardKind",
+    "SnoozePreset",
+    "OwnerActionKind",
+    "LearningMode",
     # Constants
     "AadVersionPrefix",
     "BlobMagicPrefix",

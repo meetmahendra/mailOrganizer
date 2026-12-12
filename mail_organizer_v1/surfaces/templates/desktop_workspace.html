@@ -233,6 +233,26 @@
       font-size: 0.85rem;
       margin: 0.35rem 0 0.75rem 0;
     }
+    .group-row {
+      margin-bottom: 0.35rem;
+    }
+    .group-row summary {
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    .alert-steps {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      margin: 0.45rem 0 0.75rem 0;
+    }
+    .row-actions-inline {
+      display: flex;
+      gap: 0.4rem;
+      justify-content: flex-end;
+      align-items: center;
+    }
     .table-wrapper {
       overflow: auto;
       max-inline-size: 100%;
@@ -504,7 +524,24 @@
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_action_queue') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_action_queue') }}</h3>
-        {% if zones.get("ACTION_QUEUE") %}
+        {% if action_queue_groups is defined and action_queue_groups %}
+        <ul>
+          {% for grp in action_queue_groups %}
+          <li>
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=ACTION_QUEUE&amp;thread_id={{ grp.thread_id }}"
+              data-thread-link="{{ grp.thread_id }}"
+              {% if selected_thread_id == grp.thread_id %}aria-current="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.desktop.thread_list_item', urgency=grp.urgency_tier, subject=grp.subject) }}
+            </a>
+            {% if grp.member_count and grp.member_count > 1 %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.similar_count_chip', count=grp.member_count) }}</span>
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        {% elif zones.get("ACTION_QUEUE") %}
         <ul>
           {% for thr in zones.get("ACTION_QUEUE", []) %}
           <li>
@@ -544,6 +581,33 @@
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_briefing_waiting') }}</h3>
+        {% if waiting_groups is defined and waiting_groups %}
+        <ul>
+          {% for grp in waiting_groups %}
+          <li class="group-row">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ grp.thread_id }}"
+              data-thread-link="{{ grp.thread_id }}"
+              {% if selected_thread_id == grp.thread_id %}aria-current="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
+            </a>
+            {% if grp.members and (grp.members | length) > 1 %}
+            <details>
+              <summary>{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=grp.member_count) }}</summary>
+              <ul>
+                {% for gm in grp.members %}
+                <li>
+                  <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ gm.thread_id }}" data-thread-link="{{ gm.thread_id }}">{{ gm.subject }}</a>
+                </li>
+                {% endfor %}
+              </ul>
+            </details>
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
         {% set open_waiting_list = waiting_threads if waiting_threads is defined else zones.get("BRIEFING_WAITING", []) %}
         {% if open_waiting_list %}
         <ul>
@@ -562,11 +626,30 @@
         {% else %}
         <p>{{ t('apps.mail_organizer.desktop.empty_zone') }}</p>
         {% endif %}
+        {% endif %}
       </section>
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_resolved_closed') }}" data-ui-guard="resolved-closed-list">
         <h3>{{ t('apps.mail_organizer.desktop.zone_resolved_closed') }}</h3>
-        {% if resolved_threads %}
+        {% if resolved_groups is defined and resolved_groups %}
+        <ul>
+          {% for grp in resolved_groups %}
+          <li class="group-row">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ grp.thread_id }}"
+              data-thread-link="{{ grp.thread_id }}"
+              {% if selected_thread_id == grp.thread_id %}aria-current="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
+            </a>
+            <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ grp.thread_id }}/reopen">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+        {% elif resolved_threads %}
         <ul>
           {% for thr in resolved_threads %}
           <li>
@@ -587,7 +670,25 @@
 
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_auto_swept') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_auto_swept') }}</h3>
-        {% if zones.get("AUTO_SWEPT") %}
+        {% if swept_groups is defined and swept_groups %}
+        <ul>
+          {% for grp in swept_groups %}
+          <li class="group-row">
+            <a
+              href="{{ admin_app_prefix }}/workspace?zone=AUTO_SWEPT&amp;thread_id={{ grp.thread_id }}"
+              data-thread-link="{{ grp.thread_id }}"
+              {% if selected_thread_id == grp.thread_id %}aria-current="true"{% endif %}
+            >
+              {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
+            </a>
+            <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ grp.thread_id }}/reopen">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+        {% elif zones.get("AUTO_SWEPT") %}
         <ul>
           {% for thr in zones.get("AUTO_SWEPT", []) %}
           <li>
@@ -783,6 +884,51 @@
           <p class="muted-note">{{ t('apps.mail_organizer.desktop.brief_no_explicit_asks') }}</p>
           {% endif %}
         </div>
+
+        {% if active_timeline_steps %}
+        <div class="alert-steps" data-ui-guard="desktop-what-changed">
+          {% for st_lbl in active_timeline_steps %}
+            {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
+            <span class="badge">{{ st_lbl }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if active_similar_emails %}
+        <section aria-label="{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=(active_similar_emails | length)) }}" data-ui-guard="desktop-similar-emails">
+          <h3>{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=(active_similar_emails | length)) }}</h3>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">{{ t('apps.mail_organizer.desktop.col_subject') }}</th>
+                  <th scope="col">{{ t('apps.mail_organizer.desktop.col_state') }}</th>
+                  <th scope="col">{{ t('apps.mail_organizer.desktop.col_action') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for sim in active_similar_emails %}
+                <tr>
+                  <td>{{ sim.subject }}</td>
+                  <td>{{ sim.state_label }}</td>
+                  <td>
+                    <div class="row-actions-inline">
+                      <a href="{{ admin_app_prefix }}/workspace?thread_id={{ sim.thread_id }}" data-thread-link="{{ sim.thread_id }}">{{ t('apps.mail_organizer.desktop.open_link') }}</a>
+                      {% if not sim.is_current %}
+                      <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ sim.thread_id }}/reopen">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit">{{ t('apps.mail_organizer.desktop.reopen_link') }}</button>
+                      </form>
+                      {% endif %}
+                    </div>
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        {% endif %}
 
         <h3>{{ t('apps.mail_organizer.desktop.atoms_subheading') }}</h3>
         {% if atoms %}
@@ -1069,6 +1215,40 @@
         <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_draft_staged_hint') }}</p>
         {% endif %}
 
+        {% if not active_draft_eligible %}
+        <div class="banner banner--warn" data-ui-guard="desktop-reply-disabled-notice">
+          <strong>{{ t('apps.mail_organizer.desktop.reply_disabled_note') }}</strong>
+        </div>
+
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/open-source" target="_blank">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn-primary">{{ active_source_label or t('apps.mail_organizer.desktop.open_link') }} {{ '↗' }}</button>
+        </form>
+
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/done" data-form="desktop-resolve">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">{{ '✓' }} {{ t('apps.mail_organizer.desktop.mark_done_btn') }}</button>
+        </form>
+
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/snooze" data-form="desktop-snooze">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <select name="preset">
+            <option value="TODAY_1800">{{ t('apps.mail_organizer.mobile_card.snooze_today_1800') }}</option>
+            <option value="TOMORROW_0900">{{ t('apps.mail_organizer.mobile_card.snooze_tomorrow_0900') }}</option>
+            <option value="NEXT_MONDAY_0900">{{ t('apps.mail_organizer.mobile_card.snooze_monday_0900') }}</option>
+          </select>
+          <button type="submit">{{ '💤' }} {{ t('apps.mail_organizer.desktop.snooze_submit_btn') }}</button>
+        </form>
+
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/not-needed" data-form="desktop-not-needed">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">{{ '✕' }} {{ t('apps.mail_organizer.desktop.not_needed_desktop_btn') }}</button>
+        </form>
+
+        {% if active_why_needs_you %}
+        <p class="muted-note"><strong>{{ t('apps.mail_organizer.mobile_card.why_here_heading') }}</strong> <span>{{ active_why_needs_you }}</span></p>
+        {% endif %}
+        {% else %}
         <hr>
         <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/stage" data-form="desktop-stage">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -1096,6 +1276,7 @@
         </form>
         {% else %}
         <p class="muted-note">{{ t('apps.mail_organizer.desktop.already_resolved_badge') }}</p>
+        {% endif %}
         {% endif %}
 
         <details class="disclosure-drawer">

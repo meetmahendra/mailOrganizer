@@ -60,14 +60,21 @@ from core_platform.app.ui.templating import build_templates, translate as core_t
 
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.domain.triage_decision_policy import (
+    classify_card_kind,
+    compute_snooze_resurface_utc,
     evaluate_monotonic_reopen_promotion,
+    extract_alert_timeline_steps,
+    extract_safe_source_url,
+    group_similar_threads,
     is_draft_eligible_for_thread,
+    series_group_key_for_thread,
 )
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
     AtomRelationKind,
     AttachmentSourceKind,
     BallInCourt,
+    CardKind,
     ChannelKind,
     CommitmentDirection,
     CommitmentStatus,
@@ -82,12 +89,14 @@ from mail_organizer_v1.contracts.enums import (
     FactVolatility,
     ManagerialMode,
     MemoryTier,
+    OwnerActionKind,
     Polarity,
     PreT0Bucket,
     PrivacyMode,
     RecipientAction,
     RelationshipTier,
     ResolutionChannelTag,
+    SnoozePreset,
     StaffChaseChannel,
     StaffChaseStatus,
     ThreadWorkflowState,
@@ -178,6 +187,7 @@ from mail_organizer_v1.storage.repositories import (
     CommitmentAndOccasionRepo,
     ContactAndIdentityRepo,
     DraftAndChaseRepo,
+    OwnerActionEventRepo,
     ProjectAndSituationRepo,
     SemanticAtomAndFactRepo,
     StaleCardVersionError,
@@ -191,6 +201,7 @@ from mail_organizer_v1.storage.repositories import (
 from mail_organizer_v1.storage.vault_models import (
     AttachmentVaultModel,
     InteractionEventModel,
+    OwnerActionEventModel,
     SemanticAtomModel,
     StaffChaseModel,
     StagedDraftModel,
@@ -1944,8 +1955,12 @@ class MobileCardSurfaceService:
             next_card_url: str | None = None
             swept_count = 0
             handled_summary_items: list[dict[str, Any]] = []
+            handled_groups: list[dict[str, Any]] = []
             handled_count = 0
             cleared_items: list[dict[str, Any]] = []
+            cleared_groups: list[dict[str, Any]] = []
+            series_members_view: list[dict[str, Any]] = []
+            alert_timeline_steps: tuple[str, ...] = ()
             sender_asks_view: list[str] = []
             decision_option_pills: list[dict[str, str]] = []
             timeline_events_view: list[dict[str, Any]] = []
@@ -2003,44 +2018,137 @@ class MobileCardSurfaceService:
                 all_threads = thr_repo.list_threads_by_zone(None)
                 swept_threads = [t for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT]
                 swept_count = len(swept_threads)
-                briefing_threads = [
-                    t
-                    for t in all_threads
-                    if t.ui_zone == UiZone.BRIEFING_WAITING
-                    and not t.overlay_meta.get("series_superseded_by")
-                ]
-                handled_count = len(briefing_threads)
-                briefing_threads.sort(key=lambda t: t.updated_at_utc, reverse=True)
-                for h_thr in briefing_threads[:15]:
+                briefing_all = [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING]
+                handled_count = sum(
+                    1
+                    for t in briefing_all
+                    if not t.overlay_meta.get("series_superseded_by")
+                )
+                briefing_groups = group_similar_threads(briefing_all)
+                for grp in briefing_groups[:15]:
+                    g_lead = grp.lead
                     h_ticket = self.issue_short_card_ticket(
                         tenant_id=claims.tenant_id,
                         user_id=claims.user_id,
-                        thread_id=h_thr.thread_id,
+                        thread_id=g_lead.thread_id,
+                    )
+                    grp_members_view: list[dict[str, Any]] = []
+                    for gm in grp.members[:10]:
+                        m_ticket = self.issue_short_card_ticket(
+                            tenant_id=claims.tenant_id,
+                            user_id=claims.user_id,
+                            thread_id=gm.thread_id,
+                        )
+                        grp_members_view.append(
+                            {
+                                "thread_id": gm.thread_id,
+                                "subject": gm.subject or gm.thread_id,
+                                "occurred_short": gm.updated_at_utc.strftime("%b %d"),
+                                "card_url": f"/mail/triage/{m_ticket}",
+                                "reopen_url": f"/mail/triage/{m_ticket}/reopen",
+                            }
+                        )
+                    g_entry = {
+                        "group_key": grp.group_key,
+                        "thread_id": g_lead.thread_id,
+                        "subject": g_lead.subject or g_lead.thread_id,
+                        "member_count": grp.member_count,
+                        "latest_short": g_lead.updated_at_utc.strftime("%b %d"),
+                        "card_url": f"/mail/triage/{h_ticket}",
+                        "reopen_url": f"/mail/triage/{h_ticket}/reopen",
+                        "members": grp_members_view,
+                    }
+                    handled_groups.append(g_entry)
+                    handled_summary_items.append(g_entry)
+
+                # Ensure every visible un-superseded thread beyond top 15 stays searchable if small backlog
+                seen_h_ids = {it["thread_id"] for it in handled_summary_items}
+                for b_thr in sorted(
+                    [t for t in briefing_all if not t.overlay_meta.get("series_superseded_by")],
+                    key=lambda t: t.updated_at_utc,
+                    reverse=True,
+                )[:15]:
+                    if b_thr.thread_id in seen_h_ids:
+                        continue
+                    b_ticket = self.issue_short_card_ticket(
+                        tenant_id=claims.tenant_id,
+                        user_id=claims.user_id,
+                        thread_id=b_thr.thread_id,
                     )
                     handled_summary_items.append(
                         {
-                            "thread_id": h_thr.thread_id,
-                            "subject": h_thr.subject or h_thr.thread_id,
-                            "member_count": int(h_thr.overlay_meta.get("series_member_count") or 1),
-                            "card_url": f"/mail/triage/{h_ticket}",
-                            "reopen_url": f"/mail/triage/{h_ticket}/reopen",
+                            "thread_id": b_thr.thread_id,
+                            "subject": b_thr.subject or b_thr.thread_id,
+                            "member_count": int(b_thr.overlay_meta.get("series_member_count") or 1),
+                            "card_url": f"/mail/triage/{b_ticket}",
+                            "reopen_url": f"/mail/triage/{b_ticket}/reopen",
+                            "members": [],
                         }
                     )
-                swept_threads.sort(key=lambda t: t.updated_at_utc, reverse=True)
-                for c_thr in swept_threads[:15]:
+
+                swept_groups = group_similar_threads(swept_threads)
+                for s_grp in swept_groups[:15]:
+                    s_lead = s_grp.lead
                     c_ticket = self.issue_short_card_ticket(
                         tenant_id=claims.tenant_id,
                         user_id=claims.user_id,
-                        thread_id=c_thr.thread_id,
+                        thread_id=s_lead.thread_id,
                     )
-                    cleared_items.append(
-                        {
-                            "thread_id": c_thr.thread_id,
-                            "subject": c_thr.subject or c_thr.thread_id,
-                            "card_url": f"/mail/triage/{c_ticket}",
-                            "reopen_url": f"/mail/triage/{c_ticket}/reopen",
-                        }
+                    c_entry = {
+                        "group_key": s_grp.group_key,
+                        "thread_id": s_lead.thread_id,
+                        "subject": s_lead.subject or s_lead.thread_id,
+                        "member_count": s_grp.member_count,
+                        "latest_short": s_lead.updated_at_utc.strftime("%b %d"),
+                        "card_url": f"/mail/triage/{c_ticket}",
+                        "reopen_url": f"/mail/triage/{c_ticket}/reopen",
+                    }
+                    cleared_groups.append(c_entry)
+                    cleared_items.append(c_entry)
+
+                cur_gk = series_group_key_for_thread(
+                    thread_id=thread.thread_id,
+                    subject=thread.subject or "",
+                    sender_handle=overlay.sender_handle or "",
+                    overlay_meta=thread.overlay_meta,
+                )
+                same_group = [
+                    t
+                    for t in all_threads
+                    if series_group_key_for_thread(
+                        thread_id=t.thread_id,
+                        subject=t.subject or "",
+                        sender_handle=str(t.overlay_meta.get("sender_handle") or ""),
+                        overlay_meta=t.overlay_meta,
                     )
+                    == cur_gk
+                ]
+                same_group.sort(key=lambda t: t.updated_at_utc, reverse=True)
+                alert_timeline_steps = extract_alert_timeline_steps(
+                    [t.subject or "" for t in same_group]
+                )
+                if len(same_group) > 1 or int(thread.overlay_meta.get("series_member_count") or 1) > 1:
+                    for sm in same_group[:20]:
+                        sm_tok = self.issue_short_card_ticket(
+                            tenant_id=claims.tenant_id,
+                            user_id=claims.user_id,
+                            thread_id=sm.thread_id,
+                        )
+                        series_members_view.append(
+                            {
+                                "thread_id": sm.thread_id,
+                                "subject": sm.subject or sm.thread_id,
+                                "occurred_short": sm.updated_at_utc.strftime("%b %d, %H:%M UTC"),
+                                "is_current": sm.thread_id == thread.thread_id,
+                                "state_label": (
+                                    "This card"
+                                    if sm.thread_id == thread.thread_id
+                                    else ("Cleared" if sm.ui_zone == UiZone.AUTO_SWEPT else "Folded")
+                                ),
+                                "card_url": f"/mail/triage/{sm_tok}",
+                                "reopen_url": f"/mail/triage/{sm_tok}/reopen",
+                            }
+                        )
                 urgency_rank = {
                     UrgencyTier.CRITICAL_CUTOFF: 4,
                     UrgencyTier.HIGH: 3,
@@ -2399,6 +2507,64 @@ class MobileCardSurfaceService:
                     }
                 )
 
+            raw_risk_flags = tuple(str(r) for r in (thread.overlay_meta.get("risk_flags") or ()))
+            sender_is_auto = bool(thread.overlay_meta.get("sender_is_automated"))
+            draft_eligible_flag = is_draft_eligible_for_thread(
+                ui_zone=thread.ui_zone,
+                recipient_action=thread.recipient_action,
+                to_handles=[overlay.sender_handle] if overlay.sender_handle else [],
+                sender_handle=overlay.sender_handle or "",
+                channel=thread.channel,
+                series_escalated_non_reply=bool(
+                    sender_is_auto and ("critical_state_change" in raw_risk_flags or int(thread.overlay_meta.get("series_severity") or 0) >= 90)
+                ),
+                workflow_state=thread.workflow_state,
+                allow_sent_waiting_followup=True,
+            )
+            card_kind = classify_card_kind(
+                ui_zone=thread.ui_zone,
+                draft_eligible=draft_eligible_flag,
+                sender_is_automated=sender_is_auto,
+                series_key=str(thread.overlay_meta.get("series_key") or "") or None,
+                risk_flags=raw_risk_flags,
+            )
+            latest_body_for_url = ""
+            if timeline_events_view:
+                latest_body_for_url = "\n".join(
+                    str(ev.get("display_text") or "") for ev in timeline_events_view[-2:]
+                )
+            else:
+                raw_evs_url = thr_repo.list_thread_events(thread.thread_id)
+                latest_body_for_url = "\n".join(e.raw_body or e.normalized_text for e in raw_evs_url[-2:])
+            source_url, source_label = extract_safe_source_url(
+                latest_body_for_url,
+                sender_handle=overlay.sender_handle or "",
+                external_thread_id=thread.external_thread_id,
+            )
+            why_needs_you = (
+                "Money and service state changed. Billing/console decision needed, not an email reply."
+                if ("money" in raw_risk_flags and "critical_state_change" in raw_risk_flags)
+                else (
+                    "Account access or verification deadline requires action in source console."
+                    if "account_access" in raw_risk_flags or "critical_state_change" in raw_risk_flags
+                    else (
+                        "Financial, deadline, or legal signal flagged for owner review."
+                        if raw_risk_flags
+                        else sanitize_executive_prose(thread.card_summary or "")
+                    )
+                )
+            )
+            if include_deck_context:
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.OPEN,
+                    surface="mobile",
+                    card_kind=card_kind,
+                )
+
             queue_clear_ticket = self.issue_short_card_ticket(
                 tenant_id=claims.tenant_id,
                 user_id=claims.user_id,
@@ -2407,6 +2573,23 @@ class MobileCardSurfaceService:
 
             return {
                 "card": view_model,
+                "card_kind": card_kind.value,
+                "draft_eligible": draft_eligible_flag,
+                "sender_is_automated": sender_is_auto,
+                "series_member_count": max(
+                    int(thread.overlay_meta.get("series_member_count") or 1),
+                    len(series_members_view),
+                ),
+                "alert_timeline_steps": alert_timeline_steps,
+                "series_members_view": series_members_view,
+                "why_needs_you": why_needs_you,
+                "source_url": source_url,
+                "source_label": source_label,
+                "snooze_presets": [
+                    {"value": SnoozePreset.TODAY_1800.value, "label": "Later today · 6 pm"},
+                    {"value": SnoozePreset.TOMORROW_0900.value, "label": "Tomorrow · 9 am"},
+                    {"value": SnoozePreset.NEXT_MONDAY_0900.value, "label": "Next Monday · 9 am"},
+                ],
                 "subject": thread.subject,
                 "card_summary": thread.card_summary,
                 "clean_card_summary": sanitize_executive_prose(thread.card_summary),
@@ -2440,8 +2623,10 @@ class MobileCardSurfaceService:
                 "next_card_url": next_card_url,
                 "swept_count": swept_count,
                 "handled_summary_items": handled_summary_items,
+                "handled_groups": handled_groups,
                 "handled_count": handled_count,
                 "cleared_items": cleared_items,
+                "cleared_groups": cleared_groups,
                 "sender_asks_view": sender_asks_view,
                 "decision_option_pills": decision_option_pills[:5],
                 "timeline_events_view": timeline_events_view,
@@ -2466,6 +2651,8 @@ class MobileCardSurfaceService:
         expected_draft_version: int | None = None,
         if_match: str | None = None,
         clear_prior_draft: bool = False,
+        telemetry_action: OwnerActionKind = OwnerActionKind.REPLY_STAGED,
+        surface: str = "mobile",
     ) -> tuple[StagedDraftDto, str]:
         """Execute `POST /mail/triage/{card_token}/stage` (`PROC-C06` + `PROC-C07` + bump `draft_version`)."""
         stage_backfiller = (
@@ -3002,6 +3189,14 @@ class MobileCardSurfaceService:
                                     now_utc=cur_t.updated_at_utc,
                                 )
 
+            self._record_owner_action_in_session(
+                w_sess,
+                keys,
+                thread=thread,
+                overlay=overlay,
+                action_kind=telemetry_action,
+                surface=surface,
+            )
             etag = format_card_etag(thread.thread_id, saved.draft_version)
             return saved, etag
 
@@ -3018,6 +3213,7 @@ class MobileCardSurfaceService:
         acknowledge_amount_mismatch: bool = False,
         edited_owner_body: str | None = None,
         if_match: str | None = None,
+        surface: str = "mobile",
     ) -> tuple[dict[str, Any], str]:
         """Execute `POST /mail/triage/{card_token}/approve` with 422 safety & 409 ETag CAS guards."""
         now_utc = self._clock.now_utc()
@@ -3398,6 +3594,14 @@ class MobileCardSurfaceService:
                     native_draft_id=native_id,
                     now_utc=now_utc,
                 )
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.APPROVED,
+                    surface=surface,
+                )
                 next_url_native, rem_native = self._resolve_next_unhandled_deck_url(
                     session,
                     thr_repo,
@@ -3425,6 +3629,14 @@ class MobileCardSurfaceService:
                 new_status=DraftStatus.UNDO_HOLD,
                 send_after_utc=send_after,
                 now_utc=now_utc,
+            )
+            self._record_owner_action_in_session(
+                session,
+                keys,
+                thread=thread,
+                overlay=overlay,
+                action_kind=OwnerActionKind.APPROVED,
+                surface=surface,
             )
             next_url_undo, rem_undo = self._resolve_next_unhandled_deck_url(
                 session,
@@ -3574,6 +3786,14 @@ class MobileCardSurfaceService:
             )
             draft = self._get_latest_thread_draft(session, draft_repo, thread.thread_id)
             draft_ver = draft.draft_version if draft is not None else 0
+            self._record_owner_action_in_session(
+                session,
+                keys,
+                thread=thread,
+                overlay=overlay,
+                action_kind=OwnerActionKind.STAGE_DESKTOP,
+                surface="mobile",
+            )
             next_url_desk, rem_desk = self._resolve_next_unhandled_deck_url(
                 session,
                 thr_repo,
@@ -3966,6 +4186,8 @@ class MobileCardSurfaceService:
                 "Thank you for your note — I am reviewing the details internally and will revert shortly."
             ),
             reply_all=False,
+            telemetry_action=OwnerActionKind.HOLDING_REPLY,
+            surface="mobile",
         )
 
     async def update_mobile_revocations(
@@ -4227,10 +4449,114 @@ class MobileCardSurfaceService:
             etag,
         )
 
-    async def resolve_mobile_thread(self, claims: VerifiedCardTokenClaims) -> dict[str, Any]:
-        """Transition thread to `RESOLVED` (`MANUAL_RESOLVE`) & fulfill open commitments."""
+    def _record_owner_action_in_session(
+        self,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        *,
+        thread: ThreadRecord,
+        overlay: ThreadCardOverlayMeta | None = None,
+        action_kind: OwnerActionKind,
+        surface: str,
+        card_kind: CardKind | None = None,
+        snooze_preset: SnoozePreset | None = None,
+        time_to_action_ms: int | None = None,
+    ) -> None:
+        """Best-effort encrypted telemetry capture inside an open vault write session (`PROC-C10`)."""
+        try:
+            ov = thread.overlay_meta or {}
+            sender_h = (
+                (overlay.sender_handle if overlay is not None else "")
+                or str(ov.get("sender_handle") or "")
+            )
+            eff_ck = card_kind or classify_card_kind(
+                ui_zone=thread.ui_zone,
+                draft_eligible=bool(ov.get("draft_eligible", False)),
+                sender_is_automated=bool(ov.get("sender_is_automated", False)),
+                series_key=str(ov.get("series_key") or "") or None,
+                risk_flags=tuple(str(r) for r in (ov.get("risk_flags") or ())),
+            )
+            now_utc = self._clock.now_utc()
+            snapshot = {
+                "ui_zone": thread.ui_zone.value,
+                "workflow_state": thread.workflow_state.value,
+                "recipient_action": thread.recipient_action.value,
+                "urgency_tier": thread.urgency_tier.value,
+                "relationship_tier": (
+                    overlay.recipient_tier.value
+                    if overlay is not None
+                    else str(ov.get("recipient_tier") or RelationshipTier.UNSCREENED.value)
+                ),
+                "risk_flags": list(ov.get("risk_flags") or ()),
+                "triage_tier": str(ov.get("triage_tier") or ""),
+                "triage_reason": str(ov.get("triage_reason") or ""),
+                "needs_owner": str(ov.get("needs_owner") or ""),
+                "draft_eligible": bool(ov.get("draft_eligible", False)),
+                "sender_is_automated": bool(ov.get("sender_is_automated", False)),
+                "series_severity": int(ov.get("series_severity") or 0),
+                "hour_utc": now_utc.hour,
+                "weekday_utc": now_utc.weekday(),
+            }
+            OwnerActionEventRepo(session, self._cipher, keys, clock=self._clock).record_action(
+                thread_id=thread.thread_id,
+                action_kind=action_kind,
+                card_kind=eff_ck,
+                surface=surface,
+                sender_handle=sender_h,
+                series_key=str(ov.get("series_key") or "") or None,
+                snooze_preset=snooze_preset,
+                time_to_action_ms=time_to_action_ms,
+                feature_snapshot=snapshot,
+                occurred_at_utc=now_utc,
+            )
+        except Exception:
+            pass
+
+    async def record_navigation_event(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        action_kind: OwnerActionKind,
+        surface: str = "mobile",
+        thread_id_override: str | None = None,
+    ) -> None:
+        """Record an explicit skip/open navigation signal without failing the caller."""
+        tid_target = thread_id_override or claims.thread_id
+        if not tid_target or tid_target == LIVE_QUEUE_HEAD_SENTINEL:
+            return
+        try:
+            keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+            async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+                thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+                thread = thr_repo.get_thread_by_id(tid_target)
+                if thread is not None:
+                    self._record_owner_action_in_session(
+                        session,
+                        keys,
+                        thread=thread,
+                        overlay=self._overlays.get((claims.tenant_id, claims.user_id, tid_target)),
+                        action_kind=action_kind,
+                        surface=surface,
+                    )
+        except Exception:
+            pass
+
+    async def perform_card_action(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        action: OwnerActionKind,
+        snooze_preset: SnoozePreset | None = None,
+        surface: str = "mobile",
+        time_to_action_ms: int | None = None,
+        utc_offset_minutes: int = 330,
+    ) -> dict[str, Any]:
+        """Unified alert & card action handler (`DONE`, `SNOOZE`, `NOT_NEEDED`, `THIS_NEEDED_ME`, `OPEN_SOURCE`)."""
         now_utc = self._clock.now_utc()
         keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        if action == OwnerActionKind.SNOOZE and snooze_preset is None:
+            raise InvalidHandoverPayloadError("snooze_preset is required for Snooze.")
+
         async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
             thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
             cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
@@ -4238,18 +4564,326 @@ class MobileCardSurfaceService:
             thread = thr_repo.get_thread_by_id(claims.thread_id)
             if thread is None:
                 raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session,
+                keys,
+                claims.user_id,
+                thread,
+                self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id)),
+            )
+
+            if action == OwnerActionKind.OPEN_SOURCE:
+                raw_evs = thr_repo.list_thread_events(thread.thread_id)
+                body_blob = "\n".join(e.raw_body or e.normalized_text for e in raw_evs[-2:])
+                source_url, source_label = extract_safe_source_url(
+                    body_blob,
+                    sender_handle=overlay.sender_handle or "",
+                    external_thread_id=thread.external_thread_id,
+                )
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.OPEN_SOURCE,
+                    surface=surface,
+                    time_to_action_ms=time_to_action_ms,
+                )
+                return {
+                    "status": "OPEN_SOURCE",
+                    "thread_id": thread.thread_id,
+                    "source_url": source_url,
+                    "source_label": source_label,
+                }
+
+            if action == OwnerActionKind.THIS_NEEDED_ME:
+                _, reopen_why = evaluate_monotonic_reopen_promotion(
+                    current_ui_zone=thread.ui_zone,
+                    manual_this_needed_me=True,
+                )
+                sender_h = overlay.sender_handle or str(thread.overlay_meta.get("sender_handle") or "")
+                draft_ok = is_draft_eligible_for_thread(
+                    ui_zone=UiZone.ACTION_QUEUE,
+                    recipient_action=RecipientAction.DECIDE_APPROVE,
+                    to_handles=[sender_h] if sender_h else [],
+                    sender_handle=sender_h,
+                    channel=thread.channel,
+                )
+                upd_meta = {
+                    **thread.overlay_meta,
+                    "manual_reopened": True,
+                    "reopened_from_zone": thread.ui_zone.value,
+                    "reopen_reason": reopen_why or "MANUAL_THIS_NEEDED_ME",
+                    "needs_owner": "YES",
+                    "triage_tier": "TIER_1_NEEDS_YOU",
+                    "draft_eligible": draft_ok,
+                }
+                for k_drop in ("manual_resolved", "cleared_by_owner", "snooze_preset", "snoozed_until_utc", "series_superseded_by"):
+                    upd_meta.pop(k_drop, None)
+                updated = thr_repo.upsert_thread(
+                    external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                    channel=thread.channel,
+                    dek_scope=thread.dek_scope,
+                    ui_zone=UiZone.ACTION_QUEUE,
+                    workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+                    recipient_action=RecipientAction.DECIDE_APPROVE,
+                    urgency_tier=UrgencyTier.HIGH,
+                    subject=thread.subject,
+                    project_id=thread.project_id,
+                    situation_id=thread.situation_id,
+                    managerial_mode=thread.managerial_mode,
+                    ball_in_court=BallInCourt.USER,
+                    pre_t0_bucket=thread.pre_t0_bucket,
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    allow_one_tap_approve=False,
+                    sla_due_utc=thread.sla_due_utc,
+                    resurface_at_utc=None,
+                    desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                    card_summary=thread.card_summary,
+                    precomputed_diff=thread.precomputed_diff,
+                    cnt_rev_rows=thread.cnt_rev_rows,
+                    loss_aversion_banner=thread.loss_aversion_banner,
+                    overlay_meta=upd_meta,
+                    thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.THIS_NEEDED_ME,
+                    surface=surface,
+                    time_to_action_ms=time_to_action_ms,
+                )
+                return {
+                    "status": "REOPENED",
+                    "thread_id": updated.thread_id,
+                    "ui_zone": updated.ui_zone.value,
+                    "workflow_state": updated.workflow_state.value,
+                    "reopen_reason": upd_meta["reopen_reason"],
+                }
+
+            if action == OwnerActionKind.SNOOZE:
+                assert snooze_preset is not None
+                resurface_utc = compute_snooze_resurface_utc(
+                    now_utc,
+                    snooze_preset,
+                    utc_offset_minutes=utc_offset_minutes,
+                )
+                upd_meta = {
+                    **thread.overlay_meta,
+                    "snooze_preset": snooze_preset.value,
+                    "snoozed_until_utc": format_utc_iso(resurface_utc),
+                    "manual_resolved": True,
+                    "needs_owner": "NO",
+                    "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                }
+                updated = thr_repo.upsert_thread(
+                    external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                    channel=thread.channel,
+                    dek_scope=thread.dek_scope,
+                    ui_zone=UiZone.BRIEFING_WAITING,
+                    workflow_state=ThreadWorkflowState.RESOLVED,
+                    recipient_action=(
+                        thread.recipient_action
+                        if thread.overlay_meta.get("draft_eligible")
+                        else RecipientAction.READ_KEEP_REF
+                    ),
+                    urgency_tier=thread.urgency_tier,
+                    subject=thread.subject,
+                    project_id=thread.project_id,
+                    situation_id=thread.situation_id,
+                    managerial_mode=thread.managerial_mode,
+                    ball_in_court=BallInCourt.NONE,
+                    pre_t0_bucket=thread.pre_t0_bucket,
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    allow_one_tap_approve=False,
+                    sla_due_utc=thread.sla_due_utc,
+                    resurface_at_utc=resurface_utc,
+                    desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                    card_summary=thread.card_summary,
+                    precomputed_diff=thread.precomputed_diff,
+                    cnt_rev_rows=thread.cnt_rev_rows,
+                    loss_aversion_banner=thread.loss_aversion_banner,
+                    overlay_meta=upd_meta,
+                    thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.SNOOZE,
+                    surface=surface,
+                    snooze_preset=snooze_preset,
+                    time_to_action_ms=time_to_action_ms,
+                )
+                session.flush()
+                next_url_snz, rem_snz = self._resolve_next_unhandled_deck_url(
+                    session,
+                    thr_repo,
+                    tenant_id=claims.tenant_id,
+                    user_id=claims.user_id,
+                    exclude_thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
+                return {
+                    "status": "SNOOZED",
+                    "thread_id": updated.thread_id,
+                    "ui_zone": updated.ui_zone.value,
+                    "workflow_state": updated.workflow_state.value,
+                    "snooze_preset": snooze_preset.value,
+                    "resurface_at_utc": format_utc_iso(resurface_utc),
+                    "next_card_url": next_url_snz,
+                    "remaining_deck_count": rem_snz,
+                }
+
+            if action == OwnerActionKind.NOT_NEEDED:
+                cur_sev = int(thread.overlay_meta.get("series_severity") or 0)
+                cur_sk = str(thread.overlay_meta.get("series_key") or "").strip()
+                draft_repo.invalidate_if_external_sent(thread.thread_id, now_utc=now_utc)
+                upd_meta = {
+                    **thread.overlay_meta,
+                    "cleared_by_owner": True,
+                    "cleared_at_severity": cur_sev,
+                    "manual_resolved": True,
+                    "needs_owner": "NO",
+                    "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                    "triage_reason": "OWNER_NOT_NEEDED_HANDLED",
+                    "draft_eligible": False,
+                }
+                for k_drop in ("snooze_preset", "snoozed_until_utc"):
+                    upd_meta.pop(k_drop, None)
+                updated = thr_repo.upsert_thread(
+                    external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                    channel=thread.channel,
+                    dek_scope=thread.dek_scope,
+                    ui_zone=UiZone.BRIEFING_WAITING,
+                    workflow_state=ThreadWorkflowState.RESOLVED,
+                    recipient_action=RecipientAction.READ_KEEP_REF,
+                    urgency_tier=UrgencyTier.LOW,
+                    subject=thread.subject,
+                    project_id=thread.project_id,
+                    situation_id=thread.situation_id,
+                    managerial_mode=thread.managerial_mode,
+                    ball_in_court=BallInCourt.NONE,
+                    pre_t0_bucket=thread.pre_t0_bucket,
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    allow_one_tap_approve=False,
+                    sla_due_utc=thread.sla_due_utc,
+                    resurface_at_utc=None,
+                    desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                    card_summary=thread.card_summary,
+                    precomputed_diff=thread.precomputed_diff,
+                    cnt_rev_rows=thread.cnt_rev_rows,
+                    loss_aversion_banner=thread.loss_aversion_banner,
+                    overlay_meta=upd_meta,
+                    thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
+                folded_cnt = 0
+                if cur_sk:
+                    for sib in thr_repo.list_threads_by_zone(UiZone.ACTION_QUEUE):
+                        if sib.thread_id == thread.thread_id:
+                            continue
+                        if str(sib.overlay_meta.get("series_key") or "").strip() != cur_sk:
+                            continue
+                        if int(sib.overlay_meta.get("series_severity") or 0) > cur_sev:
+                            continue
+                        draft_repo.invalidate_if_external_sent(sib.thread_id, now_utc=now_utc)
+                        thr_repo.upsert_thread(
+                            external_thread_id=sib.external_thread_id or f"ext:{sib.thread_id}",
+                            channel=sib.channel,
+                            dek_scope=sib.dek_scope,
+                            ui_zone=UiZone.BRIEFING_WAITING,
+                            workflow_state=ThreadWorkflowState.RESOLVED,
+                            recipient_action=RecipientAction.READ_KEEP_REF,
+                            urgency_tier=UrgencyTier.LOW,
+                            subject=sib.subject,
+                            project_id=sib.project_id,
+                            situation_id=sib.situation_id,
+                            managerial_mode=sib.managerial_mode,
+                            ball_in_court=BallInCourt.NONE,
+                            pre_t0_bucket=sib.pre_t0_bucket,
+                            is_bcc_recipient=sib.is_bcc_recipient,
+                            allow_one_tap_approve=False,
+                            sla_due_utc=sib.sla_due_utc,
+                            resurface_at_utc=None,
+                            desktop_staged_slot_utc=sib.desktop_staged_slot_utc,
+                            card_summary=sib.card_summary,
+                            precomputed_diff=sib.precomputed_diff,
+                            cnt_rev_rows=sib.cnt_rev_rows,
+                            loss_aversion_banner=sib.loss_aversion_banner,
+                            overlay_meta={
+                                **sib.overlay_meta,
+                                "series_superseded_by": thread.thread_id,
+                                "cleared_by_owner": True,
+                                "draft_eligible": False,
+                                "needs_owner": "NO",
+                                "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                                "triage_reason": "SERIES_SUPERSEDED",
+                            },
+                            thread_id=sib.thread_id,
+                            now_utc=now_utc,
+                        )
+                        folded_cnt += 1
+                self._record_owner_action_in_session(
+                    session,
+                    keys,
+                    thread=thread,
+                    overlay=overlay,
+                    action_kind=OwnerActionKind.NOT_NEEDED,
+                    surface=surface,
+                    time_to_action_ms=time_to_action_ms,
+                )
+                session.flush()
+                next_url_nn, rem_nn = self._resolve_next_unhandled_deck_url(
+                    session,
+                    thr_repo,
+                    tenant_id=claims.tenant_id,
+                    user_id=claims.user_id,
+                    exclude_thread_id=thread.thread_id,
+                    now_utc=now_utc,
+                )
+                return {
+                    "status": "NOT_NEEDED",
+                    "thread_id": updated.thread_id,
+                    "ui_zone": updated.ui_zone.value,
+                    "workflow_state": updated.workflow_state.value,
+                    "folded_count": folded_cnt,
+                    "next_card_url": next_url_nn,
+                    "remaining_deck_count": rem_nn,
+                }
+
+            # Default: DONE / MANUAL_RESOLVE
             fsm_res = advance_thread_workflow_state(
                 thread.workflow_state,
                 ThreadFsmSignal(trigger="MANUAL_RESOLVE", channel=thread.channel),
             )
             draft_repo.invalidate_if_external_sent(thread.thread_id, now_utc=now_utc)
+            done_meta = {
+                **thread.overlay_meta,
+                "manual_resolved": True,
+                "done_at_severity": int(thread.overlay_meta.get("series_severity") or 0),
+                "needs_owner": "NO",
+                "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+            }
+            done_meta.pop("snooze_preset", None)
+            done_meta.pop("snoozed_until_utc", None)
+            done_action = (
+                thread.recipient_action
+                if thread.overlay_meta.get("draft_eligible")
+                else RecipientAction.READ_KEEP_REF
+            )
             updated = thr_repo.upsert_thread(
                 external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
                 channel=thread.channel,
                 dek_scope=thread.dek_scope,
                 ui_zone=fsm_res.ui_zone,
                 workflow_state=fsm_res.next_state,
-                recipient_action=thread.recipient_action,
+                recipient_action=done_action,
                 urgency_tier=thread.urgency_tier,
                 subject=thread.subject,
                 project_id=thread.project_id,
@@ -4260,13 +4894,13 @@ class MobileCardSurfaceService:
                 is_bcc_recipient=thread.is_bcc_recipient,
                 allow_one_tap_approve=False,
                 sla_due_utc=thread.sla_due_utc,
-                resurface_at_utc=thread.resurface_at_utc,
+                resurface_at_utc=None,
                 desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
                 card_summary=thread.card_summary,
                 precomputed_diff=thread.precomputed_diff,
                 cnt_rev_rows=thread.cnt_rev_rows,
                 loss_aversion_banner=thread.loss_aversion_banner,
-                overlay_meta={**thread.overlay_meta, "manual_resolved": True},
+                overlay_meta=done_meta,
                 thread_id=thread.thread_id,
                 now_utc=now_utc,
             )
@@ -4287,6 +4921,15 @@ class MobileCardSurfaceService:
                         cmt_repo.upsert_commitment(
                             cmt.model_copy(update={"status": CommitmentStatus.FULFILLED})
                         )
+            self._record_owner_action_in_session(
+                session,
+                keys,
+                thread=thread,
+                overlay=overlay,
+                action_kind=action,
+                surface=surface,
+                time_to_action_ms=time_to_action_ms,
+            )
             session.flush()
             next_url_res, rem_res = self._resolve_next_unhandled_deck_url(
                 session,
@@ -4296,71 +4939,30 @@ class MobileCardSurfaceService:
                 exclude_thread_id=thread.thread_id,
                 now_utc=now_utc,
             )
-        return {
-            "status": "RESOLVED",
-            "thread_id": updated.thread_id,
-            "ui_zone": updated.ui_zone.value,
-            "workflow_state": updated.workflow_state.value,
-            "next_card_url": next_url_res,
-            "remaining_deck_count": rem_res,
-        }
+            return {
+                "status": "RESOLVED",
+                "thread_id": updated.thread_id,
+                "ui_zone": updated.ui_zone.value,
+                "workflow_state": updated.workflow_state.value,
+                "next_card_url": next_url_res,
+                "remaining_deck_count": rem_res,
+            }
+
+    async def resolve_mobile_thread(self, claims: VerifiedCardTokenClaims) -> dict[str, Any]:
+        """Transition thread to `RESOLVED` (`MANUAL_RESOLVE`) & fulfill open commitments."""
+        return await self.perform_card_action(
+            claims,
+            action=OwnerActionKind.DONE,
+            surface="mobile",
+        )
 
     async def reopen_mobile_thread(self, claims: VerifiedCardTokenClaims) -> dict[str, Any]:
         """Promote a swept or digest thread to Tier 1 `ACTION_QUEUE` ('This needed me')."""
-        now_utc = self._clock.now_utc()
-        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
-        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
-            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
-            thread = thr_repo.get_thread_by_id(claims.thread_id)
-            if thread is None:
-                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
-            _, reopen_why = evaluate_monotonic_reopen_promotion(
-                current_ui_zone=thread.ui_zone,
-                manual_this_needed_me=True,
-            )
-            upd_meta = {
-                **thread.overlay_meta,
-                "manual_reopened": True,
-                "reopened_from_zone": thread.ui_zone.value,
-                "reopen_reason": reopen_why or "MANUAL_THIS_NEEDED_ME",
-                "triage_tier": "TIER_1_NEEDS_YOU",
-            }
-            upd_meta.pop("manual_resolved", None)
-            upd_meta.pop("series_superseded_by", None)
-            updated = thr_repo.upsert_thread(
-                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
-                channel=thread.channel,
-                dek_scope=thread.dek_scope,
-                ui_zone=UiZone.ACTION_QUEUE,
-                workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
-                recipient_action=RecipientAction.DECIDE_APPROVE,
-                urgency_tier=UrgencyTier.HIGH,
-                subject=thread.subject,
-                project_id=thread.project_id,
-                situation_id=thread.situation_id,
-                managerial_mode=thread.managerial_mode,
-                ball_in_court=BallInCourt.USER,
-                pre_t0_bucket=thread.pre_t0_bucket,
-                is_bcc_recipient=thread.is_bcc_recipient,
-                allow_one_tap_approve=False,
-                sla_due_utc=thread.sla_due_utc,
-                resurface_at_utc=thread.resurface_at_utc,
-                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
-                card_summary=thread.card_summary,
-                precomputed_diff=thread.precomputed_diff,
-                cnt_rev_rows=thread.cnt_rev_rows,
-                loss_aversion_banner=thread.loss_aversion_banner,
-                overlay_meta=upd_meta,
-                thread_id=thread.thread_id,
-                now_utc=now_utc,
-            )
-        return {
-            "status": "REOPENED",
-            "thread_id": updated.thread_id,
-            "ui_zone": updated.ui_zone.value,
-            "workflow_state": updated.workflow_state.value,
-            "reopen_reason": upd_meta["reopen_reason"],
-        }
+        return await self.perform_card_action(
+            claims,
+            action=OwnerActionKind.THIS_NEEDED_ME,
+            surface="mobile",
+        )
 
     async def get_mobile_attachment_preview(
         self,
@@ -4516,6 +5118,15 @@ def create_mobile_card_router(
                 skip_blocking_synthesis=browser_html_open,
                 include_deck_context=not wants_json,
             )
+            nav_action = (request.query_params.get("nav") or "").strip().lower()
+            from_tid = (request.query_params.get("from_tid") or "").strip()
+            if nav_action == "skip" and from_tid:
+                await svc.record_navigation_event(
+                    claims,
+                    action_kind=OwnerActionKind.SKIPPED,
+                    surface="mobile",
+                    thread_id_override=from_tid,
+                )
         except MailOrganizerError as exc:
             if browser_html_open and (exc.http_status or 403) == 403:
                 return templates.TemplateResponse(
@@ -4981,19 +5592,93 @@ def create_mobile_card_router(
             )
 
     @router.post("/mail/triage/{card_token}/resolve")
+    @router.post("/mail/triage/{card_token}/done")
     async def post_resolve_mobile_thread(card_token: str, request: Request) -> Response:
         try:
             claims = svc.verify_token(card_token)
             payload = await _parse_json_or_form_body(request)
             _enforce_csrf_if_cookie_present(request, payload)
-            result = await svc.resolve_mobile_thread(claims)
+            result = await svc.perform_card_action(
+                claims,
+                action=OwnerActionKind.DONE,
+                surface="mobile",
+            )
             if _prefers_browser_html_redirect(request):
-                nxt = str(payload.get("next_card_url") or "").strip() or None
+                nxt = str(payload.get("next_card_url") or result.get("next_card_url") or "").strip() or None
                 return _card_prg_redirect(
                     card_token,
                     flash="THREAD_RESOLVED",
                     target_url=nxt,
                 )
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/snooze")
+    async def post_snooze_mobile_thread(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            raw_preset = str(payload.get("preset") or payload.get("snooze_preset") or SnoozePreset.TOMORROW_0900.value).strip().upper()
+            preset = SnoozePreset(raw_preset)
+            result = await svc.perform_card_action(
+                claims,
+                action=OwnerActionKind.SNOOZE,
+                snooze_preset=preset,
+                surface="mobile",
+            )
+            if _prefers_browser_html_redirect(request):
+                nxt = str(payload.get("next_card_url") or result.get("next_card_url") or "").strip() or None
+                return _card_prg_redirect(
+                    card_token,
+                    flash="THREAD_SNOOZED",
+                    target_url=nxt,
+                )
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"error_code": "VALIDATION_ERROR", "http_status": 422, "message": str(exc)},
+            )
+
+    @router.post("/mail/triage/{card_token}/not-needed")
+    async def post_not_needed_mobile_thread(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result = await svc.perform_card_action(
+                claims,
+                action=OwnerActionKind.NOT_NEEDED,
+                surface="mobile",
+            )
+            if _prefers_browser_html_redirect(request):
+                nxt = str(payload.get("next_card_url") or result.get("next_card_url") or "").strip() or None
+                return _card_prg_redirect(
+                    card_token,
+                    flash="THREAD_CLEARED_HANDLED",
+                    target_url=nxt,
+                )
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/open-source")
+    async def post_open_source_mobile_thread(card_token: str, request: Request) -> Response:
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result = await svc.perform_card_action(
+                claims,
+                action=OwnerActionKind.OPEN_SOURCE,
+                surface="mobile",
+            )
+            if _prefers_browser_html_redirect(request):
+                return RedirectResponse(url=str(result["source_url"]), status_code=303)
             return JSONResponse(status_code=200, content=result)
         except MailOrganizerError as exc:
             return _error_or_redirect_response(request, card_token, exc)

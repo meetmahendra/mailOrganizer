@@ -263,7 +263,7 @@ def test_user_vault_tables_exact_26_pragmas_checks_and_fk(tmp_path: Path) -> Non
         assert runner.verify_vault_tables(engine) is True
 
         tables = inspect_vault_tables(engine)
-        assert len(tables) == 26
+        assert len(tables) == 27
         assert tables == EXPECTED_USER_VAULT_TABLES
         assert RAM_FTS5_TABLE_NAME not in tables
 

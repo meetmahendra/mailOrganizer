@@ -9,18 +9,21 @@ Shared identically by bootstrap (`cold_start_profiler`) and polling/webhook (`as
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import re
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from mail_organizer_v1.contracts import (
     BallInCourt,
+    CardKind,
     ChannelKind,
     ColdSubkind,
     RecipientAction,
     RelationshipTier,
+    SnoozePreset,
     ThreadWorkflowState,
     UiZone,
     UrgencyTier,
@@ -601,10 +604,252 @@ def evaluate_monotonic_reopen_promotion(
     return (True, "+".join(triggers))
 
 
+_ALLOWLISTED_SOURCE_CONSOLE_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "console.cloud.google.com",
+        "myaccount.google.com",
+        "payments.google.com",
+        "admin.google.com",
+        "play.google.com",
+        "developers.facebook.com",
+        "business.facebook.com",
+        "bimacentral.camsrepository.com",
+    }
+)
+_SOURCE_HOST_LABELS: Final[dict[str, str]] = {
+    "console.cloud.google.com": "Open Google Cloud",
+    "myaccount.google.com": "Open Google Account",
+    "payments.google.com": "Open Google Payments",
+    "admin.google.com": "Open Google Admin",
+    "play.google.com": "Open Google Play",
+    "developers.facebook.com": "Open Meta Developers",
+    "business.facebook.com": "Open Meta Business",
+    "bimacentral.camsrepository.com": "Open Bima Central",
+}
+_URL_CANDIDATE_RE = re.compile(r"https://[^\s<>\"'\]\)]+", re.IGNORECASE)
+_HOST_EXTRACT_RE = re.compile(r"^https://([a-z0-9.-]+)(?::\d+)?(?:/|$)", re.IGNORECASE)
+
+
+def classify_card_kind(
+    *,
+    ui_zone: UiZone,
+    draft_eligible: bool,
+    sender_is_automated: bool = False,
+    series_key: str | None = None,
+    risk_flags: Sequence[str] = (),
+) -> CardKind:
+    """Classify a thread into `REPLY`, `ALERT`, or `INFO` for type-aware UI surfaces (`PROC-U06`)."""
+    if ui_zone in {UiZone.BRIEFING_WAITING, UiZone.AUTO_SWEPT, UiZone.COLD_SCREENER}:
+        return CardKind.INFO
+    if draft_eligible and not sender_is_automated:
+        return CardKind.REPLY
+    if sender_is_automated or series_key or "critical_state_change" in risk_flags or not draft_eligible:
+        return CardKind.ALERT
+    return CardKind.REPLY
+
+
+def series_group_key_for_thread(
+    *,
+    thread_id: str,
+    subject: str,
+    sender_handle: str,
+    overlay_meta: Mapping[str, Any],
+) -> str:
+    """Return canonical grouping key (`series_key`, `triage_fingerprint`, or normalized subject+sender)."""
+    sk = str(overlay_meta.get("series_key") or "").strip()
+    if sk:
+        return sk
+    fp = str(overlay_meta.get("triage_fingerprint") or "").strip()
+    if fp:
+        return f"fp:{fp}"
+    subj_norm = _RE_WHITESPACE.sub(" ", _RE_SUBJECT_PREFIX.sub("", subject or "").strip().lower())
+    dom = _canon_email(sender_handle).rsplit("@", 1)[-1]
+    if subj_norm:
+        return f"subj:{dom}:{subj_norm[:80]}"
+    return f"thr:{thread_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadSeriesGroup:
+    """Grouped lead + similar member threads sorted newest-first (`PROC-U07`)."""
+
+    group_key: str
+    lead: Any
+    members: tuple[Any, ...]
+    member_count: int
+
+
+def group_similar_threads(threads: Sequence[Any]) -> tuple[ThreadSeriesGroup, ...]:
+    """Group threads sharing `series_key` or normalized subject/sender, keeping non-superseded lead first."""
+    buckets: dict[str, list[Any]] = {}
+    for thr in threads:
+        ov = getattr(thr, "overlay_meta", {}) or {}
+        gk = series_group_key_for_thread(
+            thread_id=str(getattr(thr, "thread_id", "")),
+            subject=str(getattr(thr, "subject", "") or ""),
+            sender_handle=str(ov.get("sender_handle") or ""),
+            overlay_meta=ov,
+        )
+        buckets.setdefault(gk, []).append(thr)
+
+    groups: list[ThreadSeriesGroup] = []
+    for gk, items in buckets.items():
+        items_sorted = sorted(
+            items,
+            key=lambda x: (
+                0 if not (getattr(x, "overlay_meta", {}) or {}).get("series_superseded_by") else 1,
+                -float(
+                    getattr(x, "updated_at_utc").timestamp()
+                    if isinstance(getattr(x, "updated_at_utc", None), datetime)
+                    else 0.0
+                ),
+            ),
+        )
+        lead = items_sorted[0]
+        # Display order inside "Similar emails": newest first
+        members_newest = tuple(
+            sorted(
+                items_sorted,
+                key=lambda x: (
+                    getattr(x, "updated_at_utc").timestamp()
+                    if isinstance(getattr(x, "updated_at_utc", None), datetime)
+                    else 0.0
+                ),
+                reverse=True,
+            )
+        )
+        declared = int((getattr(lead, "overlay_meta", {}) or {}).get("series_member_count") or 0)
+        groups.append(
+            ThreadSeriesGroup(
+                group_key=gk,
+                lead=lead,
+                members=members_newest,
+                member_count=max(len(members_newest), declared),
+            )
+        )
+
+    groups.sort(
+        key=lambda g: (
+            getattr(g.lead, "updated_at_utc").timestamp()
+            if isinstance(getattr(g.lead, "updated_at_utc", None), datetime)
+            else 0.0
+        ),
+        reverse=True,
+    )
+    return tuple(groups)
+
+
+def compute_snooze_resurface_utc(
+    now_utc: datetime,
+    preset: SnoozePreset,
+    *,
+    utc_offset_minutes: int = 330,
+) -> datetime:
+    """Compute next UTC resurface timestamp for a validated `SnoozePreset` (`ClockPort`-safe)."""
+    tz = timezone(timedelta(minutes=utc_offset_minutes))
+    local_now = now_utc.astimezone(tz)
+    if preset == SnoozePreset.TODAY_1800:
+        cand = local_now.replace(hour=18, minute=0, second=0, microsecond=0)
+        if cand <= local_now:
+            cand = cand + timedelta(days=1)
+        return cand.astimezone(timezone.utc)
+    if preset == SnoozePreset.TOMORROW_0900:
+        cand = (local_now + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+        return cand.astimezone(timezone.utc)
+    # SnoozePreset.NEXT_MONDAY_0900
+    days_ahead = (7 - local_now.weekday()) % 7
+    if days_ahead == 0:
+        days_ahead = 7
+    cand = (local_now + timedelta(days=days_ahead)).replace(hour=9, minute=0, second=0, microsecond=0)
+    return cand.astimezone(timezone.utc)
+
+
+def _is_host_allowed_for_sender(host_low: str, sender_dom: str) -> bool:
+    if not host_low or "@" in host_low:
+        return False
+    if host_low in _ALLOWLISTED_SOURCE_CONSOLE_HOSTS:
+        return True
+    if not sender_dom or "." not in sender_dom:
+        return False
+    base_parts = sender_dom.split(".")
+    reg_dom = ".".join(base_parts[-2:]) if len(base_parts) >= 2 else sender_dom
+    if host_low == sender_dom or host_low.endswith(f".{reg_dom}") or host_low == reg_dom:
+        # Exclude unsubscribe / tracking / redirector subdomains
+        if any(bad in host_low for bad in ("unsubscribe", "track.", "click.", "links.")):
+            return False
+        return True
+    return False
+
+
+def extract_safe_source_url(
+    body_text: str,
+    *,
+    sender_handle: str = "",
+    external_thread_id: str | None = None,
+) -> tuple[str, str]:
+    """Extract an allowlisted `https://` action URL or fall back cleanly to Gmail thread link."""
+    sender_c = _canon_email(sender_handle)
+    sender_dom = sender_c.rsplit("@", 1)[1] if "@" in sender_c else ""
+    fallback_tid = (external_thread_id or "").strip()
+    gmail_fallback = (
+        f"https://mail.google.com/mail/u/0/#all/{fallback_tid}"
+        if fallback_tid and not fallback_tid.startswith(("thr:", "ext:"))
+        else "https://mail.google.com/mail/u/0/#inbox"
+    )
+    fallback_label = "Open Gmail thread"
+
+    candidates = _URL_CANDIDATE_RE.findall(body_text or "")
+    for raw_url in candidates:
+        cleaned = raw_url.rstrip(".,;:!?)")
+        if "@" in cleaned.split("/", 3)[2] if len(cleaned.split("/")) > 2 else False:
+            continue
+        m = _HOST_EXTRACT_RE.match(cleaned)
+        if m is None:
+            continue
+        host_low = m.group(1).lower()
+        low_url = cleaned.lower()
+        if any(skip in low_url for skip in ("unsubscribe", "optout", "privacy-policy", "terms-of-service")):
+            continue
+        if _is_host_allowed_for_sender(host_low, sender_dom):
+            label = _SOURCE_HOST_LABELS.get(host_low) or f"Open {host_low}"
+            return (cleaned, label)
+    return (gmail_fallback, fallback_label)
+
+
+def extract_alert_timeline_steps(subjects: Sequence[str]) -> tuple[str, ...]:
+    """Build compact monotonic progress chips (e.g. `50% -> 80% -> 100% paused`) for an alert series."""
+    steps: list[tuple[int, str]] = []
+    seen_labels: set[str] = set()
+    for subj in subjects:
+        low = (subj or "").lower()
+        m = _RE_SPEND_CAP_PCT.search(subj or "")
+        if "service paused" in low or ("100%" in low and "spend cap" in low):
+            lbl = "100% paused"
+            sev = 100
+        elif m is not None:
+            pct = int(m.group(1))
+            lbl = f"{pct}% spend cap"
+            sev = pct
+        elif "action required" in low:
+            lbl = "Action required"
+            sev = 90
+        elif "verification is complete" in low:
+            lbl = "Verified"
+            sev = 30
+        else:
+            continue
+        if lbl not in seen_labels:
+            seen_labels.add(lbl)
+            steps.append((sev, lbl))
+    steps.sort(key=lambda item: item[0])
+    return tuple(lbl for _, lbl in steps)
+
+
 __all__ = [
     "NeedsOwnerVerdict",
     "TriageTierLabel",
     "TriagePolicyDecision",
+    "ThreadSeriesGroup",
     "extract_triage_risk_flags",
     "compute_triage_fingerprint",
     "extract_alert_series_info",
@@ -612,4 +857,10 @@ __all__ = [
     "enforce_zone_action_state_invariants",
     "evaluate_triage_policy",
     "evaluate_monotonic_reopen_promotion",
+    "classify_card_kind",
+    "series_group_key_for_thread",
+    "group_similar_threads",
+    "compute_snooze_resurface_utc",
+    "extract_safe_source_url",
+    "extract_alert_timeline_steps",
 ]

@@ -205,7 +205,7 @@ async def test_orchestrator_end_to_end_vault_and_plane_b1_zero_plaintext_on_disk
         ],
     )
 
-    # Verify exact 26 vault tables and 6 Plane B1 tables exist
+    # Verify exact 27 vault tables and 6 Plane B1 tables exist
     vault_path = container.vault_pool.resolve_vault_path(tenant_id, user_id)
     conn_v = sqlite3.connect(str(vault_path))
     try:
@@ -218,7 +218,7 @@ async def test_orchestrator_end_to_end_vault_and_plane_b1_zero_plaintext_on_disk
     finally:
         conn_v.close()
     assert v_tables == set(EXPECTED_USER_VAULT_TABLES)
-    assert len(v_tables) == 26
+    assert len(v_tables) == 27
 
     b1_path = tmp_path / "plane_b1_shared.db"
     conn_b1 = sqlite3.connect(str(b1_path))
