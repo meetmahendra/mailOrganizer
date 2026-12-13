@@ -375,6 +375,18 @@ class MailProviderPort(Protocol):
 
 
 @runtime_checkable
+class FullThreadHydrationPort(Protocol):
+    """Optional uncapped Gmail whole-thread hydration capability (`STEP_03A v1.3` / `PROC-C13`)."""
+
+    async def fetch_full_thread_envelopes(
+        self,
+        tenant_id: str,
+        user_id: int,
+        external_thread_id: str,
+    ) -> list[RawIngressEnvelope]: ...
+
+
+@runtime_checkable
 class CalendarProviderPort(Protocol):
     """Calendar availability & consent-notice adapter port (`SHARED_03` § 3)."""
 
@@ -608,6 +620,7 @@ __all__ = [
     "TenantOrgAndKnowledgePort",
     "ExternalOAuthAndWebhookPort",
     "MailProviderPort",
+    "FullThreadHydrationPort",
     "GmailProviderPort",
     "CalendarProviderPort",
     "WhatsAppChannelPort",

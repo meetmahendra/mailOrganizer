@@ -2,6 +2,12 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.9 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.5.0 → **1.6.0** | Updates pass matrix to SHARED_01 v1.4, STEP_03A v1.3, STEP_04C v1.5, STEP_05A v1.5, STEP_05B v1.3 |
+| v2.0.9 | `SHARED_01_..._ERROR_CODES` | 1.3.0 → **1.4.0** | Syncs `CardKind`, `SnoozePreset`, `LearningMode`, `OwnerActionKind` (`RELOOK_TRIAGE`) |
+| v2.0.9 | `STEP_03A_..._ADAPTERS` | 1.2.1 → **1.3.0** | Uncapped `fetch_full_thread_envelopes` while keeping 500-msg seed list cap |
+| v2.0.9 | `STEP_04C_..._ALGORITHMS` | 1.4.0 → **1.5.0** | `PROC-C13` DSN bounce shielding, 3-layer progressive digest & `relook_and_sync_thread` |
+| v2.0.9 | `STEP_05A_..._UI_ALGORITHMS` | 1.4.0 → **1.5.0** | `PROC-U09` Mobile 3-layer progressive disclosure & in-deck-only `↻ Relook` |
+| v2.0.9 | `STEP_05B_..._UI_ALGORITHMS` | 1.2.1 → **1.3.0** | `PROC-U10` Desktop 4-Pane ↔ Mobile ResQ congruence |
 | v2.0.8 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.4.0 → **1.5.0** | Points to STEP_04C v1.4 / STEP_05A v1.4 |
 | v2.0.8 | `STEP_04C_..._ALGORITHMS` | 1.3.0 → **1.4.0** | `PROC-C12` outbound recipient retention |
 | v2.0.8 | `STEP_05A_..._UI_ALGORITHMS` | 1.3.0 → **1.4.0** | `PROC-U08` desktop badge + close-after-brief |

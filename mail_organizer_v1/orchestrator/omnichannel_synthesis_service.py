@@ -46,17 +46,26 @@ from mail_organizer_v1.contracts.envelopes import (
     RawIngressEnvelope,
     SemanticAtomDto,
     canonicalize_slot_family_within_situation,
+    extract_rfc_reply_headers,
     extract_topic_slot_facets,
     format_trusted_atoms_xml,
     has_explicit_parameter_token,
     slot_matches_facets,
 )
 from mail_organizer_v1.contracts.ports import (
+    FullThreadHydrationPort,
+    MailProviderPort,
     SovereignVaultPort,
     TriEngineInferencePort,
     VaultCipherPort,
 )
 from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys, is_public_webmail_domain
+from mail_organizer_v1.domain.triage_decision_policy import (
+    extract_bounced_recipient_handles,
+    is_delivery_bounce_notice,
+)
+from mail_organizer_v1.normalizers.claim_fingerprint import compute_root_claim_hash
+from mail_organizer_v1.normalizers.quote_stripper import strip_quotes_and_boilerplate
 from mail_organizer_v1.domain.semantic_atom_graph import (
     CandidateAtomInput,
     SemanticAtomGraph,
@@ -77,6 +86,7 @@ from mail_organizer_v1.storage.vault_models import (
     InteractionEventModel,
     SemanticAtomModel,
     SituationModel,
+    StagedDraftModel,
     ThreadModel,
 )
 
@@ -118,6 +128,7 @@ class OmnichannelSynthesisService:
         thread_synthesis_locks: dict[tuple[str, int, str], asyncio.Lock],
         auto_synthesized_counts: dict[tuple[str, int], int],
         max_auto_synthesis_threads: int = 5,
+        mail_port: MailProviderPort | None = None,
         clock: ClockPort | None = None,
     ) -> None:
         self._vault_pool = vault_pool
@@ -129,6 +140,7 @@ class OmnichannelSynthesisService:
         self._thread_synthesis_locks = thread_synthesis_locks
         self._auto_synthesized_counts = auto_synthesized_counts
         self._max_auto_synthesis_threads = max(0, int(max_auto_synthesis_threads))
+        self._mail_port = mail_port
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
 
     async def verify_active_threads_with_jev(
@@ -361,13 +373,305 @@ class OmnichannelSynthesisService:
         ) as r_h:
             r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
             t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
+            thr = t_repo.get_thread_by_id(thread_id)
             evs = t_repo.list_thread_events(thread_id)
             if not evs:
                 return False
-            inbound_evs = [e for e in evs if e.direction == EventDirection.INBOUND]
+            subj = thr.subject if thr is not None else ""
+            inbound_evs = [
+                e
+                for e in evs
+                if e.direction == EventDirection.INBOUND
+                and not is_delivery_bounce_notice("", subj, e.raw_body or e.normalized_text)
+            ]
             target_ev_id = (inbound_evs[-1] if inbound_evs else evs[-1]).event_id
 
         return await self.resynthesize_event_from_vault(clean_tid, uid, target_ev_id)
+
+    async def relook_and_sync_thread(
+        self,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        """`PROC-C13`: fetch uncapped provider thread, backfill missing events, clear stale flags & re-triage."""
+        clean_tid = tenant_id.strip()
+        uid = int(user_id)
+        lock_key = (clean_tid, uid, thread_id)
+        lock = self._thread_synthesis_locks.setdefault(lock_key, asyncio.Lock())
+
+        async with lock:
+            eff_ext_tid = ""
+            thr_channel = ChannelKind.EMAIL
+            self_set: frozenset[str] = frozenset()
+
+            async with self._vault_pool.acquire_user_session(clean_tid, uid, write=False) as r_h:
+                r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
+                t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
+                p_repo = VaultProfileAndConsentRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
+                thr = t_repo.get_thread_by_id(thread_id)
+                if thr is None:
+                    raise KeyError(f"Unknown thread_id: {thread_id}")
+                thr_channel = thr.channel
+                ov_ext = str(thr.overlay_meta.get("external_thread_id") or "").strip()
+                eff_ext_tid = thr.external_thread_id or (ov_ext if ov_ext and ov_ext != "None" else "")
+                prof = p_repo.get_user_profile(uid)
+                if prof is not None:
+                    self_set = frozenset(canonicalize_handle(a) for a in prof.self_aliases if a.strip())
+
+            if self._mail_port is not None and not self_set:
+                try:
+                    fetched_aliases = await self._mail_port.fetch_send_as_aliases(clean_tid, uid)
+                    self_set = frozenset(canonicalize_handle(a) for a in fetched_aliases if a.strip())
+                except Exception:
+                    pass
+
+            full_envs: list[RawIngressEnvelope] = []
+            if (
+                thr_channel == ChannelKind.EMAIL
+                and self._mail_port is not None
+                and isinstance(self._mail_port, FullThreadHydrationPort)
+                and eff_ext_tid
+                and not eff_ext_tid.startswith("ext:")
+            ):
+                try:
+                    full_envs = await self._mail_port.fetch_full_thread_envelopes(
+                        clean_tid, uid, eff_ext_tid
+                    )
+                except Exception:
+                    full_envs = []
+
+            full_envs.sort(key=lambda e: e.occurred_at_utc)
+            non_bounce_envs = [
+                e
+                for e in full_envs
+                if not is_delivery_bounce_notice(e.sender_handle, e.subject, e.body_text, e.headers_map)
+            ]
+            latest_live_env: RawIngressEnvelope | None = (
+                non_bounce_envs[-1] if non_bounce_envs else (full_envs[-1] if full_envs else None)
+            )
+            bounced_addrs = tuple(
+                dict.fromkeys(
+                    ba
+                    for b_ev in full_envs
+                    if is_delivery_bounce_notice(b_ev.sender_handle, b_ev.subject, b_ev.body_text, b_ev.headers_map)
+                    for ba in extract_bounced_recipient_handles(b_ev.body_text, b_ev.headers_map)
+                )
+            )
+
+            synced_added = 0
+            latest_already_in_vault = True
+            existing_latest_ev_id: str | None = None
+
+            async with self._vault_pool.acquire_user_session(clean_tid, uid, write=True) as w_h:
+                w_keys: UnlockedVaultKeys = getattr(w_h, "keys")
+                wt_repo = ThreadAndEventRepo(w_h.session, self._cipher, w_keys, clock=self._clock)
+                wc_repo = ContactAndIdentityRepo(w_h.session, self._cipher, w_keys, clock=self._clock)
+                cur_thr = wt_repo.get_thread_by_id(thread_id)
+                if cur_thr is None:
+                    raise KeyError(f"Unknown thread_id: {thread_id}")
+
+                last_inb_mid: str | None = str(cur_thr.overlay_meta.get("last_inbound_rfc_message_id") or "") or None
+                refs_acc: tuple[str, ...] = tuple(
+                    str(x) for x in (cur_thr.overlay_meta.get("rfc_references_ids") or ()) if str(x).strip()
+                )
+                cp_handle = ""
+                cp_name = ""
+                out_to: tuple[str, ...] = ()
+                out_cc: tuple[str, ...] = ()
+
+                for env_item in full_envs:
+                    m_id_h, refs_acc = extract_rfc_reply_headers(
+                        env_item.headers_map,
+                        in_reply_to_msg_id=env_item.in_reply_to_msg_id,
+                        prior_references=refs_acc,
+                    )
+                    is_b = is_delivery_bounce_notice(
+                        env_item.sender_handle, env_item.subject, env_item.body_text, env_item.headers_map
+                    )
+                    s_can = canonicalize_handle(env_item.sender_handle)
+                    is_own = (
+                        env_item.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                        or (bool(s_can) and s_can in self_set)
+                    )
+                    if m_id_h and not is_own and not is_b:
+                        last_inb_mid = m_id_h
+                    elif m_id_h and last_inb_mid is None:
+                        last_inb_mid = m_id_h
+
+                    if not is_b and not is_own and s_can:
+                        cp_handle = s_can
+                        cp_name = env_item.sender_display_name.strip() or s_can
+                    elif is_own:
+                        cand_to = tuple(
+                            dict.fromkeys(
+                                c
+                                for c in (canonicalize_handle(h) for h in env_item.to_handles)
+                                if c and c not in self_set and c not in bounced_addrs
+                            )
+                        )
+                        cand_cc = tuple(
+                            dict.fromkeys(
+                                c
+                                for c in (canonicalize_handle(h) for h in env_item.cc_handles)
+                                if c and c not in self_set and c not in bounced_addrs
+                            )
+                        )
+                        if cand_to:
+                            out_to = cand_to
+                            out_cc = cand_cc
+
+                    if latest_live_env is not None and env_item.external_msg_id == latest_live_env.external_msg_id:
+                        latest_already_in_vault = wt_repo.exists_event_by_external_id(env_item.external_msg_id)
+                        continue
+
+                    if not wt_repo.exists_event_by_external_id(env_item.external_msg_id):
+                        c_id: str | None = None
+                        if s_can and s_can not in self_set and not is_b:
+                            existing_c = wc_repo.get_by_handle(s_can)
+                            if existing_c is None:
+                                existing_c = wc_repo.upsert_contact(
+                                    handle=s_can,
+                                    display_name=env_item.sender_display_name.strip() or s_can,
+                                    relationship_tier=RelationshipTier.CLIENT if out_to else RelationshipTier.UNSCREENED,
+                                )
+                            c_id = existing_c.contact_id if existing_c is not None else None
+                        clean_txt = (
+                            strip_quotes_and_boilerplate(env_item.body_text).authored_body_clean
+                            or env_item.body_text
+                        )
+                        wt_repo.append_event(
+                            thread_id=cur_thr.thread_id,
+                            external_msg_id=env_item.external_msg_id,
+                            root_claim_hash=compute_root_claim_hash(clean_txt, subject=env_item.subject),
+                            direction=EventDirection.OUTBOUND if is_own else EventDirection.INBOUND,
+                            channel=env_item.channel,
+                            dek_scope=cur_thr.dek_scope,
+                            occurred_at_utc=env_item.occurred_at_utc,
+                            raw_body=env_item.body_text,
+                            normalized_text=clean_txt,
+                            project_id=cur_thr.project_id,
+                            situation_id=cur_thr.situation_id,
+                            sender_contact_id=c_id,
+                            spf_dkim_status=env_item.spf_dkim_status,
+                        )
+                        synced_added += 1
+
+                # Reset stale fold/manual markers so fresh triage evaluates cleanly
+                ov_clean = dict(cur_thr.overlay_meta)
+                for stale_k in (
+                    "series_superseded_by",
+                    "manual_resolved",
+                    "cleared_by_owner",
+                    "done_at_severity",
+                    "cleared_at_severity",
+                    "sys2_synthesized_event_id",
+                    "brief_pending",
+                ):
+                    ov_clean.pop(stale_k, None)
+                if cp_handle:
+                    ov_clean["sender_handle"] = cp_handle
+                    ov_clean["sender_display_name"] = cp_name or cp_handle
+                elif out_to and (
+                    not ov_clean.get("sender_handle")
+                    or ov_clean.get("sender_handle") == "counterparty@example.com"
+                ):
+                    ov_clean["sender_handle"] = out_to[0]
+                    ov_clean["sender_display_name"] = out_to[0]
+                if out_to:
+                    ov_clean["to_handles"] = list(out_to)
+                if out_cc:
+                    ov_clean["cc_handles"] = list(out_cc)
+                if bounced_addrs:
+                    ov_clean["bounced_recipients"] = list(bounced_addrs)
+                if last_inb_mid:
+                    ov_clean["last_inbound_rfc_message_id"] = last_inb_mid
+                if refs_acc:
+                    ov_clean["rfc_references_ids"] = list(refs_acc)
+
+                wt_repo.upsert_thread(
+                    external_thread_id=cur_thr.external_thread_id or eff_ext_tid or f"ext:{cur_thr.thread_id}",
+                    channel=cur_thr.channel,
+                    dek_scope=cur_thr.dek_scope,
+                    ui_zone=cur_thr.ui_zone,
+                    workflow_state=cur_thr.workflow_state,
+                    recipient_action=cur_thr.recipient_action,
+                    urgency_tier=cur_thr.urgency_tier,
+                    subject=cur_thr.subject,
+                    project_id=cur_thr.project_id,
+                    situation_id=cur_thr.situation_id,
+                    managerial_mode=cur_thr.managerial_mode,
+                    ball_in_court=cur_thr.ball_in_court,
+                    pre_t0_bucket=cur_thr.pre_t0_bucket,
+                    is_bcc_recipient=cur_thr.is_bcc_recipient,
+                    allow_one_tap_approve=cur_thr.allow_one_tap_approve,
+                    sla_due_utc=cur_thr.sla_due_utc,
+                    resurface_at_utc=None,
+                    desktop_staged_slot_utc=cur_thr.desktop_staged_slot_utc,
+                    card_summary=cur_thr.card_summary,
+                    precomputed_diff=cur_thr.precomputed_diff,
+                    cnt_rev_rows=cur_thr.cnt_rev_rows,
+                    loss_aversion_banner=cur_thr.loss_aversion_banner,
+                    overlay_meta=ov_clean,
+                    thread_id=cur_thr.thread_id,
+                )
+                all_cur_evs = wt_repo.list_thread_events(thread_id)
+                non_b_cur = [
+                    e
+                    for e in all_cur_evs
+                    if not is_delivery_bounce_notice("", cur_thr.subject, e.raw_body or e.normalized_text)
+                ]
+                if non_b_cur:
+                    existing_latest_ev_id = non_b_cur[-1].event_id
+                elif all_cur_evs:
+                    existing_latest_ev_id = all_cur_evs[-1].event_id
+                w_h.session.flush()
+
+            if latest_live_env is not None:
+                if not latest_already_in_vault:
+                    synced_added += 1
+                    await self._envelope_processor(
+                        latest_live_env,
+                        allow_resynthesize_existing=False,
+                    )
+                else:
+                    await self._envelope_processor(
+                        latest_live_env,
+                        allow_resynthesize_existing=True,
+                        existing_event_id=existing_latest_ev_id,
+                    )
+            elif existing_latest_ev_id is not None:
+                await self.resynthesize_event_from_vault(clean_tid, uid, existing_latest_ev_id)
+
+            # Re-persist bounced_recipients if envelope_processor rebuilt overlay_meta
+            async with self._vault_pool.acquire_user_session(clean_tid, uid, write=bool(bounced_addrs)) as f_h:
+                f_keys: UnlockedVaultKeys = getattr(f_h, "keys")
+                ft_repo = ThreadAndEventRepo(f_h.session, self._cipher, f_keys, clock=self._clock)
+                final_thr = ft_repo.get_thread_by_id(thread_id)
+                if final_thr is None:
+                    raise KeyError(f"Unknown thread_id: {thread_id}")
+                if bounced_addrs and not final_thr.overlay_meta.get("bounced_recipients"):
+                    patched = ft_repo.update_thread_overlay_meta(
+                        thread_id,
+                        {"bounced_recipients": list(bounced_addrs)},
+                    )
+                    if patched is not None:
+                        final_thr = patched
+                total_evs = len(ft_repo.list_thread_events(thread_id))
+                staged_d = f_h.session.scalar(
+                    select(StagedDraftModel).where(StagedDraftModel.thread_id == thread_id)
+                )
+
+            return {
+                "thread_id": thread_id,
+                "synced_messages_added": synced_added,
+                "total_events": total_evs,
+                "bounced_recipients": list(bounced_addrs),
+                "ui_zone": final_thr.ui_zone.value,
+                "workflow_state": final_thr.workflow_state.value,
+                "triage_reason": str(final_thr.overlay_meta.get("triage_reason") or ""),
+                "draft_staged": staged_d is not None,
+            }
 
     async def backfill_unsynthesized_internal_corroboration_atoms(
         self,

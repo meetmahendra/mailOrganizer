@@ -90,7 +90,9 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     choose_series_lead,
     enforce_zone_action_state_invariants,
     evaluate_triage_policy,
+    extract_bounced_recipient_handles,
     extract_triage_risk_flags,
+    is_delivery_bounce_notice,
     is_series_terminal_notice,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import (
@@ -489,8 +491,14 @@ def profile_cold_start_corpus(
 
     for ext_tid, t_events in threads_by_ext.items():
         ordered = sorted(t_events, key=lambda e: _ensure_utc(e.occurred_at_utc))
+        non_bounce_ordered = [
+            e
+            for e in ordered
+            if not is_delivery_bounce_notice(e.sender_handle, e.subject, e.body_text, e.headers_map)
+        ]
+        eff_ordered = non_bounce_ordered if non_bounce_ordered else ordered
         counterparty_h = ""
-        for evt in reversed(ordered):
+        for evt in reversed(eff_ordered):
             cand = canonicalize_handle(evt.sender_handle)
             if cand and cand not in self_set:
                 counterparty_h = cand
@@ -506,7 +514,7 @@ def profile_cold_start_corpus(
         c_tier = contact_tiers.get(counterparty_h, RelationshipTier.UNSCREENED)
         engaged = sent_counts.get(counterparty_h, 0) > 0
         bucket = classify_pre_t0_bucket(
-            ordered,
+            eff_ordered,
             self_aliases=self_set,
             counterparty_tier=c_tier,
             owner_ever_engaged_sender=engaged,
@@ -514,7 +522,7 @@ def profile_cold_start_corpus(
         )
         bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
 
-        last_evt = ordered[-1]
+        last_evt = eff_ordered[-1]
         last_clean = strip_quotes_and_boilerplate(last_evt.body_text).authored_body_clean or last_evt.body_text
         last_is_owner_sent = (
             last_evt.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
@@ -798,9 +806,15 @@ async def run_bootstrap_job(
                 continue
             if s.counterparty_tier == RelationshipTier.BULK_SWEEP:
                 continue
-            tail_evts = events_by_ext_tid.get(s.external_thread_id, [])
-            if not tail_evts:
+            tail_evts_raw = events_by_ext_tid.get(s.external_thread_id, [])
+            if not tail_evts_raw:
                 continue
+            tail_non_bounce = [
+                e
+                for e in tail_evts_raw
+                if not is_delivery_bounce_notice(e.sender_handle, e.subject, e.body_text, e.headers_map)
+            ]
+            tail_evts = tail_non_bounce if tail_non_bounce else tail_evts_raw
             # Multi-message unrequited cold threads (>= 2 ignored followups, 0 owner replies) stay swept
             if (
                 s.pre_t0_bucket == PreT0Bucket.INTENTIONALLY_IGNORED_COLD_1_TO_90D
@@ -878,7 +892,13 @@ async def run_bootstrap_job(
     series_terminal_by_ext: dict[str, bool] = {}
     thread_last_dt: dict[str, datetime] = {}
     for s in base_report.thread_summaries:
-        s_evts = events_by_ext_tid.get(s.external_thread_id, [])
+        s_evts_raw = events_by_ext_tid.get(s.external_thread_id, [])
+        s_non_bounce = [
+            e
+            for e in s_evts_raw
+            if not is_delivery_bounce_notice(e.sender_handle, e.subject, e.body_text, e.headers_map)
+        ]
+        s_evts = s_non_bounce if s_non_bounce else s_evts_raw
         last_dt = (
             max(_ensure_utc(ev.occurred_at_utc) for ev in s_evts)
             if s_evts
@@ -1030,28 +1050,40 @@ async def run_bootstrap_job(
             boot_overlay["sender_display_name"] = cp_canon
             boot_overlay["recipient_tier"] = summary.counterparty_tier.value
         if summary.channel == ChannelKind.EMAIL:
-            # `PROC-C05` (v2.0.7): outbound / owner-last threads must retain real recipients (never a placeholder).
+            all_boot_evs = events_by_ext_tid.get(summary.external_thread_id, [])
+            bounced_set = tuple(
+                dict.fromkeys(
+                    ba
+                    for b_ev in all_boot_evs
+                    if is_delivery_bounce_notice(b_ev.sender_handle, b_ev.subject, b_ev.body_text, b_ev.headers_map)
+                    for ba in extract_bounced_recipient_handles(b_ev.body_text, b_ev.headers_map)
+                )
+            )
+            if bounced_set:
+                boot_overlay["bounced_recipients"] = list(bounced_set)
+            # `PROC-C05` (v2.0.7/v2.0.9): outbound / owner-last threads must retain real non-bounced recipients.
             out_evs = sorted(
                 (
                     e
-                    for e in events_by_ext_tid.get(summary.external_thread_id, [])
+                    for e in all_boot_evs
                     if e.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
                 ),
                 key=lambda x: _ensure_utc(x.occurred_at_utc),
             )
             if out_evs:
-                boot_to = tuple(
+                raw_boot_to = tuple(
                     dict.fromkeys(
                         c
                         for c in (canonicalize_handle(h) for h in (out_evs[-1].to_handles or ()))
                         if c and c not in self_aliases_set
                     )
                 )
+                boot_to = tuple(c for c in raw_boot_to if c not in bounced_set) or raw_boot_to
                 boot_cc = tuple(
                     dict.fromkeys(
                         c
                         for c in (canonicalize_handle(h) for h in (getattr(out_evs[-1], "cc_handles", ()) or ()))
-                        if c and c not in self_aliases_set
+                        if c and c not in self_aliases_set and c not in bounced_set
                     )
                 )
                 if boot_to:

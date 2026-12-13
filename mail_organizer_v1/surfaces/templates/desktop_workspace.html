@@ -522,12 +522,32 @@
     <aside class="pane" id="pane-1-zones" aria-label="{{ t('apps.mail_organizer.a11y.pane_zones') }}" data-ui-guard="pane-1-zones">
       <h2>{{ t('apps.mail_organizer.desktop.pane1_heading') }}</h2>
 
+      {% if desktop_resolved_briefs is defined and desktop_resolved_briefs %}
+      <section aria-label="{{ t('apps.mail_organizer.mobile_card.resolved_for_you_heading', count=(desktop_resolved_briefs | length)) }}" data-ui-guard="desktop-resolved-briefs">
+        <h3>{{ t('apps.mail_organizer.mobile_card.resolved_for_you_heading', count=(desktop_resolved_briefs | length)) }}</h3>
+        <ul>
+          {% for drb in desktop_resolved_briefs %}
+          <li class="group-row">
+            <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ drb.thread_id }}" data-thread-link="{{ drb.thread_id }}">
+              {{ drb.resolution_summary }}
+            </a>
+            <span class="muted-note">{{ t('apps.mail_organizer.mobile_card.resolved_for_you_note', members=drb.member_count, date=drb.resolved_short) }}</span>
+            <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ drb.thread_id }}/reopen">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+
       <section aria-label="{{ t('apps.mail_organizer.desktop.zone_action_queue') }}">
         <h3>{{ t('apps.mail_organizer.desktop.zone_action_queue') }}</h3>
         {% if action_queue_groups is defined and action_queue_groups %}
         <ul>
           {% for grp in action_queue_groups %}
-          <li>
+          <li class="group-row">
             <a
               href="{{ admin_app_prefix }}/workspace?zone=ACTION_QUEUE&amp;thread_id={{ grp.thread_id }}"
               data-thread-link="{{ grp.thread_id }}"
@@ -537,6 +557,18 @@
             </a>
             {% if grp.member_count and grp.member_count > 1 %}
             <span class="badge">{{ t('apps.mail_organizer.desktop.similar_count_chip', count=grp.member_count) }}</span>
+            {% endif %}
+            {% if grp.members and (grp.members | length) > 1 %}
+            <details>
+              <summary>{{ t('apps.mail_organizer.desktop.expand_group_members', count=grp.member_count) }}</summary>
+              <ul>
+                {% for gm in grp.members %}
+                <li>
+                  <a href="{{ admin_app_prefix }}/workspace?zone=ACTION_QUEUE&amp;thread_id={{ gm.thread_id }}" data-thread-link="{{ gm.thread_id }}">{{ gm.subject }}</a>
+                </li>
+                {% endfor %}
+              </ul>
+            </details>
             {% endif %}
           </li>
           {% endfor %}
@@ -643,6 +675,18 @@
               {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
             </a>
             {% if grp.brief_pending %}<span class="badge" data-ui-guard="resolved-new-badge">{{ t('apps.mail_organizer.desktop.resolved_new_badge') }}</span>{% endif %}
+            {% if grp.members and (grp.members | length) > 1 %}
+            <details>
+              <summary>{{ t('apps.mail_organizer.desktop.expand_group_members', count=grp.member_count) }}</summary>
+              <ul>
+                {% for gm in grp.members %}
+                <li>
+                  <a href="{{ admin_app_prefix }}/workspace?zone=BRIEFING_WAITING&amp;thread_id={{ gm.thread_id }}" data-thread-link="{{ gm.thread_id }}">{{ gm.subject }}</a>
+                </li>
+                {% endfor %}
+              </ul>
+            </details>
+            {% endif %}
             <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ grp.thread_id }}/reopen">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
@@ -682,6 +726,18 @@
             >
               {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
             </a>
+            {% if grp.members and (grp.members | length) > 1 %}
+            <details>
+              <summary>{{ t('apps.mail_organizer.desktop.expand_group_members', count=grp.member_count) }}</summary>
+              <ul>
+                {% for gm in grp.members %}
+                <li>
+                  <a href="{{ admin_app_prefix }}/workspace?zone=AUTO_SWEPT&amp;thread_id={{ gm.thread_id }}" data-thread-link="{{ gm.thread_id }}">{{ gm.subject }}</a>
+                </li>
+                {% endfor %}
+              </ul>
+            </details>
+            {% endif %}
             <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ grp.thread_id }}/reopen">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
@@ -893,9 +949,63 @@
             <span class="badge">{{ st_lbl }}</span>
           {% endfor %}
         </div>
+        {% elif active_conversation_story_steps is defined and (active_conversation_story_steps | length) > 1 %}
+        <div class="alert-steps" data-ui-guard="desktop-story-so-far">
+          <strong>{{ t('apps.mail_organizer.desktop.story_so_far_heading') }}</strong>
+          {% for c_step in active_conversation_story_steps %}
+            {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
+            <span class="badge">{{ c_step }}</span>
+          {% endfor %}
+        </div>
         {% endif %}
 
-        {% if active_similar_emails %}
+        {% if active_series_milestones is defined and active_series_milestones %}
+        <section aria-label="{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=(active_similar_emails | length)) }}" data-ui-guard="desktop-similar-emails">
+          <h3>{{ t('apps.mail_organizer.desktop.related_milestones_heading', total=(active_similar_emails | length), milestones=(active_series_milestones | length)) }}</h3>
+          <ul class="card-list">
+            {% for sim in active_series_milestones %}
+            <li class="fact-card">
+              <div class="fact-header">
+                <span class="fact-label">{{ sim.date_label }} {{ '·' }} {{ sim.badge_label }}</span>
+                {% if sim.repeat_count and sim.repeat_count > 1 %}
+                <span class="badge">{{ t('apps.mail_organizer.mobile_card.repeat_count_chip', count=sim.repeat_count) }}</span>
+                {% endif %}
+              </div>
+              <p class="stream-body">{{ sim.delta_line }}</p>
+              {% if sim.sender_label %}
+              <p class="fact-submeta">{{ sim.sender_label }}</p>
+              {% endif %}
+              <div class="row-actions-inline">
+                <a href="{{ admin_app_prefix }}/workspace?thread_id={{ sim.thread_id }}" data-thread-link="{{ sim.thread_id }}">{{ t('apps.mail_organizer.desktop.open_link') }}</a>
+                {% if sim.can_reopen %}
+                <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ sim.thread_id }}/reopen">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button type="submit">{{ t('apps.mail_organizer.desktop.reopen_link') }}</button>
+                </form>
+                {% endif %}
+              </div>
+              {% if sim.collapsed_items %}
+              <details class="disclosure-drawer">
+                <summary>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(sim.collapsed_items | length)) }}</summary>
+                <ul>
+                  {% for ci in sim.collapsed_items %}
+                  <li>{{ ci }}</li>
+                  {% endfor %}
+                </ul>
+              </details>
+              {% endif %}
+              <details class="disclosure-drawer" data-ui-guard="desktop-reference-drawer">
+                <summary>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</summary>
+                {% if sim.source_url %}
+                <p><a href="{{ sim.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+                {% endif %}
+                <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ sim.reference_text }}</pre>
+              </details>
+            </li>
+            {% endfor %}
+          </ul>
+        </section>
+        {% elif active_similar_emails %}
         <section aria-label="{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=(active_similar_emails | length)) }}" data-ui-guard="desktop-similar-emails">
           <h3>{{ t('apps.mail_organizer.desktop.similar_emails_heading', count=(active_similar_emails | length)) }}</h3>
           <div class="table-wrapper">
@@ -929,6 +1039,43 @@
             </table>
           </div>
         </section>
+        {% endif %}
+
+        {% if active_conversation_milestones is defined and (active_conversation_milestones | length) > 1 %}
+        <details class="disclosure-drawer" data-ui-guard="desktop-conversation-milestones">
+          <summary>{{ t('apps.mail_organizer.desktop.milestones_subheading', count=(active_conversation_milestones | length)) }}</summary>
+          <ul class="card-list">
+            {% for dcm in active_conversation_milestones %}
+            <li class="fact-card">
+              <div class="fact-header">
+                <span class="fact-label">{{ dcm.date_label }} {{ '·' }} {{ dcm.badge_label }}</span>
+                {% if dcm.bounced_handles %}
+                <span class="badge">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(dcm.bounced_handles | length)) }}</span>
+                {% endif %}
+              </div>
+              <p class="stream-body">{{ dcm.delta_line }}</p>
+              <p class="fact-submeta">{{ dcm.sender_label }}</p>
+              {% if dcm.collapsed_items %}
+              <details class="disclosure-drawer">
+                <summary>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(dcm.collapsed_items | length)) }}</summary>
+                <ul>
+                  {% for ci in dcm.collapsed_items %}
+                  <li>{{ ci }}</li>
+                  {% endfor %}
+                </ul>
+              </details>
+              {% endif %}
+              <details class="disclosure-drawer" data-ui-guard="desktop-reference-drawer">
+                <summary>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</summary>
+                {% if dcm.source_url %}
+                <p><a href="{{ dcm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+                {% endif %}
+                <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ dcm.reference_text }}</pre>
+              </details>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
         {% endif %}
 
         <h3>{{ t('apps.mail_organizer.desktop.atoms_subheading') }}</h3>
@@ -1070,6 +1217,22 @@
       {% endif %}
       {% if active_state %}
         {% set card = active_state.card %}
+
+        <div class="btn-row" data-ui-guard="desktop-indeck-actions">
+          <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/relook" data-form="desktop-relook">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" data-action="desktop-relook">{{ t('apps.mail_organizer.desktop.relook_btn') }}</button>
+          </form>
+          {% if card.ui_zone.value != "ACTION_QUEUE" %}
+          <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/reopen" data-form="desktop-indeck-reopen">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" data-action="desktop-indeck-reopen">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+          </form>
+          {% endif %}
+          {% if active_bounced_recipients is defined and active_bounced_recipients %}
+          <span class="badge">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(active_bounced_recipients | length)) }}</span>
+          {% endif %}
+        </div>
 
         {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
         <div class="banner banner--danger" role="alert" data-ui-guard="draft-generation-failed">
@@ -1218,7 +1381,11 @@
 
         {% if not active_draft_eligible %}
         <div class="banner banner--warn" data-ui-guard="desktop-reply-disabled-notice">
+          {% if active_sender_is_automated or active_card_kind == "ALERT" %}
           <strong>{{ t('apps.mail_organizer.desktop.reply_disabled_note') }}</strong>
+          {% else %}
+          <strong>{{ t('apps.mail_organizer.desktop.handled_waiting_status_note') }}</strong>
+          {% endif %}
         </div>
 
         <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/open-source" target="_blank">

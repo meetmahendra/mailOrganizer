@@ -435,6 +435,9 @@ class MailOrganizerApplication(BaseApplication):  # type: ignore[misc]
             corroboration_backfiller=(
                 c.enrichment_worker.ensure_corroboration_atoms_fresh
             ),
+            thread_relooker=(
+                c.enrichment_worker.relook_and_sync_thread
+            ),
             outbox=c._outbox,
             audit_engine=c._audit_engine,
             clock=c.clock,

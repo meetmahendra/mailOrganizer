@@ -797,7 +797,7 @@ class GmailRestAdapter:
     # 2. Bootstrap Stratified 90d & History Delta Sync (`STEP_03A` § 1.2–1.5)
     # ========================================================================
 
-    async def _list_message_ids_paginated(
+    async def _list_message_refs_paginated(
         self,
         tenant_id: str,
         user_id: int,
@@ -806,8 +806,9 @@ class GmailRestAdapter:
         label_id: str | None = None,
         max_total: int = 500,
         access_token: str | None = None,
-    ) -> list[str]:
-        collected: list[str] = []
+    ) -> list[tuple[str, str | None]]:
+        """Paginate `GET /messages` up to `max_total` (`500` seed cap), preserving `(msg_id, thread_id)`."""
+        collected: list[tuple[str, str | None]] = []
         page_token: str | None = None
         while len(collected) < max_total:
             params: dict[str, Any] = {
@@ -832,12 +833,34 @@ class GmailRestAdapter:
             msgs = body.get("messages", []) if isinstance(body, dict) else []
             for item in msgs:
                 if isinstance(item, dict) and item.get("id"):
-                    collected.append(str(item["id"]))
+                    raw_tid = item.get("threadId")
+                    tid_str = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+                    collected.append((str(item["id"]), tid_str))
             next_tok = body.get("nextPageToken") if isinstance(body, dict) else None
             if not isinstance(next_tok, str) or not next_tok.strip():
                 break
             page_token = next_tok.strip()
         return collected
+
+    async def _list_message_ids_paginated(
+        self,
+        tenant_id: str,
+        user_id: int,
+        query: str,
+        *,
+        label_id: str | None = None,
+        max_total: int = 500,
+        access_token: str | None = None,
+    ) -> list[str]:
+        refs = await self._list_message_refs_paginated(
+            tenant_id,
+            user_id,
+            query,
+            label_id=label_id,
+            max_total=max_total,
+            access_token=access_token,
+        )
+        return [mid for mid, _ in refs]
 
     async def list_thread_ids(
         self,
@@ -973,6 +996,60 @@ class GmailRestAdapter:
         except Exception:
             return (), ()
 
+    async def fetch_full_thread_envelopes(
+        self,
+        tenant_id: str,
+        user_id: int,
+        external_thread_id: str,
+        *,
+        access_token: str | None = None,
+    ) -> list[RawIngressEnvelope]:
+        """Hydrate an entire Gmail thread (`GET /threads/{id}?format=full`) with `0` message cap (`STEP_03A v1.3`)."""
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
+        if wire_tid is None:
+            return []
+        owner_aliases = frozenset(self._verified_send_as.get((tenant_id.strip(), int(user_id)), ()))
+        now_utc = self._clock.now_utc()
+        resp = await self._request_gmail(
+            "GET",
+            f"/threads/{wire_tid}",
+            tenant_id=tenant_id.strip(),
+            user_id=int(user_id),
+            access_token=access_token,
+            params={"format": "full"},
+        )
+        if resp.status_code in (403, 404, 410):
+            logger.warning(
+                "[GmailRestAdapter] Skipping inaccessible thread %s (HTTP %s) for (%s, %s)",
+                wire_tid,
+                resp.status_code,
+                tenant_id,
+                user_id,
+            )
+            return []
+        resp.raise_for_status()
+        body = resp.json()
+        msgs = body.get("messages", []) if isinstance(body, Mapping) else []
+        envelopes: list[RawIngressEnvelope] = []
+        seen_mids: set[str] = set()
+        for m_item in msgs:
+            if not isinstance(m_item, dict):
+                continue
+            mid_val = str(m_item.get("id") or "").strip()
+            if not mid_val or mid_val in seen_mids:
+                continue
+            seen_mids.add(mid_val)
+            m_with_tid = dict(m_item)
+            if not m_with_tid.get("threadId"):
+                m_with_tid["threadId"] = str(body.get("id") or wire_tid)
+            envelopes.append(
+                _parse_gmail_message_to_envelope(
+                    tenant_id, int(user_id), m_with_tid, owner_aliases, now_utc
+                )
+            )
+        envelopes.sort(key=lambda e: e.occurred_at_utc)
+        return envelopes
+
     async def _fetch_messages_by_ids(
         self,
         tenant_id: str,
@@ -1052,45 +1129,86 @@ class GmailRestAdapter:
                 str(prof_json["emailAddress"]).strip().lower(),
             )
 
-        sent_ids = await self._list_message_ids_paginated(
+        sent_refs = await self._list_message_refs_paginated(
             tenant_id,
             user_id,
             "in:sent newer_than:90d",
             access_token=access_token,
         )
-        inbox_ids = await self._list_message_ids_paginated(
+        inbox_refs = await self._list_message_refs_paginated(
             tenant_id,
             user_id,
             "in:inbox newer_than:90d",
             access_token=access_token,
         )
-        if self._is_sos_simulator() and not sent_ids and not inbox_ids:
-            sent_ids = await self._list_message_ids_paginated(
+        if self._is_sos_simulator() and not sent_refs and not inbox_refs:
+            sent_refs = await self._list_message_refs_paginated(
                 tenant_id,
                 user_id,
                 "",
                 label_id="SENT",
                 access_token=access_token,
             )
-            inbox_ids = await self._list_message_ids_paginated(
+            inbox_refs = await self._list_message_refs_paginated(
                 tenant_id,
                 user_id,
                 "",
                 label_id="INBOX",
                 access_token=access_token,
             )
-        combined_ids = list(dict.fromkeys([*sent_ids, *inbox_ids]))
-        envelopes = await self._fetch_messages_by_ids(
-            tenant_id, user_id, combined_ids, access_token=access_token
-        )
+
+        seed_mids_by_tid: dict[str, list[str]] = {}
+        orphan_mids: list[str] = []
+        seen_seed_mids: set[str] = set()
+        for mid, tid_opt in (*sent_refs, *inbox_refs):
+            clean_mid = mid.strip()
+            if not clean_mid or clean_mid in seen_seed_mids:
+                continue
+            seen_seed_mids.add(clean_mid)
+            if tid_opt:
+                seed_mids_by_tid.setdefault(tid_opt, []).append(clean_mid)
+            else:
+                orphan_mids.append(clean_mid)
+
+        envelopes: list[RawIngressEnvelope] = []
+        seen_hydrated_mids: set[str] = set()
+        pace_threads = len(seed_mids_by_tid) > 25 and not self._is_sos_simulator()
+        for t_idx, (seed_tid, fallback_mids) in enumerate(seed_mids_by_tid.items()):
+            if pace_threads and t_idx > 0:
+                await asyncio.sleep(0.025)
+            thr_envs = await self.fetch_full_thread_envelopes(
+                tenant_id, user_id, seed_tid, access_token=access_token
+            )
+            if thr_envs:
+                for env_item in thr_envs:
+                    if env_item.external_msg_id not in seen_hydrated_mids:
+                        seen_hydrated_mids.add(env_item.external_msg_id)
+                        envelopes.append(env_item)
+            else:
+                orphan_mids.extend(fallback_mids)
+
+        if orphan_mids:
+            for env_item in await self._fetch_messages_by_ids(
+                tenant_id, user_id, orphan_mids, access_token=access_token
+            ):
+                if env_item.external_msg_id not in seen_hydrated_mids:
+                    seen_hydrated_mids.add(env_item.external_msg_id)
+                    envelopes.append(env_item)
+
         cutoff = since_utc.astimezone(timezone.utc)
-        filtered = [env for env in envelopes if env.occurred_at_utc >= cutoff]
+        qualifying_tids = {
+            env.external_thread_id for env in envelopes if env.occurred_at_utc >= cutoff
+        }
+        filtered = [env for env in envelopes if env.external_thread_id in qualifying_tids]
         if self._is_sos_simulator() and not filtered and envelopes:
             sim_latest = max(env.occurred_at_utc for env in envelopes)
             from datetime import timedelta
 
             sim_cutoff = sim_latest - timedelta(days=90)
-            filtered = [env for env in envelopes if env.occurred_at_utc >= sim_cutoff]
+            sim_tids = {
+                env.external_thread_id for env in envelopes if env.occurred_at_utc >= sim_cutoff
+            }
+            filtered = [env for env in envelopes if env.external_thread_id in sim_tids]
         return filtered, initial_history_id
 
     async def fetch_history_delta(

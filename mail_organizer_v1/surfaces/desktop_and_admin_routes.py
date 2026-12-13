@@ -153,6 +153,7 @@ from mail_organizer_v1.domain.thread_state_machine import (
     advance_thread_workflow_state,
 )
 from mail_organizer_v1.domain.triage_decision_policy import (
+    build_progressive_series_milestones,
     classify_card_kind,
     extract_alert_timeline_steps,
     extract_safe_source_url,
@@ -1292,6 +1293,11 @@ class DesktopAndAdminSurfaceService:
                 }
 
         active_similar_emails: list[dict[str, Any]] = []
+        active_series_milestones: list[dict[str, Any]] = []
+        active_conversation_story_steps: tuple[str, ...] = ()
+        active_conversation_milestones: list[dict[str, Any]] = []
+        active_bounced_recipients: list[str] = []
+        active_sender_is_automated = False
         active_timeline_steps: tuple[str, ...] = ()
         active_source_url = ""
         active_source_label = "Open Gmail thread"
@@ -1301,9 +1307,15 @@ class DesktopAndAdminSurfaceService:
         if active_state is not None and active_tid is not None:
             active_card_kind = str(active_state.get("card_kind") or "REPLY")
             active_draft_eligible = bool(active_state.get("draft_eligible", True))
+            active_sender_is_automated = bool(active_state.get("sender_is_automated", False))
             active_source_url = str(active_state.get("source_url") or "")
             active_source_label = str(active_state.get("source_label") or "Open Gmail thread")
             active_why_needs_you = str(active_state.get("why_needs_you") or "")
+            active_conversation_story_steps = tuple(
+                str(x) for x in (active_state.get("conversation_story_steps") or ())
+            )
+            active_conversation_milestones = list(active_state.get("conversation_milestones_view") or [])
+            active_bounced_recipients = list(active_state.get("bounced_recipients") or [])
 
         def _to_group_vms(raw_list: Sequence[Any]) -> list[dict[str, Any]]:
             grouped = group_similar_threads(raw_list)
@@ -1345,12 +1357,28 @@ class DesktopAndAdminSurfaceService:
         )
         swept_groups = _to_group_vms([t for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT])
 
-        # `PROC-U08`: close-after-brief — badge is rendered from this snapshot, then the flag is cleared once.
-        brief_pending_ids = [
-            t.thread_id
-            for t in all_threads
-            if t.ui_zone == UiZone.BRIEFING_WAITING and t.overlay_meta.get("brief_pending")
+        # `PROC-U08` / `PROC-U10`: congruent Desktop "Resolved for you" briefing callout + close-after-brief
+        desktop_resolved_briefs: list[dict[str, Any]] = [
+            {
+                "thread_id": t.thread_id,
+                "subject": t.subject or "(no subject)",
+                "resolution_summary": str(t.overlay_meta.get("resolution_summary") or t.subject or ""),
+                "member_count": int(
+                    t.overlay_meta.get("resolved_series_member_count")
+                    or t.overlay_meta.get("series_member_count")
+                    or 1
+                ),
+                "resolved_short": t.updated_at_utc.strftime("%b %d"),
+            }
+            for t in sorted(
+                [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING and t.overlay_meta.get("brief_pending")],
+                key=lambda x: x.updated_at_utc,
+                reverse=True,
+            )[:10]
         ]
+
+        # `PROC-U08`: close-after-brief — badge is rendered from this snapshot, then the flag is cleared once.
+        brief_pending_ids = [str(b["thread_id"]) for b in desktop_resolved_briefs]
         if brief_pending_ids:
             brief_now = self._clock.now_utc()
             async with self._card_service.open_vault_session(tenant_id, user_id, write=True) as b_session:
@@ -1385,20 +1413,69 @@ class DesktopAndAdminSurfaceService:
                 same_group.sort(key=lambda t: t.updated_at_utc, reverse=True)
                 active_timeline_steps = extract_alert_timeline_steps([t.subject or "" for t in same_group])
                 if len(same_group) > 1 or int(active_thr_obj.overlay_meta.get("series_member_count") or 1) > 1:
-                    active_similar_emails = [
-                        {
-                            "thread_id": sm.thread_id,
-                            "subject": sm.subject or sm.thread_id,
-                            "occurred_short": sm.updated_at_utc.strftime("%b %d, %H:%M UTC"),
-                            "is_current": sm.thread_id == active_tid,
-                            "state_label": (
+                    raw_desktop_series: list[dict[str, Any]] = []
+                    async with self._card_service.open_vault_session(
+                        tenant_id, user_id, write=False
+                    ) as sg_sess:
+                        sg_repo = ThreadAndEventRepo(sg_sess, self._cipher, keys, clock=self._clock)
+                        for sm in same_group[:25]:
+                            sm_evs = sg_repo.list_thread_events(sm.thread_id)
+                            sm_body = (sm_evs[-1].raw_body or sm_evs[-1].normalized_text) if sm_evs else ""
+                            sm_src, _ = extract_safe_source_url(
+                                sm_body,
+                                sender_handle=str(sm.overlay_meta.get("sender_handle") or ""),
+                                external_thread_id=sm.external_thread_id,
+                            )
+                            sm_state = (
                                 "This one"
                                 if sm.thread_id == active_tid
                                 else ("Cleared" if sm.ui_zone == UiZone.AUTO_SWEPT else "Folded")
-                            ),
-                        }
-                        for sm in same_group[:25]
-                    ]
+                            )
+                            active_similar_emails.append(
+                                {
+                                    "thread_id": sm.thread_id,
+                                    "subject": sm.subject or sm.thread_id,
+                                    "occurred_short": sm.updated_at_utc.strftime("%b %d, %H:%M UTC"),
+                                    "is_current": sm.thread_id == active_tid,
+                                    "state_label": sm_state,
+                                }
+                            )
+                            raw_desktop_series.append(
+                                {
+                                    "thread_id": sm.thread_id,
+                                    "subject": sm.subject or sm.thread_id,
+                                    "sender_label": str(
+                                        sm.overlay_meta.get("sender_display_name")
+                                        or sm.overlay_meta.get("sender_handle")
+                                        or ""
+                                    ),
+                                    "occurred_at_utc": sm.updated_at_utc,
+                                    "occurred_short": sm.updated_at_utc.strftime("%b %d"),
+                                    "state_label": sm_state,
+                                    "raw_body": sm_body,
+                                    "source_url": sm_src,
+                                    "can_reopen": sm.thread_id != active_tid,
+                                }
+                            )
+                    for d_ms in build_progressive_series_milestones(
+                        raw_desktop_series, active_thread_id=active_tid
+                    ):
+                        active_series_milestones.append(
+                            {
+                                "milestone_id": d_ms.milestone_id,
+                                "thread_id": d_ms.thread_id,
+                                "date_label": d_ms.date_label,
+                                "badge_label": d_ms.badge_label,
+                                "sender_label": d_ms.sender_label,
+                                "delta_line": d_ms.delta_line,
+                                "reference_text": d_ms.reference_text,
+                                "source_url": d_ms.source_url,
+                                "repeat_count": d_ms.repeat_count,
+                                "collapsed_items": list(d_ms.collapsed_items),
+                                "is_current": d_ms.is_current,
+                                "can_reopen": d_ms.can_reopen,
+                            }
+                        )
 
         return {
             "zones": zones_map,
@@ -1410,7 +1487,13 @@ class DesktopAndAdminSurfaceService:
             "waiting_groups": waiting_groups,
             "resolved_groups": resolved_groups,
             "swept_groups": swept_groups,
+            "desktop_resolved_briefs": desktop_resolved_briefs,
             "active_similar_emails": active_similar_emails,
+            "active_series_milestones": active_series_milestones,
+            "active_conversation_story_steps": active_conversation_story_steps,
+            "active_conversation_milestones": active_conversation_milestones,
+            "active_bounced_recipients": active_bounced_recipients,
+            "active_sender_is_automated": active_sender_is_automated,
             "active_timeline_steps": active_timeline_steps,
             "active_card_kind": active_card_kind,
             "active_draft_eligible": active_draft_eligible,
@@ -1617,6 +1700,18 @@ class DesktopAndAdminSurfaceService:
             snooze_preset=snooze_preset,
             surface="desktop",
         )
+
+    async def relook_desktop_thread(
+        self,
+        *,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        """`PROC-U10`: sync uncapped Gmail thread & re-triage inside Desktop Pane 4 Decision Deck."""
+        claims = self._claims_for(tenant_id, user_id, thread_id)
+        self.vault_session_open_count += 1
+        return await self._card_service.relook_thread(claims, surface="desktop")
 
     async def resolve_thread_manually(
         self,
@@ -3461,6 +3556,40 @@ def create_desktop_and_admin_router(
                 )
             if prefers_html_redirect(request):
                 return _build_prg_redirect(f"{ADMIN_APP_PREFIX}/workspace", thread_id=thread_id, flash="REOPENED")
+            return JSONResponse(status_code=200, content=out)
+        except MailOrganizerError as exc:
+            return mail_error_to_json_response(exc)
+
+    @router.post("/api/threads/{thread_id}/relook")
+    @router.post(f"{ADMIN_APP_PREFIX}/api/threads/{{thread_id}}/relook")
+    async def post_relook_thread(
+        thread_id: str,
+        request: Request,
+        ctx: SecurityContext = Depends(require_mail_entitlement("mail:draft:stage")),
+    ) -> Response:
+        try:
+            payload = await parse_json_or_form_payload(request)
+            enforce_csrf_double_submit(request, payload)
+            tid = resolve_effective_tenant_id(request, ctx)
+            uid = resolve_principal_user_id(ctx)
+            out = await svc.relook_desktop_thread(
+                tenant_id=tid,
+                user_id=uid,
+                thread_id=thread_id,
+            )
+            added = int(out.get("synced_messages_added") or 0)
+            flash_code = f"RELOOK_SYNCED_{added}"
+            if _is_partial_panes_request(request):
+                return await _render_partial_html(
+                    request,
+                    tid=tid,
+                    uid=uid,
+                    thread_id=thread_id,
+                    skip_column1_zones=False,
+                    flash_message=flash_code,
+                )
+            if prefers_html_redirect(request):
+                return _build_prg_redirect(f"{ADMIN_APP_PREFIX}/workspace", thread_id=thread_id, flash=flash_code)
             return JSONResponse(status_code=200, content=out)
         except MailOrganizerError as exc:
             return mail_error_to_json_response(exc)

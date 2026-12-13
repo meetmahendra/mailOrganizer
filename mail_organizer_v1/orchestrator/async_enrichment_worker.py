@@ -64,6 +64,8 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     enforce_zone_action_state_invariants,
     evaluate_monotonic_reopen_promotion,
     evaluate_triage_policy,
+    extract_bounced_recipient_handles,
+    is_delivery_bounce_notice,
     is_draft_eligible_for_thread,
     is_series_terminal_notice,
 )
@@ -522,6 +524,7 @@ class AsyncEnrichmentWorker:
             thread_synthesis_locks=self._thread_synthesis_locks,
             auto_synthesized_counts=self._auto_synthesized_counts,
             max_auto_synthesis_threads=self._max_auto_synthesis_threads,
+            mail_port=self._mail_port,
             clock=self._clock,
         )
 
@@ -1219,6 +1222,59 @@ class AsyncEnrichmentWorker:
                 owned_domains=owned_domains,
                 now_utc=now_utc,
             )
+
+        # ── Step C.1 (`PROC-C13`): Collapse DSN bounce onto existing human thread ──
+        if (
+            env.channel == ChannelKind.EMAIL
+            and env.external_thread_id
+            and is_delivery_bounce_notice(env.sender_handle, env.subject, env.body_text, env.headers_map)
+        ):
+            async with self._vault_pool.acquire_user_session(
+                clean_tid, uid, write=True
+            ) as dsn_handle:
+                dsn_keys: UnlockedVaultKeys = getattr(dsn_handle, "keys")
+                b_thr_repo = ThreadAndEventRepo(dsn_handle.session, self._cipher, dsn_keys, clock=self._clock)
+                existing_b_thr = b_thr_repo.get_thread_by_external_id(env.external_thread_id)
+                if existing_b_thr is not None:
+                    ex_sh = str(existing_b_thr.overlay_meta.get("sender_handle") or "")
+                    if not ex_sh or not is_delivery_bounce_notice(ex_sh, existing_b_thr.subject):
+                        b_addrs = extract_bounced_recipient_handles(env.body_text, env.headers_map)
+                        if not b_thr_repo.exists_event_by_external_id(env.external_msg_id):
+                            b_thr_repo.append_event(
+                                thread_id=existing_b_thr.thread_id,
+                                external_msg_id=env.external_msg_id,
+                                root_claim_hash=compute_root_claim_hash(env.body_text[:400], subject=env.subject),
+                                direction=EventDirection.INBOUND,
+                                channel=env.channel,
+                                dek_scope=existing_b_thr.dek_scope,
+                                occurred_at_utc=env.occurred_at_utc,
+                                raw_body=env.body_text,
+                                normalized_text=env.body_text[:1200],
+                                project_id=existing_b_thr.project_id,
+                                situation_id=existing_b_thr.situation_id,
+                                spf_dkim_status=env.spf_dkim_status,
+                            )
+                        prev_b = [str(x) for x in (existing_b_thr.overlay_meta.get("bounced_recipients") or ())]
+                        merged_b = list(dict.fromkeys([*prev_b, *b_addrs]))
+                        prev_cc = [str(x) for x in (existing_b_thr.overlay_meta.get("cc_handles") or ())]
+                        pruned_cc = [x for x in prev_cc if x.lower() not in set(merged_b)]
+                        b_patch: dict[str, Any] = {"bounced_recipients": merged_b}
+                        if prev_cc != pruned_cc:
+                            b_patch["cc_handles"] = pruned_cc
+                        b_thr_repo.update_thread_overlay_meta(
+                            existing_b_thr.thread_id,
+                            b_patch,
+                            now_utc=now_utc,
+                        )
+                        dsn_handle.session.flush()
+                        return {
+                            "thread_id": existing_b_thr.thread_id,
+                            "external_msg_id": env.external_msg_id,
+                            "ui_zone": existing_b_thr.ui_zone.value,
+                            "workflow_state": existing_b_thr.workflow_state.value,
+                            "dsn_bounce_collapsed": True,
+                            "bounced_recipients": merged_b,
+                        }
 
         # ── Step D: Normalizers (`PROC-N01..N06`) ─────────────────────────────────
         quote_res = strip_quotes_and_boilerplate(
@@ -3874,6 +3930,16 @@ class AsyncEnrichmentWorker:
         thread_id: str,
     ) -> bool:
         return await self._synthesis_service.synthesize_thread_with_omnichannel_context(
+            tenant_id, user_id, thread_id
+        )
+
+    async def relook_and_sync_thread(
+        self,
+        tenant_id: str,
+        user_id: int,
+        thread_id: str,
+    ) -> dict[str, Any]:
+        return await self._synthesis_service.relook_and_sync_thread(
             tenant_id, user_id, thread_id
         )
 

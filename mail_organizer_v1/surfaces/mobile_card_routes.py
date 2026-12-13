@@ -60,12 +60,18 @@ from core_platform.app.ui.templating import build_templates, translate as core_t
 
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.domain.triage_decision_policy import (
+    ProgressiveMilestoneItem,
+    build_progressive_conversation_milestones,
+    build_progressive_series_milestones,
     classify_card_kind,
     compute_snooze_resurface_utc,
     evaluate_monotonic_reopen_promotion,
+    evaluate_triage_policy,
     extract_alert_timeline_steps,
+    extract_bounced_recipient_handles,
     extract_safe_source_url,
     group_similar_threads,
+    is_delivery_bounce_notice,
     is_draft_eligible_for_thread,
     series_group_key_for_thread,
 )
@@ -903,6 +909,7 @@ class MobileCardSurfaceService:
         inference_port: TriEngineInferencePort | None = None,
         on_demand_synthesizer: Callable[[str, int, str], Awaitable[bool]] | None = None,
         corroboration_backfiller: Callable[[str, int, str], Awaitable[bool]] | None = None,
+        thread_relooker: Callable[[str, int, str], Awaitable[dict[str, Any]]] | None = None,
         outbox: PlatformOutboxQueue | None = None,
         audit_engine: AuditEngine | None = None,
         clock: ClockPort | None = None,
@@ -921,6 +928,7 @@ class MobileCardSurfaceService:
         self._inference_port = inference_port
         self._on_demand_synthesizer = on_demand_synthesizer
         self._corroboration_backfiller = corroboration_backfiller
+        self._thread_relooker = thread_relooker
         self._outbox = outbox
         self._audit_engine = audit_engine
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
@@ -1961,7 +1969,15 @@ class MobileCardSurfaceService:
             cleared_items: list[dict[str, Any]] = []
             cleared_groups: list[dict[str, Any]] = []
             series_members_view: list[dict[str, Any]] = []
+            series_milestones_view: list[dict[str, Any]] = []
             alert_timeline_steps: tuple[str, ...] = ()
+            conversation_story_steps: tuple[str, ...] = ()
+            conversation_milestones_view: list[dict[str, Any]] = []
+            bounced_recipients: list[str] = [
+                str(b).strip()
+                for b in (thread.overlay_meta.get("bounced_recipients") or ())
+                if str(b).strip()
+            ]
             sender_asks_view: list[str] = []
             decision_option_pills: list[dict[str, str]] = []
             timeline_events_view: list[dict[str, Any]] = []
@@ -2126,6 +2142,22 @@ class MobileCardSurfaceService:
                         user_id=claims.user_id,
                         thread_id=s_lead.thread_id,
                     )
+                    c_members_view: list[dict[str, Any]] = []
+                    for cm in s_grp.members[:10]:
+                        cm_tok = self.issue_short_card_ticket(
+                            tenant_id=claims.tenant_id,
+                            user_id=claims.user_id,
+                            thread_id=cm.thread_id,
+                        )
+                        c_members_view.append(
+                            {
+                                "thread_id": cm.thread_id,
+                                "subject": cm.subject or cm.thread_id,
+                                "occurred_short": cm.updated_at_utc.strftime("%b %d"),
+                                "card_url": f"/mail/triage/{cm_tok}",
+                                "reopen_url": f"/mail/triage/{cm_tok}/reopen",
+                            }
+                        )
                     c_entry = {
                         "group_key": s_grp.group_key,
                         "thread_id": s_lead.thread_id,
@@ -2134,6 +2166,7 @@ class MobileCardSurfaceService:
                         "latest_short": s_lead.updated_at_utc.strftime("%b %d"),
                         "card_url": f"/mail/triage/{c_ticket}",
                         "reopen_url": f"/mail/triage/{c_ticket}/reopen",
+                        "members": c_members_view,
                     }
                     cleared_groups.append(c_entry)
                     cleared_items.append(c_entry)
@@ -2160,11 +2193,29 @@ class MobileCardSurfaceService:
                     [t.subject or "" for t in same_group]
                 )
                 if len(same_group) > 1 or int(thread.overlay_meta.get("series_member_count") or 1) > 1:
+                    raw_series_inputs: list[dict[str, Any]] = []
                     for sm in same_group[:20]:
                         sm_tok = self.issue_short_card_ticket(
                             tenant_id=claims.tenant_id,
                             user_id=claims.user_id,
                             thread_id=sm.thread_id,
+                        )
+                        sm_evs = thr_repo.list_thread_events(sm.thread_id)
+                        sm_body = (sm_evs[-1].raw_body or sm_evs[-1].normalized_text) if sm_evs else ""
+                        sm_sender = str(
+                            sm.overlay_meta.get("sender_display_name")
+                            or sm.overlay_meta.get("sender_handle")
+                            or ""
+                        )
+                        sm_src_url, _ = extract_safe_source_url(
+                            sm_body,
+                            sender_handle=str(sm.overlay_meta.get("sender_handle") or ""),
+                            external_thread_id=sm.external_thread_id,
+                        )
+                        sm_state = (
+                            "This card"
+                            if sm.thread_id == thread.thread_id
+                            else ("Cleared" if sm.ui_zone == UiZone.AUTO_SWEPT else "Folded")
                         )
                         series_members_view.append(
                             {
@@ -2172,13 +2223,45 @@ class MobileCardSurfaceService:
                                 "subject": sm.subject or sm.thread_id,
                                 "occurred_short": sm.updated_at_utc.strftime("%b %d, %H:%M UTC"),
                                 "is_current": sm.thread_id == thread.thread_id,
-                                "state_label": (
-                                    "This card"
-                                    if sm.thread_id == thread.thread_id
-                                    else ("Cleared" if sm.ui_zone == UiZone.AUTO_SWEPT else "Folded")
-                                ),
+                                "state_label": sm_state,
                                 "card_url": f"/mail/triage/{sm_tok}",
                                 "reopen_url": f"/mail/triage/{sm_tok}/reopen",
+                            }
+                        )
+                        raw_series_inputs.append(
+                            {
+                                "thread_id": sm.thread_id,
+                                "subject": sm.subject or sm.thread_id,
+                                "sender_label": sm_sender,
+                                "occurred_at_utc": sm.updated_at_utc,
+                                "occurred_short": sm.updated_at_utc.strftime("%b %d"),
+                                "state_label": sm_state,
+                                "raw_body": sm_body,
+                                "source_url": sm_src_url,
+                                "card_url": f"/mail/triage/{sm_tok}",
+                                "reopen_url": f"/mail/triage/{sm_tok}/reopen",
+                                "can_reopen": sm.thread_id != thread.thread_id,
+                            }
+                        )
+                    for p_ms in build_progressive_series_milestones(
+                        raw_series_inputs, active_thread_id=thread.thread_id
+                    ):
+                        series_milestones_view.append(
+                            {
+                                "milestone_id": p_ms.milestone_id,
+                                "thread_id": p_ms.thread_id,
+                                "date_label": p_ms.date_label,
+                                "badge_label": p_ms.badge_label,
+                                "sender_label": p_ms.sender_label,
+                                "delta_line": p_ms.delta_line,
+                                "reference_text": p_ms.reference_text,
+                                "source_url": p_ms.source_url,
+                                "card_url": p_ms.card_url,
+                                "reopen_url": p_ms.reopen_url,
+                                "repeat_count": p_ms.repeat_count,
+                                "collapsed_items": list(p_ms.collapsed_items),
+                                "is_current": p_ms.is_current,
+                                "can_reopen": p_ms.can_reopen,
                             }
                         )
                 urgency_rank = {
@@ -2573,6 +2656,71 @@ class MobileCardSurfaceService:
                 sender_handle=overlay.sender_handle or "",
                 external_thread_id=thread.external_thread_id,
             )
+            conv_raw_evs = thr_repo.list_thread_events(thread.thread_id)
+            if conv_raw_evs:
+                conv_contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
+                conv_prof_repo = VaultProfileAndConsentRepo(session, self._cipher, keys, clock=self._clock)
+                conv_self_aliases = conv_prof_repo.get_self_aliases()
+                conv_inputs: list[dict[str, Any]] = []
+                for c_ev in conv_raw_evs:
+                    c_spk = overlay.sender_display_name or overlay.sender_handle or "Counterparty"
+                    c_hdl = overlay.sender_handle or ""
+                    c_own = c_ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                    if c_ev.sender_contact_id:
+                        c_rec_ev = conv_contact_repo.get_by_id(c_ev.sender_contact_id)
+                        if c_rec_ev is not None:
+                            c_hdl = c_rec_ev.primary_handle
+                            if canonicalize_handle(c_hdl) in conv_self_aliases:
+                                c_own = True
+                                c_spk = "You"
+                            else:
+                                c_spk = c_rec_ev.display_name or c_hdl
+                    elif c_own:
+                        c_spk = "You"
+                    if is_delivery_bounce_notice("", thread.subject or "", c_ev.raw_body or c_ev.normalized_text):
+                        c_hdl = "mailer-daemon@googlemail.com"
+                        c_spk = "Mail Delivery Subsystem"
+                        c_own = False
+                    conv_inputs.append(
+                        {
+                            "event_id": c_ev.event_id,
+                            "direction": c_ev.direction.value,
+                            "is_owner": c_own,
+                            "sender_label": c_spk,
+                            "sender_handle": c_hdl,
+                            "subject": thread.subject or "",
+                            "body_text": c_ev.raw_body or c_ev.normalized_text,
+                            "occurred_at_utc": c_ev.occurred_at_utc,
+                            "occurred_short": c_ev.occurred_at_utc.strftime("%b %d"),
+                        }
+                    )
+                conversation_story_steps, conv_ms_objs, inferred_bounces = (
+                    build_progressive_conversation_milestones(
+                        conv_inputs,
+                        thread_id=thread.thread_id,
+                        source_url=source_url,
+                    )
+                )
+                for ib in inferred_bounces:
+                    if ib not in bounced_recipients:
+                        bounced_recipients.append(ib)
+                for c_ms in conv_ms_objs:
+                    conversation_milestones_view.append(
+                        {
+                            "milestone_id": c_ms.milestone_id,
+                            "thread_id": c_ms.thread_id,
+                            "date_label": c_ms.date_label,
+                            "badge_label": c_ms.badge_label,
+                            "sender_label": c_ms.sender_label,
+                            "delta_line": c_ms.delta_line,
+                            "reference_text": c_ms.reference_text,
+                            "source_url": c_ms.source_url,
+                            "repeat_count": c_ms.repeat_count,
+                            "collapsed_items": list(c_ms.collapsed_items),
+                            "bounced_handles": list(c_ms.bounced_handles),
+                            "is_current": c_ms.is_current,
+                        }
+                    )
             why_needs_you = (
                 "Money and service state changed. Billing/console decision needed, not an email reply."
                 if ("money" in raw_risk_flags and "critical_state_change" in raw_risk_flags)
@@ -2614,6 +2762,11 @@ class MobileCardSurfaceService:
                 ),
                 "alert_timeline_steps": alert_timeline_steps,
                 "series_members_view": series_members_view,
+                "series_milestones_view": series_milestones_view,
+                "conversation_story_steps": conversation_story_steps,
+                "conversation_milestones_view": conversation_milestones_view,
+                "bounced_recipients": bounced_recipients,
+                "total_conversation_events": len(conv_raw_evs),
                 "why_needs_you": why_needs_you,
                 "source_url": source_url,
                 "source_label": source_label,
@@ -5008,6 +5161,163 @@ class MobileCardSurfaceService:
             surface="mobile",
         )
 
+    async def relook_thread(
+        self,
+        claims: VerifiedCardTokenClaims,
+        *,
+        surface: str = "mobile",
+    ) -> dict[str, Any]:
+        """`PROC-C13` / `PROC-U09`: sync uncapped Gmail thread, re-evaluate triage & log `RELOOK_TRIAGE`."""
+        from mail_organizer_v1.contracts.ports import FullThreadHydrationPort
+
+        now_utc = self._clock.now_utc()
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            overlay = self._hydrate_overlay_from_thread_record(
+                session,
+                keys,
+                claims.user_id,
+                thread,
+                self._overlays.get((claims.tenant_id, claims.user_id, claims.thread_id)),
+            )
+            self._record_owner_action_in_session(
+                session,
+                keys,
+                thread=thread,
+                overlay=overlay,
+                action_kind=OwnerActionKind.RELOOK_TRIAGE,
+                surface=surface,
+            )
+
+        self._overlays.pop((claims.tenant_id, claims.user_id, claims.thread_id), None)
+
+        if self._thread_relooker is not None:
+            res = await self._thread_relooker(claims.tenant_id, claims.user_id, claims.thread_id)
+            self._overlays.pop((claims.tenant_id, claims.user_id, claims.thread_id), None)
+            return {"action": OwnerActionKind.RELOOK_TRIAGE.value, **res}
+
+        # Standalone fallback when `MobileCardSurfaceService` runs without `MailOrganizerApplication`
+        synced_added = 0
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            c_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
+            p_repo = VaultProfileAndConsentRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                raise KeyError(f"Unknown thread_id: {claims.thread_id}")
+            self_set = p_repo.get_self_aliases()
+            ext_tid = thread.external_thread_id or str(thread.overlay_meta.get("external_thread_id") or "")
+            bounced_addrs: list[str] = []
+            if (
+                thread.channel == ChannelKind.EMAIL
+                and self._mail_port is not None
+                and isinstance(self._mail_port, FullThreadHydrationPort)
+                and ext_tid
+                and not ext_tid.startswith("ext:")
+            ):
+                full_envs = await self._mail_port.fetch_full_thread_envelopes(
+                    claims.tenant_id, claims.user_id, ext_tid
+                )
+                for env_i in sorted(full_envs, key=lambda e: e.occurred_at_utc):
+                    if is_delivery_bounce_notice(env_i.sender_handle, env_i.subject, env_i.body_text, env_i.headers_map):
+                        for ba in extract_bounced_recipient_handles(env_i.body_text, env_i.headers_map):
+                            if ba not in bounced_addrs:
+                                bounced_addrs.append(ba)
+                    if not thr_repo.exists_event_by_external_id(env_i.external_msg_id):
+                        s_can = canonicalize_handle(env_i.sender_handle)
+                        is_own = env_i.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO} or (
+                            bool(s_can) and s_can in self_set
+                        )
+                        c_id: str | None = None
+                        if s_can and s_can not in self_set and not is_delivery_bounce_notice(
+                            env_i.sender_handle, env_i.subject, env_i.body_text, env_i.headers_map
+                        ):
+                            c_obj = c_repo.get_by_handle(s_can) or c_repo.upsert_contact(
+                                handle=s_can,
+                                display_name=env_i.sender_display_name or s_can,
+                                relationship_tier=RelationshipTier.CLIENT,
+                            )
+                            c_id = c_obj.contact_id if c_obj is not None else None
+                        thr_repo.append_event(
+                            thread_id=thread.thread_id,
+                            external_msg_id=env_i.external_msg_id,
+                            root_claim_hash=hashlib.sha256(env_i.body_text.encode("utf-8")).hexdigest()[:32],
+                            direction=EventDirection.OUTBOUND if is_own else EventDirection.INBOUND,
+                            channel=env_i.channel,
+                            dek_scope=thread.dek_scope,
+                            occurred_at_utc=env_i.occurred_at_utc,
+                            raw_body=env_i.body_text,
+                            normalized_text=env_i.body_text,
+                            project_id=thread.project_id,
+                            situation_id=thread.situation_id,
+                            sender_contact_id=c_id,
+                        )
+                        synced_added += 1
+            evs = thr_repo.list_thread_events(thread.thread_id)
+            non_b = [e for e in evs if not is_delivery_bounce_notice("", thread.subject, e.raw_body or e.normalized_text)]
+            last_ev = (non_b[-1] if non_b else evs[-1]) if evs else None
+            owner_last = bool(last_ev and last_ev.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO})
+            sender_h = str(thread.overlay_meta.get("sender_handle") or "")
+            if last_ev and last_ev.sender_contact_id:
+                c_last = c_repo.get_by_id(last_ev.sender_contact_id)
+                if c_last and canonicalize_handle(c_last.primary_handle) not in self_set:
+                    sender_h = c_last.primary_handle
+            pol = evaluate_triage_policy(
+                subject=thread.subject,
+                body_text=(last_ev.raw_body or last_ev.normalized_text) if last_ev else "",
+                sender_handle=sender_h,
+                contact_tier=RelationshipTier.CLIENT,
+                channel=thread.channel,
+                jev_action=RecipientAction.READ_KEEP_REF if owner_last else RecipientAction.ANSWER_QUESTION,
+                jev_zone=UiZone.BRIEFING_WAITING if owner_last else UiZone.ACTION_QUEUE,
+                owner_sent_last=owner_last,
+                to_handles=tuple(str(x) for x in (thread.overlay_meta.get("to_handles") or ())),
+            )
+            ov_new = {
+                **thread.overlay_meta,
+                "sender_handle": sender_h or thread.overlay_meta.get("sender_handle") or "",
+                "needs_owner": pol.needs_owner,
+                "triage_tier": pol.tier_label,
+                "triage_reason": pol.reason,
+                "draft_eligible": pol.draft_eligible,
+            }
+            if bounced_addrs:
+                ov_new["bounced_recipients"] = bounced_addrs
+            for k_rm in ("series_superseded_by", "manual_resolved", "cleared_by_owner"):
+                ov_new.pop(k_rm, None)
+            updated = thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=pol.ui_zone,
+                workflow_state=pol.workflow_state,
+                recipient_action=pol.recipient_action,
+                urgency_tier=pol.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=thread.situation_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=pol.ball_in_court,
+                overlay_meta=ov_new,
+                thread_id=thread.thread_id,
+                now_utc=now_utc,
+            )
+            return {
+                "action": OwnerActionKind.RELOOK_TRIAGE.value,
+                "thread_id": updated.thread_id,
+                "synced_messages_added": synced_added,
+                "total_events": len(evs),
+                "bounced_recipients": bounced_addrs,
+                "ui_zone": updated.ui_zone.value,
+                "workflow_state": updated.workflow_state.value,
+                "triage_reason": pol.reason,
+                "draft_staged": False,
+            }
+
     async def get_mobile_attachment_preview(
         self,
         claims: VerifiedCardTokenClaims,
@@ -5739,6 +6049,24 @@ def create_mobile_card_router(
                 return _card_prg_redirect(
                     card_token,
                     flash="THREAD_REOPENED",
+                )
+            return JSONResponse(status_code=200, content=result)
+        except MailOrganizerError as exc:
+            return _error_or_redirect_response(request, card_token, exc)
+
+    @router.post("/mail/triage/{card_token}/relook")
+    async def post_relook_mobile_thread(card_token: str, request: Request) -> Response:
+        """`PROC-U09`: sync uncapped Gmail thread & re-run unified triage + synthesis inside the card deck."""
+        try:
+            claims = svc.verify_token(card_token)
+            payload = await _parse_json_or_form_body(request)
+            _enforce_csrf_if_cookie_present(request, payload)
+            result = await svc.relook_thread(claims, surface="mobile")
+            if _prefers_browser_html_redirect(request):
+                added = int(result.get("synced_messages_added") or 0)
+                return _card_prg_redirect(
+                    card_token,
+                    flash=f"RELOOK_SYNCED_{added}",
                 )
             return JSONResponse(status_code=200, content=result)
         except MailOrganizerError as exc:

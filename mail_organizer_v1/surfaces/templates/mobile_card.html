@@ -752,7 +752,19 @@
           <div>
             {% for c_item in cleared_items %}
             <div class="group-card-row">
-              <a href="{{ c_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=c_item.subject, members=c_item.member_count | default(1)) }}</a>
+              <div>
+                <a href="{{ c_item.card_url }}">{{ t('apps.mail_organizer.mobile_card.handled_item_label', subject=c_item.subject, members=c_item.member_count | default(1)) }}</a>
+                {% if c_item.members and (c_item.members | length) > 1 %}
+                <details class="sub-drawer">
+                  <summary><span>{{ t('apps.mail_organizer.mobile_card.related_emails_drawer', count=c_item.member_count) }}</span></summary>
+                  <ul>
+                    {% for cm in c_item.members %}
+                    <li><a href="{{ cm.card_url }}">{{ cm.subject }}</a></li>
+                    {% endfor %}
+                  </ul>
+                </details>
+                {% endif %}
+              </div>
               <form method="post" action="{{ c_item.reopen_url }}" data-ajax-card="true">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
@@ -890,6 +902,11 @@
         {% if series_member_count and series_member_count > 1 %}
         <span class="badge" data-badge="related-count">{{ t('apps.mail_organizer.mobile_card.related_count_badge', count=series_member_count) }}</span>
         {% endif %}
+        {% elif card_kind == "INFO" %}
+        <span class="badge" data-badge="card-kind">{{ t('apps.mail_organizer.mobile_card.info_kind_badge') }}</span>
+        {% if series_member_count and series_member_count > 1 %}
+        <span class="badge" data-badge="related-count">{{ t('apps.mail_organizer.mobile_card.related_count_badge', count=series_member_count) }}</span>
+        {% endif %}
         {% else %}
         <span class="badge" data-badge="card-kind">{{ t('apps.mail_organizer.mobile_card.reply_kind_badge') }}</span>
         <span
@@ -938,6 +955,22 @@
         {% endif %}
         {% if desktop_staged_slot_short %}
         <span class="badge badge--ok">{{ t('apps.mail_organizer.mobile_card.desktop_slot_badge', slot=desktop_staged_slot_short) }}</span>
+        {% endif %}
+        {% if bounced_recipients %}
+        <span class="badge badge--critical" data-badge="bounced">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(bounced_recipients | length)) }}</span>
+        {% endif %}
+      </div>
+
+      <div class="group-card-row" data-ui-guard="mobile-indeck-actions">
+        <form method="post" action="/mail/triage/{{ card_token }}/relook" data-ajax-card="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn-secondary" data-action="mobile-relook">{{ t('apps.mail_organizer.mobile_card.relook_btn') }}</button>
+        </form>
+        {% if card.ui_zone.value != "ACTION_QUEUE" %}
+        <form method="post" action="/mail/triage/{{ card_token }}/reopen" data-ajax-card="true">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn-secondary" data-action="mobile-indeck-reopen">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+        </form>
         {% endif %}
       </div>
 
@@ -990,7 +1023,55 @@
     </section>
     {% endif %}
 
-    {% if series_members_view %}
+    {% if series_milestones_view %}
+    <details data-ui-guard="mobile-similar-emails">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.related_milestones_drawer', total=series_member_count, milestones=(series_milestones_view | length)) }}</span></summary>
+      {% for sm in series_milestones_view %}
+      <article class="timeline-item">
+        <div class="group-card-row">
+          <div>
+            <strong>{{ sm.date_label }} {{ '·' }} {{ sm.badge_label }}</strong>
+            {% if sm.repeat_count and sm.repeat_count > 1 %}
+            <span class="badge">{{ t('apps.mail_organizer.mobile_card.repeat_count_chip', count=sm.repeat_count) }}</span>
+            {% endif %}
+            <p>{{ sm.delta_line }}</p>
+            {% if sm.sender_label %}
+            <p class="hint-text">{{ sm.sender_label }}</p>
+            {% endif %}
+          </div>
+          <div>
+            {% if sm.card_url and not sm.is_current %}
+            <a href="{{ sm.card_url }}">{{ t('apps.mail_organizer.desktop.open_link') }}</a>
+            {% endif %}
+            {% if sm.can_reopen and sm.reopen_url %}
+            <form method="post" action="{{ sm.reopen_url }}" data-ajax-card="true">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+            </form>
+            {% endif %}
+          </div>
+        </div>
+        {% if sm.collapsed_items %}
+        <details class="sub-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(sm.collapsed_items | length)) }}</span></summary>
+          <ul>
+            {% for ci in sm.collapsed_items %}
+            <li>{{ ci }}</li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+        <details class="sub-drawer" data-ui-guard="mobile-reference-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</span></summary>
+          {% if sm.source_url %}
+          <p><a href="{{ sm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+          {% endif %}
+          <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ sm.reference_text }}</pre>
+        </details>
+      </article>
+      {% endfor %}
+    </details>
+    {% elif series_members_view %}
     <details data-ui-guard="mobile-similar-emails">
       <summary><span>{{ t('apps.mail_organizer.mobile_card.related_emails_drawer', count=(series_members_view | length)) }}</span></summary>
       {% for sm in series_members_view %}
@@ -1429,6 +1510,88 @@
       </details>
       {% endif %}
     </section>
+    {% endif %}
+
+    {% if conversation_story_steps and (conversation_story_steps | length) > 1 %}
+    <section class="card" aria-label="{{ t('apps.mail_organizer.mobile_card.story_so_far_heading') }}" data-ui-guard="mobile-story-so-far">
+      <h2>{{ t('apps.mail_organizer.mobile_card.story_so_far_heading') }}</h2>
+      <div class="alert-steps">
+        {% for c_step in conversation_story_steps %}
+          {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
+          <span class="badge">{{ c_step }}</span>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if series_milestones_view %}
+    <details data-ui-guard="mobile-similar-emails">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.related_milestones_drawer', total=series_member_count, milestones=(series_milestones_view | length)) }}</span></summary>
+      {% for sm in series_milestones_view %}
+      <article class="timeline-item">
+        <strong>{{ sm.date_label }} {{ '·' }} {{ sm.badge_label }}</strong>
+        {% if sm.repeat_count and sm.repeat_count > 1 %}
+        <span class="badge">{{ t('apps.mail_organizer.mobile_card.repeat_count_chip', count=sm.repeat_count) }}</span>
+        {% endif %}
+        <p>{{ sm.delta_line }}</p>
+        {% if sm.collapsed_items %}
+        <details class="sub-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(sm.collapsed_items | length)) }}</span></summary>
+          <ul>
+            {% for ci in sm.collapsed_items %}
+            <li>{{ ci }}</li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+        <details class="sub-drawer" data-ui-guard="mobile-reference-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</span></summary>
+          {% if sm.source_url %}
+          <p><a href="{{ sm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+          {% endif %}
+          <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ sm.reference_text }}</pre>
+        </details>
+      </article>
+      {% endfor %}
+    </details>
+    {% endif %}
+
+    {% if conversation_milestones_view and (conversation_milestones_view | length) > 1 %}
+    <details data-ui-guard="mobile-conversation-milestones">
+      <summary><span>{{ t('apps.mail_organizer.mobile_card.milestones_drawer', count=total_conversation_events | default(conversation_milestones_view | length)) }}</span></summary>
+      {% for cm in conversation_milestones_view %}
+      <article class="timeline-item">
+        <div>
+          <strong>{{ cm.date_label }} {{ '·' }} {{ cm.badge_label }}</strong>
+          {% if cm.bounced_handles %}
+          <span class="badge badge--critical">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(cm.bounced_handles | length)) }}</span>
+          {% endif %}
+          {% if cm.repeat_count and cm.repeat_count > 1 %}
+          <span class="badge">{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=cm.repeat_count) }}</span>
+          {% endif %}
+          <p>{{ cm.delta_line }}</p>
+          <p class="hint-text">{{ cm.sender_label }}</p>
+        </div>
+        {% if cm.collapsed_items %}
+        <details class="sub-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(cm.collapsed_items | length)) }}</span></summary>
+          <ul>
+            {% for ci in cm.collapsed_items %}
+            <li>{{ ci }}</li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+        <details class="sub-drawer" data-ui-guard="mobile-reference-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</span></summary>
+          {% if cm.source_url %}
+          <p><a href="{{ cm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+          {% endif %}
+          <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ cm.reference_text }}</pre>
+        </details>
+      </article>
+      {% endfor %}
+    </details>
     {% endif %}
 
     {% if timeline_events_view or corroborating_atoms_view %}

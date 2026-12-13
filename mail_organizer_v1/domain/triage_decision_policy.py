@@ -916,12 +916,15 @@ def extract_alert_timeline_steps(subjects: Sequence[str]) -> tuple[str, ...]:
             pct = int(m.group(1))
             lbl = f"{pct}% spend cap"
             sev = pct
-        elif "action required" in low:
+        elif "verification is in progress" in low or "in progress" in low:
+            lbl = "In progress"
+            sev = 95
+        elif "verification is complete" in low or "is complete" in low or "has been completed" in low:
+            lbl = "Complete"
+            sev = 110
+        elif "action required" in low or "action advised" in low:
             lbl = "Action required"
             sev = 90
-        elif "verification is complete" in low:
-            lbl = "Verified"
-            sev = 30
         else:
             continue
         if lbl not in seen_labels:
@@ -931,17 +934,398 @@ def extract_alert_timeline_steps(subjects: Sequence[str]) -> tuple[str, ...]:
     return tuple(lbl for _, lbl in steps)
 
 
+_RE_DSN_BOUNCE_SENDER: Final = re.compile(
+    r"^(?:mailer-daemon|postmaster)(?:[+._-][a-z0-9._-]*)?@",
+    re.IGNORECASE,
+)
+_RE_DSN_BOUNCE_SUBJECT: Final = re.compile(
+    r"(?:^(?:undeliverable|undelivered\s+mail|delivery\s+status\s+notification|mail\s+delivery\s+failed|"
+    r"returned\s+mail|failure\s+notice)\b|\bdelivery\s+status\s+notification\s*\((?:failure|delay)\))",
+    re.IGNORECASE,
+)
+_RE_DSN_BOUNCE_BODY: Final = re.compile(
+    r"(?:\baddress\s+not\s+found\b.*?\b550\s+5\.1\.1\b|\byour\s+message\s+wasn['’]?t\s+delivered\s+to\b|"
+    r"\bfinal-recipient:\s*rfc822;)",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_BOUNCED_EMAIL_EXTRACT: Final = re.compile(
+    r"(?:wasn['’]?t\s+delivered\s+to\s+|delivery\s+to\s+the\s+following\s+recipient(?:s)?\s+failed[:\s]+|"
+    r"final-recipient:\s*rfc822;\s*)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+_RE_QUOTE_TRAILER: Final = re.compile(
+    r"(?:\n\s*On\s+.{8,140}?\s+wrote:\s*\n.*|\n\s*-{3,}\s*Original\s+Message\s*-{3,}.*|"
+    r"\n\s*From:\s+.+\n\s*Sent:\s+.+)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_delivery_bounce_notice(
+    sender_handle: str,
+    subject: str,
+    body_text: str = "",
+    headers_map: Mapping[str, str] | None = None,
+) -> bool:
+    """`PROC-C13`: detect automated RFC 3464 / `mailer-daemon@` DSN delivery bounce notices."""
+    sender_c = _canon_email(sender_handle)
+    if sender_c and _RE_DSN_BOUNCE_SENDER.search(sender_c) is not None:
+        return True
+    if headers_map:
+        for hk, hv in headers_map.items():
+            hkl = hk.strip().lower()
+            hvl = (hv or "").lower()
+            if hkl == "x-failed-recipients" and "@" in hvl:
+                return True
+            if hkl == "content-type" and ("delivery-status" in hvl or "report-type=delivery-status" in hvl):
+                return True
+    if (not sender_c or is_automated_or_noreply_handle(sender_c)) and (
+        _RE_DSN_BOUNCE_SUBJECT.search(subject or "") is not None
+        or _RE_DSN_BOUNCE_BODY.search(body_text or "") is not None
+    ):
+        return True
+    return False
+
+
+def extract_bounced_recipient_handles(
+    body_text: str,
+    headers_map: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Extract canonicalized recipient handles that failed delivery from a DSN bounce notice."""
+    found: list[str] = []
+    if headers_map:
+        for hk, hv in headers_map.items():
+            if hk.strip().lower() == "x-failed-recipients":
+                for tok in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", hv or ""):
+                    c = tok.strip().lower()
+                    if c and c not in found:
+                        found.append(c)
+    for m in _RE_BOUNCED_EMAIL_EXTRACT.finditer(body_text or ""):
+        c = m.group(1).strip().lower()
+        if c and c not in found:
+            found.append(c)
+    return tuple(found)
+
+
+def extract_clean_delta_and_reference(raw_text: str, *, max_delta_chars: int = 140) -> tuple[str, str]:
+    """Return `(one_line_delta, clean_reference_text)` with quoted reply chains stripped (`0` I/O)."""
+    txt = (raw_text or "").replace("\r\n", "\n").strip()
+    if not txt:
+        return ("", "")
+    unquoted = _RE_QUOTE_TRAILER.sub("", txt)
+    lines = [ln.strip() for ln in unquoted.split("\n") if not ln.lstrip().startswith(">")]
+    ref_clean = "\n".join(ln for ln in lines if ln).strip() or txt[:1200]
+    if len(ref_clean) > 2200:
+        ref_clean = ref_clean[:2197].rstrip() + "..."
+    body_lines: list[str] = []
+    for ln in lines:
+        if not ln:
+            continue
+        low = ln.lower().rstrip(",:!")
+        if len(body_lines) == 0 and re.match(r"^(?:hi|hello|dear|good\s+(?:morning|afternoon|evening))\b", low) and len(ln) < 42:
+            continue
+        if low in {"thanks", "thank you", "regards", "best regards", "warm regards", "sincerely"}:
+            break
+        body_lines.append(ln)
+    joined = _RE_WHITESPACE.sub(" ", " ".join(body_lines) if body_lines else ref_clean).strip()
+    if len(joined) > max_delta_chars:
+        delta = joined[: max_delta_chars - 1].rstrip() + "…"
+    else:
+        delta = joined
+    return (delta, ref_clean)
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressiveMilestoneItem:
+    """Shared Mobile & Desktop 3-layer progressive disclosure row (`PROC-C13` / `PROC-U09` / `PROC-U10`)."""
+
+    milestone_id: str
+    thread_id: str
+    date_label: str
+    badge_label: str
+    sender_label: str
+    delta_line: str
+    reference_text: str
+    source_url: str = ""
+    card_url: str = ""
+    reopen_url: str = ""
+    repeat_count: int = 1
+    collapsed_items: tuple[str, ...] = ()
+    bounced_handles: tuple[str, ...] = ()
+    is_current: bool = False
+    can_reopen: bool = False
+
+
+def _fmt_short_date(dt_val: Any) -> str:
+    if isinstance(dt_val, datetime):
+        return dt_val.strftime("%b %d")
+    s = str(dt_val or "").strip()
+    return s[:10] if s else ""
+
+
+def build_progressive_series_milestones(
+    members: Sequence[Mapping[str, Any]],
+    *,
+    active_thread_id: str = "",
+) -> tuple[ProgressiveMilestoneItem, ...]:
+    """Collapse `×N` identical repeated alert/notice threads into scannable Layer-2 milestones (newest-first)."""
+    if not members:
+        return ()
+    buckets: list[list[Mapping[str, Any]]] = []
+    bucket_keys: list[str] = []
+    index_by_stem: dict[str, int] = {}
+
+    for idx, item in enumerate(members):
+        tid = str(item.get("thread_id") or f"m_{idx}")
+        subj = str(item.get("subject") or "").strip()
+        stem = _RE_WHITESPACE.sub(" ", _RE_SUBJECT_PREFIX.sub("", subj).strip().lower())
+        is_lead_or_cur = (idx == 0) or (tid == active_thread_id)
+        if is_lead_or_cur or not stem:
+            buckets.append([item])
+            bucket_keys.append(f"lead:{tid}")
+            continue
+        existing_idx = index_by_stem.get(stem)
+        if existing_idx is not None:
+            buckets[existing_idx].append(item)
+        else:
+            index_by_stem[stem] = len(buckets)
+            buckets.append([item])
+            bucket_keys.append(stem)
+
+    out: list[ProgressiveMilestoneItem] = []
+    for b_idx, grp in enumerate(buckets):
+        head = grp[0]
+        tid = str(head.get("thread_id") or f"ms_{b_idx}")
+        subj = str(head.get("subject") or tid)
+        raw_body = str(head.get("raw_body") or "")
+        delta, ref_txt = extract_clean_delta_and_reference(raw_body or subj)
+        if not delta:
+            delta = subj[:140]
+        if subj and subj.lower() not in ref_txt.lower()[:160]:
+            ref_full = f"Subject: {subj}\n\n{ref_txt}" if ref_txt else f"Subject: {subj}"
+        else:
+            ref_full = ref_txt or subj
+        if len(grp) == 1:
+            d_lbl = str(head.get("occurred_short") or _fmt_short_date(head.get("occurred_at_utc")))
+            b_lbl = str(head.get("state_label") or "Related")
+            collapsed: tuple[str, ...] = ()
+        else:
+            newest_d = str(grp[0].get("occurred_short") or _fmt_short_date(grp[0].get("occurred_at_utc")))
+            oldest_d = str(grp[-1].get("occurred_short") or _fmt_short_date(grp[-1].get("occurred_at_utc")))
+            d_lbl = f"{oldest_d} – {newest_d}" if oldest_d and oldest_d != newest_d else newest_d
+            b_lbl = "Repeated reminder"
+            collapsed = tuple(
+                f"{str(g.get('occurred_short') or _fmt_short_date(g.get('occurred_at_utc')))} · {str(g.get('subject') or '')}"
+                for g in grp
+            )
+        is_cur = any(str(g.get("thread_id") or "") == active_thread_id for g in grp)
+        out.append(
+            ProgressiveMilestoneItem(
+                milestone_id=f"ser_{b_idx}_{tid[:10]}",
+                thread_id=tid,
+                date_label=d_lbl,
+                badge_label=b_lbl,
+                sender_label=str(head.get("sender_label") or ""),
+                delta_line=delta,
+                reference_text=ref_full,
+                source_url=str(head.get("source_url") or ""),
+                card_url=str(head.get("card_url") or ""),
+                reopen_url=str(head.get("reopen_url") or ""),
+                repeat_count=len(grp),
+                collapsed_items=collapsed,
+                is_current=is_cur,
+                can_reopen=bool(head.get("can_reopen", not is_cur)),
+            )
+        )
+    return tuple(out)
+
+
+def build_progressive_conversation_milestones(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    thread_id: str,
+    source_url: str = "",
+) -> tuple[tuple[str, ...], tuple[ProgressiveMilestoneItem, ...], tuple[str, ...]]:
+    """Build `(story_steps, milestones_newest_first, all_bounced_handles)` for a conversation thread (`PROC-C13`)."""
+    if not events:
+        return ((), (), ())
+
+    turns: list[dict[str, Any]] = []
+    all_bounced: list[str] = []
+
+    for idx, ev in enumerate(events):
+        s_handle = str(ev.get("sender_handle") or "")
+        subj = str(ev.get("subject") or "")
+        body = str(ev.get("body_text") or "")
+        hdrs = ev.get("headers_map")
+        hdr_map = hdrs if isinstance(hdrs, Mapping) else None
+        if is_delivery_bounce_notice(s_handle, subj, body, hdr_map):
+            b_addrs = extract_bounced_recipient_handles(body, hdr_map)
+            for ba in b_addrs:
+                if ba not in all_bounced:
+                    all_bounced.append(ba)
+            for prev in reversed(turns):
+                if prev["is_outbound"]:
+                    existing_b = list(prev["bounced_handles"])
+                    for ba in b_addrs:
+                        if ba not in existing_b:
+                            existing_b.append(ba)
+                    if not b_addrs and "undelivered recipient" not in existing_b:
+                        existing_b.append("undelivered recipient")
+                    prev["bounced_handles"] = existing_b
+                    break
+            continue
+
+        dir_str = str(ev.get("direction") or "INBOUND").upper()
+        is_out = dir_str in {"OUTBOUND", "SMB_ECHO"} or bool(ev.get("is_owner"))
+        delta, ref_txt = extract_clean_delta_and_reference(body or subj)
+        d_short = str(ev.get("occurred_short") or _fmt_short_date(ev.get("occurred_at_utc")))
+        speaker = str(ev.get("sender_label") or s_handle or ("You" if is_out else "Sender"))
+        turns.append(
+            {
+                "idx": idx,
+                "event_id": str(ev.get("event_id") or f"ev_{idx}"),
+                "is_outbound": is_out,
+                "date_short": d_short,
+                "speaker": "You" if is_out else speaker,
+                "delta": delta or subj[:140] or "(no text)",
+                "ref_txt": ref_txt or body or subj,
+                "bounced_handles": [],
+            }
+        )
+
+    if not turns:
+        # Pure DSN thread fallback
+        last_ev = events[-1]
+        delta_fb, ref_fb = extract_clean_delta_and_reference(str(last_ev.get("body_text") or ""))
+        ms_fb = ProgressiveMilestoneItem(
+            milestone_id=f"dsn_{thread_id[:10]}",
+            thread_id=thread_id,
+            date_label=_fmt_short_date(last_ev.get("occurred_at_utc")),
+            badge_label="Delivery Bounce",
+            sender_label=str(last_ev.get("sender_label") or "mailer-daemon"),
+            delta_line=delta_fb or "Delivery failure notice",
+            reference_text=ref_fb,
+            source_url=source_url,
+            bounced_handles=tuple(all_bounced),
+            is_current=True,
+        )
+        return (("Delivery failed",), (ms_fb,), tuple(all_bounced))
+
+    # Layer 1: Story-so-far progression chips (chronological: First -> Last Outbound -> Latest Turn)
+    story: list[str] = []
+    first_t = turns[0]
+    story.append(f"{first_t['date_short']} Opened".strip())
+    last_out = next((t for t in reversed(turns) if t["is_outbound"]), None)
+    if last_out is not None and last_out is not first_t:
+        b_cnt = len(last_out["bounced_handles"])
+        b_tag = f" (⚠ {b_cnt} bounced)" if b_cnt else ""
+        story.append(f"{last_out['date_short']} You replied{b_tag}".strip())
+    elif last_out is first_t and last_out["bounced_handles"]:
+        story[-1] = f"{first_t['date_short']} You sent (⚠ {len(last_out['bounced_handles'])} bounced)".strip()
+    newest_t = turns[-1]
+    if newest_t is not first_t and newest_t is not last_out:
+        spk_short = str(newest_t["speaker"]).split("<")[0].strip().split("@")[0][:22]
+        story.append(f"{newest_t['date_short']} {spk_short} replied".strip())
+
+    def _to_item(t_obj: Mapping[str, Any], badge: str) -> ProgressiveMilestoneItem:
+        b_list = tuple(str(x) for x in t_obj["bounced_handles"])
+        ref = str(t_obj["ref_txt"])
+        if b_list:
+            ref = f"[Delivery Warning — Undelivered to: {', '.join(b_list)}]\n\n{ref}"
+        return ProgressiveMilestoneItem(
+            milestone_id=f"turn_{t_obj['event_id']}",
+            thread_id=thread_id,
+            date_label=str(t_obj["date_short"]),
+            badge_label=badge,
+            sender_label=str(t_obj["speaker"]),
+            delta_line=str(t_obj["delta"]),
+            reference_text=ref,
+            source_url=source_url,
+            bounced_handles=b_list,
+            is_current=(t_obj is newest_t),
+        )
+
+    # Layer 2: Newest-first scannable milestones (collapse middle turns if > 4)
+    if len(turns) <= 4:
+        ms_list: list[ProgressiveMilestoneItem] = []
+        for pos, t_obj in enumerate(reversed(turns)):
+            if pos == 0:
+                b_lbl = "You sent last" if t_obj["is_outbound"] else "Latest reply"
+            elif t_obj is first_t:
+                b_lbl = "Thread opened"
+            else:
+                b_lbl = "Your turn" if t_obj["is_outbound"] else "Reply"
+            ms_list.append(_to_item(t_obj, b_lbl))
+        return (tuple(story), tuple(ms_list), tuple(all_bounced))
+
+    keep_indices: set[int] = {0, len(turns) - 1}
+    last_out_pos = next((i for i in range(len(turns) - 1, -1, -1) if turns[i]["is_outbound"]), None)
+    last_inb_pos = next((i for i in range(len(turns) - 1, -1, -1) if not turns[i]["is_outbound"]), None)
+    if last_out_pos is not None:
+        keep_indices.add(last_out_pos)
+    if last_inb_pos is not None:
+        keep_indices.add(last_inb_pos)
+
+    ordered_kept = sorted(keep_indices, reverse=True)
+    middle_turns = [turns[i] for i in range(len(turns) - 1, -1, -1) if i not in keep_indices]
+
+    ms_out: list[ProgressiveMilestoneItem] = []
+    inserted_middle = False
+    for k_idx in ordered_kept:
+        if k_idx == 0 and middle_turns and not inserted_middle:
+            newest_m = middle_turns[0]["date_short"]
+            oldest_m = middle_turns[-1]["date_short"]
+            span_lbl = f"{oldest_m} – {newest_m}" if oldest_m and oldest_m != newest_m else newest_m
+            ms_out.append(
+                ProgressiveMilestoneItem(
+                    milestone_id=f"mid_{thread_id[:10]}",
+                    thread_id=thread_id,
+                    date_label=span_lbl,
+                    badge_label="Earlier turns",
+                    sender_label="Conversation history",
+                    delta_line=f"{len(middle_turns)} intermediate message(s) collapsed",
+                    reference_text="\n\n---\n\n".join(
+                        f"[{m['date_short']} · {m['speaker']}]\n{m['ref_txt']}" for m in middle_turns[:8]
+                    ),
+                    source_url=source_url,
+                    repeat_count=len(middle_turns),
+                    collapsed_items=tuple(
+                        f"{m['date_short']} · {m['speaker']}: {m['delta']}" for m in middle_turns
+                    ),
+                )
+            )
+            inserted_middle = True
+        t_obj = turns[k_idx]
+        if k_idx == len(turns) - 1:
+            b_lbl = "You sent last" if t_obj["is_outbound"] else "Latest reply"
+        elif k_idx == 0:
+            b_lbl = "Thread opened"
+        elif t_obj["is_outbound"]:
+            b_lbl = "Your last turn"
+        else:
+            b_lbl = "Latest inbound"
+        ms_out.append(_to_item(t_obj, b_lbl))
+
+    return (tuple(story), tuple(ms_out), tuple(all_bounced))
+
+
 __all__ = [
     "NeedsOwnerVerdict",
     "TriageTierLabel",
     "TriagePolicyDecision",
     "ThreadSeriesGroup",
+    "ProgressiveMilestoneItem",
     "extract_triage_risk_flags",
     "compute_triage_fingerprint",
     "extract_alert_series_info",
     "is_series_terminal_notice",
     "choose_series_lead",
     "SeriesLeadChoice",
+    "is_delivery_bounce_notice",
+    "extract_bounced_recipient_handles",
+    "extract_clean_delta_and_reference",
+    "build_progressive_series_milestones",
+    "build_progressive_conversation_milestones",
     "is_draft_eligible_for_thread",
     "enforce_zone_action_state_invariants",
     "evaluate_triage_policy",
