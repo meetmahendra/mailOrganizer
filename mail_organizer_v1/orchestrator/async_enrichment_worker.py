@@ -4059,19 +4059,20 @@ class AsyncEnrichmentWorker:
             invalidated = draft_repo.invalidate_if_external_sent(
                 thr.thread_id, now_utc=now_utc
             )
-            thr_repo.append_event(
-                thread_id=thr.thread_id,
-                external_msg_id=env.external_msg_id,
-                root_claim_hash=compute_root_claim_hash(clean_body, subject=env.subject),
-                direction=env.direction,
-                channel=env.channel,
-                dek_scope=thr.dek_scope,
-                occurred_at_utc=env.occurred_at_utc,
-                raw_body=env.body_text,
-                normalized_text=clean_body,
-                sparse_terms=extract_sparse_tokens(clean_body),
-                spf_dkim_status=env.spf_dkim_status,
-            )
+            if not thr_repo.exists_event_by_external_id(env.external_msg_id):
+                thr_repo.append_event(
+                    thread_id=thr.thread_id,
+                    external_msg_id=env.external_msg_id,
+                    root_claim_hash=compute_root_claim_hash(clean_body, subject=env.subject),
+                    direction=env.direction,
+                    channel=env.channel,
+                    dek_scope=thr.dek_scope,
+                    occurred_at_utc=env.occurred_at_utc,
+                    raw_body=env.body_text,
+                    normalized_text=clean_body,
+                    sparse_terms=extract_sparse_tokens(clean_body),
+                    spf_dkim_status=env.spf_dkim_status,
+                )
 
             # Observe cohort-isolated Bayesian style for primary recipient
             primary_rcpt = env.to_handles[0] if env.to_handles else ""

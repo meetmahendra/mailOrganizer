@@ -495,3 +495,106 @@ async def test_v209_indeck_relook_syncs_missing_turns_promotes_thread_and_keeps_
         ev_repo = OwnerActionEventRepo(h_tel.session, container.cipher, h_tel.keys, clock=clock)
         actions = [e.action_kind for e in ev_repo.list_events(thread_id=seeded.thread_id)]
         assert OwnerActionKind.RELOOK_TRIAGE in actions
+
+
+@pytest.mark.asyncio
+async def test_v2010_relook_on_owner_sent_last_thread_is_idempotent_when_latest_outbound_already_stored(
+    tmp_path: Path,
+) -> None:
+    """Regression test: `↻ Relook` when an earlier message was missing and latest `OUTBOUND` is already stored."""
+    clock = ManualSteppingClock(initial_utc=FIXED_NOW)
+
+    class _OwnerLastStub:
+        async def fetch_send_as_aliases(self, tenant_id: str, user_id: int) -> tuple[str, ...]:
+            _ = (tenant_id, user_id)
+            return ("owner@acme.example",)
+
+        async def has_external_sent_reply_since(
+            self, tenant_id: str, user_id: int, external_thread_id: str, since_utc: datetime
+        ) -> bool:
+            _ = (tenant_id, user_id, external_thread_id, since_utc)
+            return False
+
+        async def fetch_full_thread_envelopes(
+            self, tenant_id: str, user_id: int, external_thread_id: str
+        ) -> list[RawIngressEnvelope]:
+            return [
+                RawIngressEnvelope(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    channel=ChannelKind.EMAIL,
+                    external_msg_id="joy_in_1",
+                    external_thread_id=external_thread_id,
+                    direction=EventDirection.INBOUND,
+                    sender_handle="school@example.org",
+                    sender_display_name="School",
+                    to_handles=("owner@acme.example",),
+                    cc_handles=(),
+                    bcc_detected=False,
+                    headers_map={},
+                    spf_dkim_status="PASS",
+                    subject="Joys annual day",
+                    body_text="Annual day schedule attached.",
+                    occurred_at_utc=FIXED_NOW - timedelta(days=55),
+                ),
+                RawIngressEnvelope(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    channel=ChannelKind.EMAIL,
+                    external_msg_id="joy_out_2",
+                    external_thread_id=external_thread_id,
+                    direction=EventDirection.OUTBOUND,
+                    sender_handle="owner@acme.example",
+                    sender_display_name="Owner",
+                    to_handles=("colleague@acme.example",),
+                    cc_handles=(),
+                    bcc_detected=False,
+                    headers_map={},
+                    spf_dkim_status="PASS",
+                    subject="Re: Joys annual day",
+                    body_text="Forwarding annual day note.",
+                    occurred_at_utc=FIXED_NOW - timedelta(days=54),
+                ),
+            ]
+
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        Path(tmp_path) / "vaults_v2010",
+        clock=clock,
+        mail_port=_OwnerLastStub(),  # type: ignore[arg-type]
+    )
+    container.ensure_user_vault("tenant_v209", 4)
+    app_core = MailOrganizerApplication(container=container)
+
+    async with container.vault_pool.acquire_user_session("tenant_v209", 4, write=True) as h:
+        p_repo = VaultProfileAndConsentRepo(h.session, container.cipher, h.keys, clock=clock)
+        p_repo.upsert_user_profile(current_title="Owner", self_aliases=("owner@acme.example",))
+        thr_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+        thr = thr_repo.upsert_thread(
+            external_thread_id="thr_joy_1",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.BRIEFING_WAITING,
+            workflow_state=ThreadWorkflowState.SENT_WAITING_THEM,
+            recipient_action=RecipientAction.READ_KEEP_REF,
+            urgency_tier=UrgencyTier.LOW,
+            subject="Re: Joys annual day",
+            overlay_meta={"external_thread_id": "thr_joy_1", "to_handles": ["colleague@acme.example"]},
+        )
+        # Latest outbound is ALREADY in vault, while earlier joy_in_1 was missing
+        thr_repo.append_event(
+            thread_id=thr.thread_id,
+            external_msg_id="joy_out_2",
+            root_claim_hash="h_joy_2",
+            direction=EventDirection.OUTBOUND,
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            occurred_at_utc=FIXED_NOW - timedelta(days=54),
+            raw_body="Forwarding annual day note.",
+            normalized_text="Forwarding annual day note.",
+        )
+
+    tok = app_core.card_service.issue_card_token(tenant_id="tenant_v209", user_id=4, thread_id=thr.thread_id)
+    out = await app_core.card_service.relook_thread(app_core.card_service.verify_token(tok))
+    assert out["synced_messages_added"] == 1
+    assert out["total_events"] == 2
+    assert out["ui_zone"] == UiZone.BRIEFING_WAITING.value
