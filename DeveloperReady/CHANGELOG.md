@@ -2,6 +2,8 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.11 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.6.0 → **1.7.0** | Updates Pass 5B pointer to STEP_05B v1.4 |
+| v2.0.11 | `STEP_05B_..._UI_ALGORITHMS` | 1.3.0 → **1.4.0** | Enforces strict Pane 2 (omnichannel timeline) vs Pane 3 (executive synthesis) zero-duplication split |
 | v2.0.9 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.5.0 → **1.6.0** | Updates pass matrix to SHARED_01 v1.4, STEP_03A v1.3, STEP_04C v1.5, STEP_05A v1.5, STEP_05B v1.3 |
 | v2.0.9 | `SHARED_01_..._ERROR_CODES` | 1.3.0 → **1.4.0** | Syncs `CardKind`, `SnoozePreset`, `LearningMode`, `OwnerActionKind` (`RELOOK_TRIAGE`) |
 | v2.0.9 | `STEP_03A_..._ADAPTERS` | 1.2.1 → **1.3.0** | Uncapped `fetch_full_thread_envelopes` while keeping 500-msg seed list cap |

@@ -487,9 +487,18 @@ async def test_v209_indeck_relook_syncs_missing_turns_promotes_thread_and_keeps_
         headers=_auth_headers(),
     )
     assert ws_after.status_code == 200
-    assert 'data-ui-guard="desktop-story-so-far"' in ws_after.text
-    assert 'data-ui-guard="desktop-conversation-milestones"' in ws_after.text
-    assert 'data-ui-guard="desktop-reference-drawer"' in ws_after.text
+    after_pane2 = ws_after.text.split('id="pane-2-stances"', 1)[1].split('id="pane-3-context-360"', 1)[0]
+    after_pane3 = ws_after.text.split('id="pane-3-context-360"', 1)[1].split('id="pane-4-composer"', 1)[0]
+    # Pane 2 owns Linked Channels + Story So Far + Progressive Conversation Milestones + Reference drawer
+    assert 'data-ui-guard="desktop-linked-channels"' in after_pane2
+    assert 'data-ui-guard="desktop-story-so-far"' in after_pane2
+    assert 'data-ui-guard="desktop-conversation-milestones"' in after_pane2
+    assert 'data-ui-guard="desktop-reference-drawer"' in after_pane2
+    assert 'class="stream-card"' not in after_pane2
+    # Pane 3 owns structured synthesis & Verified Omnichannel Facts — ZERO duplicate conversation milestones
+    assert 'data-ui-guard="desktop-story-so-far"' not in after_pane3
+    assert 'data-ui-guard="desktop-conversation-milestones"' not in after_pane3
+    assert "Verified Omnichannel Facts" in after_pane3
 
     async with container.vault_pool.acquire_user_session("tenant_v209", 4, write=False) as h_tel:
         ev_repo = OwnerActionEventRepo(h_tel.session, container.cipher, h_tel.keys, clock=clock)

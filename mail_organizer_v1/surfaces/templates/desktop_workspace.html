@@ -812,7 +812,7 @@
       {% if active_state %}
       <h3>{{ active_state.subject }}</h3>
       {% if synthesis_brief and synthesis_brief.channels_present %}
-      <div class="pills">
+      <div class="pills" data-ui-guard="desktop-linked-channels">
         <span class="muted-note">{{ t('apps.mail_organizer.desktop.brief_channels_label') }}</span>
         {% for ch_name in synthesis_brief.channels_present %}
         <span class="badge">{{ ch_name }}</span>
@@ -820,9 +820,70 @@
       </div>
       {% endif %}
 
+      <h4>{{ t('apps.mail_organizer.desktop.stances_subheading') }}</h4>
+      {% if stances %}
+      <ul class="card-list">
+        {% for st in stances %}
+        <li class="stance-card">
+          <div class="card-meta-row">
+            {% if st.actor_tier %}
+            <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=st.actor_tier) }}</span>
+            {% endif %}
+            <span>{{ t('apps.mail_organizer.desktop.stance_meta', actor=st.actor_name or st.provenance, mode=st.epistemic_mode, time=st.occurred_short or '') }}</span>
+          </div>
+          <p class="stream-body">{{ st.concise_summary or st.stance_summary }}</p>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_stances') }}</p>
+      {% endif %}
+
       <h4>{{ t('apps.mail_organizer.desktop.timeline_subheading') }}</h4>
+      {% if active_conversation_story_steps is defined and (active_conversation_story_steps | length) > 1 %}
+      <div class="alert-steps" data-ui-guard="desktop-story-so-far">
+        <strong>{{ t('apps.mail_organizer.desktop.story_so_far_heading') }}</strong>
+        {% for c_step in active_conversation_story_steps %}
+          {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
+          <span class="badge">{{ c_step }}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+
       {% set primary_stream = thread_events if thread_events is defined and thread_events else events %}
-      {% if primary_stream %}
+      {% if active_conversation_milestones is defined and active_conversation_milestones %}
+      <ul class="card-list" data-ui-guard="desktop-conversation-milestones">
+        {% for dcm in active_conversation_milestones %}
+        <li class="fact-card">
+          <div class="fact-header">
+            <span class="fact-label">{{ dcm.date_label }} {{ '·' }} {{ dcm.badge_label }}</span>
+            {% if dcm.bounced_handles %}
+            <span class="badge">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(dcm.bounced_handles | length)) }}</span>
+            {% endif %}
+          </div>
+          <p class="stream-body">{{ dcm.delta_line }}</p>
+          <p class="fact-submeta">{{ dcm.sender_label }}</p>
+          {% if dcm.collapsed_items %}
+          <details class="disclosure-drawer">
+            <summary>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(dcm.collapsed_items | length)) }}</summary>
+            <ul>
+              {% for ci in dcm.collapsed_items %}
+              <li>{{ ci }}</li>
+              {% endfor %}
+            </ul>
+          </details>
+          {% endif %}
+          <details class="disclosure-drawer" data-ui-guard="desktop-reference-drawer">
+            <summary>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</summary>
+            {% if dcm.source_url %}
+            <p><a href="{{ dcm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
+            {% endif %}
+            <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ dcm.reference_text }}</pre>
+          </details>
+        </li>
+        {% endfor %}
+      </ul>
+      {% elif primary_stream %}
       <ul class="card-list">
         {% for ev in primary_stream %}
         <li class="stream-card" data-channel="{{ ev.channel }}">
@@ -863,25 +924,6 @@
         </li>
         {% endfor %}
       </ul>
-      {% endif %}
-
-      <h4>{{ t('apps.mail_organizer.desktop.stances_subheading') }}</h4>
-      {% if stances %}
-      <ul class="card-list">
-        {% for st in stances %}
-        <li class="stance-card">
-          <div class="card-meta-row">
-            {% if st.actor_tier %}
-            <span class="badge">{{ t('apps.mail_organizer.desktop.stance_role_badge', tier=st.actor_tier) }}</span>
-            {% endif %}
-            <span>{{ t('apps.mail_organizer.desktop.stance_meta', actor=st.actor_name or st.provenance, mode=st.epistemic_mode, time=st.occurred_short or '') }}</span>
-          </div>
-          <p class="stream-body">{{ st.concise_summary or st.stance_summary }}</p>
-        </li>
-        {% endfor %}
-      </ul>
-      {% else %}
-      <p class="muted-note">{{ t('apps.mail_organizer.desktop.no_stances') }}</p>
       {% endif %}
 
       {% if active_state.card.revocation_checklist %}
@@ -947,14 +989,6 @@
           {% for st_lbl in active_timeline_steps %}
             {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
             <span class="badge">{{ st_lbl }}</span>
-          {% endfor %}
-        </div>
-        {% elif active_conversation_story_steps is defined and (active_conversation_story_steps | length) > 1 %}
-        <div class="alert-steps" data-ui-guard="desktop-story-so-far">
-          <strong>{{ t('apps.mail_organizer.desktop.story_so_far_heading') }}</strong>
-          {% for c_step in active_conversation_story_steps %}
-            {% if not loop.first %}<span>{{ '→' }}</span>{% endif %}
-            <span class="badge">{{ c_step }}</span>
           {% endfor %}
         </div>
         {% endif %}
@@ -1039,43 +1073,6 @@
             </table>
           </div>
         </section>
-        {% endif %}
-
-        {% if active_conversation_milestones is defined and (active_conversation_milestones | length) > 1 %}
-        <details class="disclosure-drawer" data-ui-guard="desktop-conversation-milestones">
-          <summary>{{ t('apps.mail_organizer.desktop.milestones_subheading', count=(active_conversation_milestones | length)) }}</summary>
-          <ul class="card-list">
-            {% for dcm in active_conversation_milestones %}
-            <li class="fact-card">
-              <div class="fact-header">
-                <span class="fact-label">{{ dcm.date_label }} {{ '·' }} {{ dcm.badge_label }}</span>
-                {% if dcm.bounced_handles %}
-                <span class="badge">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(dcm.bounced_handles | length)) }}</span>
-                {% endif %}
-              </div>
-              <p class="stream-body">{{ dcm.delta_line }}</p>
-              <p class="fact-submeta">{{ dcm.sender_label }}</p>
-              {% if dcm.collapsed_items %}
-              <details class="disclosure-drawer">
-                <summary>{{ t('apps.mail_organizer.mobile_card.show_collapsed_btn', count=(dcm.collapsed_items | length)) }}</summary>
-                <ul>
-                  {% for ci in dcm.collapsed_items %}
-                  <li>{{ ci }}</li>
-                  {% endfor %}
-                </ul>
-              </details>
-              {% endif %}
-              <details class="disclosure-drawer" data-ui-guard="desktop-reference-drawer">
-                <summary>{{ t('apps.mail_organizer.mobile_card.reference_drawer_btn') }}</summary>
-                {% if dcm.source_url %}
-                <p><a href="{{ dcm.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
-                {% endif %}
-                <pre style="max-height: 150px; overflow-y: auto; white-space: pre-wrap;">{{ dcm.reference_text }}</pre>
-              </details>
-            </li>
-            {% endfor %}
-          </ul>
-        </details>
         {% endif %}
 
         <h3>{{ t('apps.mail_organizer.desktop.atoms_subheading') }}</h3>
