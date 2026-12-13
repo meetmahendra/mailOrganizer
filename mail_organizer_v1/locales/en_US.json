@@ -97,6 +97,8 @@
         "queue_item_label": "#{pos} [{urgency}] {subject}",
         "handled_summary_heading": "Handled for You Summary ({count})",
         "handled_item_label": "{subject} ({members}x)",
+        "resolved_for_you_heading": "Resolved for you ({count})",
+        "resolved_for_you_note": "Closed after {members} related email(s) · {date}",
         "cleared_drawer_summary": "Cleared & Swept ({count})",
         "this_needed_me_btn": "This needed me",
         "alert_kind_badge": "ALERT",

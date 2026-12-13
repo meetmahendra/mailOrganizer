@@ -87,9 +87,11 @@ from mail_organizer_v1.domain.thread_state_machine import (
 )
 from mail_organizer_v1.domain.triage_decision_policy import (
     TriagePolicyDecision,
+    choose_series_lead,
     enforce_zone_action_state_invariants,
     evaluate_triage_policy,
     extract_triage_risk_flags,
+    is_series_terminal_notice,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import (
     compute_root_claim_hash,
@@ -871,7 +873,9 @@ async def run_bootstrap_job(
                 continue
 
     # Ensure deterministic unified policy + invariants for any thread not in `active_tail` & consolidate alert series
-    series_groups: dict[str, list[tuple[int, datetime, str]]] = defaultdict(list)
+    series_groups: dict[str, list[tuple[int, datetime, str, bool]]] = defaultdict(list)
+    series_event_utc_by_ext: dict[str, datetime] = {}
+    series_terminal_by_ext: dict[str, bool] = {}
     thread_last_dt: dict[str, datetime] = {}
     for s in base_report.thread_summaries:
         s_evts = events_by_ext_tid.get(s.external_thread_id, [])
@@ -921,18 +925,32 @@ async def run_bootstrap_job(
         dec_obj = unified_decisions.get(s.external_thread_id)
         if dec_obj is not None and dec_obj.series_key:
             series_groups[dec_obj.series_key].append(
-                (dec_obj.series_severity, last_dt, s.external_thread_id)
+                (
+                    dec_obj.series_severity,
+                    last_dt,
+                    s.external_thread_id,
+                    is_series_terminal_notice(s.counterparty_handle or "", s.subject or ""),
+                )
             )
+            series_event_utc_by_ext[s.external_thread_id] = last_dt
+            series_terminal_by_ext[s.external_thread_id] = series_groups[dec_obj.series_key][-1][3]
 
     series_lead_by_ext: dict[str, tuple[str, int, int]] = {}
     series_superseded_by_ext: dict[str, str] = {}
+    series_resolved_lead_ext: set[str] = set()
     for _, members in series_groups.items():
         if len(members) <= 1:
             continue
-        members_sorted = sorted(members, key=lambda m: (m[0], m[1]), reverse=True)
-        lead_sev, _, lead_tid = members_sorted[0]
-        series_lead_by_ext[lead_tid] = (lead_tid, len(members_sorted), lead_sev)
-        for _, _, sub_tid in members_sorted[1:]:
+        choice = choose_series_lead([(m[0], m[1], m[3]) for m in members])
+        lead_sev, _, lead_tid, _ = members[choice.lead_index]
+        series_lead_by_ext[lead_tid] = (lead_tid, len(members), lead_sev)
+        if choice.resolved:
+            series_resolved_lead_ext.add(lead_tid)
+            jev_refined_zones[lead_tid] = (UiZone.BRIEFING_WAITING, ThreadWorkflowState.RESOLVED)
+            jev_refined_actions[lead_tid] = (RecipientAction.READ_KEEP_REF, UrgencyTier.LOW)
+        for idx, (_, _, sub_tid, _) in enumerate(members):
+            if idx == choice.lead_index:
+                continue
             series_superseded_by_ext[sub_tid] = lead_tid
             jev_refined_zones[sub_tid] = (UiZone.BRIEFING_WAITING, ThreadWorkflowState.RESOLVED)
             jev_refined_actions[sub_tid] = (RecipientAction.READ_KEEP_REF, UrgencyTier.LOW)
@@ -1043,6 +1061,17 @@ async def run_bootstrap_job(
             _, member_cnt, max_sev = series_lead_by_ext[summary.external_thread_id]
             boot_overlay["series_member_count"] = member_cnt
             boot_overlay["series_latest_severity"] = max_sev
+        if summary.external_thread_id in series_event_utc_by_ext:
+            boot_overlay["series_event_utc"] = series_event_utc_by_ext[summary.external_thread_id].isoformat()
+            boot_overlay["series_terminal"] = series_terminal_by_ext.get(summary.external_thread_id, False)
+        if summary.external_thread_id in series_resolved_lead_ext:
+            boot_overlay.pop("series_superseded_by", None)
+            boot_overlay["draft_eligible"] = False
+            boot_overlay["needs_owner"] = "NO"
+            boot_overlay["triage_tier"] = "TIER_2_HANDLED_FOR_YOU"
+            boot_overlay["triage_reason"] = "SERIES_RESOLVED_BY_COMPLETION"
+            boot_overlay["brief_pending"] = False
+            boot_overlay["resolution_summary"] = (summary.subject or "")[:160]
         t_rec = thread_repo.upsert_thread(
             external_thread_id=summary.external_thread_id,
             channel=summary.channel,

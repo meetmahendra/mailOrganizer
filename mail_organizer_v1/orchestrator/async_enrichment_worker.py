@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -60,10 +60,12 @@ from mail_organizer_v1.cognition.tri_engine_router import (
 from mail_organizer_v1.cognition.unified_triage_core import build_triage_overlay_meta
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.domain.triage_decision_policy import (
+    choose_series_lead,
     enforce_zone_action_state_invariants,
     evaluate_monotonic_reopen_promotion,
     evaluate_triage_policy,
     is_draft_eligible_for_thread,
+    is_series_terminal_notice,
 )
 from mail_organizer_v1.contracts.enums import (
     AtomKind,
@@ -3523,23 +3525,62 @@ class AsyncEnrichmentWorker:
                             thread_id=cur_thr_obj.thread_id,
                             now_utc=now_utc,
                         )
-                        all_series = []
+                        all_series: list[tuple[int, datetime, Any, dict[str, Any]]] = []
                     else:
-                        all_series = [
-                            (
-                                int(t.overlay_meta.get("series_severity") or 0),
-                                t.updated_at_utc,
-                                t,
+                        cur_meta_base = {
+                            **cur_thr_obj.overlay_meta,
+                            "series_event_utc": env.occurred_at_utc.isoformat(),
+                            "series_terminal": is_series_terminal_notice(
+                                str(getattr(env, "sender_handle", "") or ""), str(getattr(env, "subject", "") or "")
+                            ),
+                        }
+                        all_series = []
+                        for sib_thr in series_sibs:
+                            sib_ts_raw = sib_thr.overlay_meta.get("series_event_utc")
+                            try:
+                                sib_ts = (
+                                    datetime.fromisoformat(str(sib_ts_raw))
+                                    if sib_ts_raw
+                                    else sib_thr.updated_at_utc
+                                )
+                            except ValueError:
+                                sib_ts = sib_thr.updated_at_utc
+                            if sib_ts.tzinfo is None:
+                                sib_ts = sib_ts.replace(tzinfo=timezone.utc)
+                            if "series_terminal" in sib_thr.overlay_meta:
+                                sib_term = bool(sib_thr.overlay_meta.get("series_terminal"))
+                            else:
+                                sib_term = is_series_terminal_notice(
+                                    str(sib_thr.overlay_meta.get("sender_handle") or ""),
+                                    sib_thr.subject or "",
+                                )
+                            all_series.append(
+                                (
+                                    int(sib_thr.overlay_meta.get("series_severity") or 0),
+                                    sib_ts,
+                                    sib_thr,
+                                    {
+                                        **sib_thr.overlay_meta,
+                                        "series_event_utc": sib_ts.isoformat(),
+                                        "series_terminal": sib_term,
+                                    },
+                                )
                             )
-                            for t in series_sibs
-                        ]
-                        all_series.append((pol_dec.series_severity, now_utc, cur_thr_obj))
-                        all_series.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                        all_series.append((pol_dec.series_severity, env.occurred_at_utc, cur_thr_obj, cur_meta_base))
                     if all_series:
-                        lead_sev, _, lead_thr = all_series[0]
-                        for _, _, sub_thr in all_series[1:]:
+                        choice = choose_series_lead(
+                            [(a[0], a[1], bool(a[3].get("series_terminal"))) for a in all_series]
+                        )
+                        lead_sev, _, lead_thr, lead_base_meta = all_series[choice.lead_index]
+                        was_surfaced = any(
+                            a[2].ui_zone == UiZone.ACTION_QUEUE or bool(a[2].overlay_meta.get("brief_pending"))
+                            for a in all_series
+                        )
+                        for s_idx, (_, _, sub_thr, sub_base_meta) in enumerate(all_series):
+                            if s_idx == choice.lead_index:
+                                continue
                             sub_meta = {
-                                **sub_thr.overlay_meta,
+                                **sub_base_meta,
                                 "series_superseded_by": lead_thr.thread_id,
                                 "draft_eligible": False,
                                 "needs_owner": "NO",
@@ -3565,27 +3606,55 @@ class AsyncEnrichmentWorker:
                                 now_utc=now_utc,
                             )
                         lead_meta = {
-                            **lead_thr.overlay_meta,
+                            **lead_base_meta,
                             "series_member_count": len(all_series),
                             "series_latest_severity": lead_sev,
                         }
                         lead_meta.pop("series_superseded_by", None)
                         lead_meta.pop("manual_resolved", None)
                         lead_meta.pop("cleared_by_owner", None)
+                        lead_zone = lead_thr.ui_zone
+                        lead_wf = lead_thr.workflow_state
+                        lead_action = lead_thr.recipient_action
+                        lead_urg = lead_thr.urgency_tier
+                        lead_ball = lead_thr.ball_in_court
+                        lead_tap = lead_thr.allow_one_tap_approve
+                        if choice.resolved:
+                            lead_zone = UiZone.BRIEFING_WAITING
+                            lead_wf = ThreadWorkflowState.RESOLVED
+                            lead_action = RecipientAction.READ_KEEP_REF
+                            lead_urg = UrgencyTier.LOW
+                            lead_ball = BallInCourt.NONE
+                            lead_tap = False
+                            already_briefed = bool(lead_base_meta.get("briefed_at_utc"))
+                            lead_meta.update(
+                                {
+                                    "draft_eligible": False,
+                                    "needs_owner": "NO",
+                                    "triage_tier": "TIER_2_HANDLED_FOR_YOU",
+                                    "triage_reason": "SERIES_RESOLVED_BY_COMPLETION",
+                                    "brief_pending": bool(was_surfaced and not already_briefed),
+                                    "resolution_summary": (lead_thr.subject or "")[:160],
+                                    "resolved_series_member_count": len(all_series),
+                                }
+                            )
+                        else:
+                            for k_reopen in ("brief_pending", "briefed_at_utc", "resolution_summary"):
+                                lead_meta.pop(k_reopen, None)
                         f_thr_repo.upsert_thread(
                             external_thread_id=lead_thr.external_thread_id or f"ext:{lead_thr.thread_id}",
                             channel=lead_thr.channel,
                             dek_scope=lead_thr.dek_scope,
-                            ui_zone=lead_thr.ui_zone,
-                            workflow_state=lead_thr.workflow_state,
-                            recipient_action=lead_thr.recipient_action,
-                            urgency_tier=lead_thr.urgency_tier,
+                            ui_zone=lead_zone,
+                            workflow_state=lead_wf,
+                            recipient_action=lead_action,
+                            urgency_tier=lead_urg,
                             subject=lead_thr.subject,
                             project_id=lead_thr.project_id,
                             situation_id=lead_thr.situation_id,
                             managerial_mode=lead_thr.managerial_mode,
-                            ball_in_court=lead_thr.ball_in_court,
-                            allow_one_tap_approve=lead_thr.allow_one_tap_approve,
+                            ball_in_court=lead_ball,
+                            allow_one_tap_approve=lead_tap,
                             overlay_meta=lead_meta,
                             thread_id=lead_thr.thread_id,
                             now_utc=now_utc,

@@ -1955,6 +1955,7 @@ class MobileCardSurfaceService:
             next_card_url: str | None = None
             swept_count = 0
             handled_summary_items: list[dict[str, Any]] = []
+            resolved_briefs: list[dict[str, Any]] = []
             handled_groups: list[dict[str, Any]] = []
             handled_count = 0
             cleared_items: list[dict[str, Any]] = []
@@ -2084,6 +2085,37 @@ class MobileCardSurfaceService:
                             "reopen_url": f"/mail/triage/{b_ticket}/reopen",
                             "members": [],
                         }
+                    )
+
+                # `PROC-U08`: brief the owner once on resolved alert series, then close (`brief_pending -> False`).
+                pending_briefs = sorted(
+                    [t for t in briefing_all if t.overlay_meta.get("brief_pending")],
+                    key=lambda t: t.updated_at_utc,
+                    reverse=True,
+                )[:10]
+                for pb_thr in pending_briefs:
+                    pb_ticket = self.issue_short_card_ticket(
+                        tenant_id=claims.tenant_id,
+                        user_id=claims.user_id,
+                        thread_id=pb_thr.thread_id,
+                    )
+                    resolved_briefs.append(
+                        {
+                            "thread_id": pb_thr.thread_id,
+                            "subject": pb_thr.subject or pb_thr.thread_id,
+                            "resolution_summary": str(
+                                pb_thr.overlay_meta.get("resolution_summary") or pb_thr.subject or ""
+                            ),
+                            "member_count": int(pb_thr.overlay_meta.get("resolved_series_member_count") or 1),
+                            "resolved_short": pb_thr.updated_at_utc.strftime("%b %d"),
+                            "card_url": f"/mail/triage/{pb_ticket}",
+                            "reopen_url": f"/mail/triage/{pb_ticket}/reopen",
+                        }
+                    )
+                    thr_repo.update_thread_overlay_meta(
+                        pb_thr.thread_id,
+                        {"brief_pending": False, "briefed_at_utc": now_utc.isoformat()},
+                        now_utc=now_utc,
                     )
 
                 swept_groups = group_similar_threads(swept_threads)
@@ -2623,6 +2655,7 @@ class MobileCardSurfaceService:
                 "next_card_url": next_card_url,
                 "swept_count": swept_count,
                 "handled_summary_items": handled_summary_items,
+                "resolved_briefs": resolved_briefs,
                 "handled_groups": handled_groups,
                 "handled_count": handled_count,
                 "cleared_items": cleared_items,

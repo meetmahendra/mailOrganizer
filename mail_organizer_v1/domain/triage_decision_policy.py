@@ -219,6 +219,62 @@ def extract_alert_series_info(
     return None
 
 
+_RE_SERIES_TERMINAL: Final = re.compile(
+    r"(?:\b(?:is|are|was|has\s+been|have\s+been|now)\s+(?:complete|completed|resolved|restored|verified|approved|reinstated)\b"
+    r"|\bsuccessfully\s+(?:verified|completed|resolved|restored)\b"
+    r"|\bback\s+to\s+normal\b|\blimit\s+(?:has\s+been\s+)?reset\b|\bno\s+further\s+action\b)",
+    re.IGNORECASE,
+)
+_RE_SERIES_TERMINAL_BLOCK: Final = re.compile(
+    r"(?:\bnot\s+(?:yet\s+)?(?:complete|completed|resolved|verified|approved)\b|\baction\s+(?:required|advised)\b"
+    r"|\bfailed\b|\bunable\b|\bunsuccessful\b|\bpaused\b|\bsuspended\b|\bin\s+progress\b)",
+    re.IGNORECASE,
+)
+
+
+def is_series_terminal_notice(sender_handle: str, subject: str) -> bool:
+    """`PROC-C11`: automated-sender subject that closes an alert series (`verification is complete`)."""
+    sender_c = _canon_email(sender_handle)
+    if not sender_c or not is_automated_or_noreply_handle(sender_c):
+        return False
+    subj = subject or ""
+    if _RE_SERIES_TERMINAL_BLOCK.search(subj) is not None:
+        return False
+    return _RE_SERIES_TERMINAL.search(subj) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesLeadChoice:
+    """Deterministic lead selection for one alert series (`PROC-C11`)."""
+
+    lead_index: int
+    resolved: bool
+    closed_indices: tuple[int, ...]
+
+
+def choose_series_lead(members: Sequence[tuple[int, datetime, bool]]) -> SeriesLeadChoice:
+    """Pick lead among `(severity, event_utc, is_terminal)` members.
+
+    The latest terminal member closes every member at or before its timestamp. If nothing is newer the
+    series is `resolved` with the terminal member as lead; otherwise the lead is the max `(severity, ts)`
+    among members newer than the terminal. With no terminal member the v1.2 `max severity` rule applies.
+    """
+    if not members:
+        raise ValueError("choose_series_lead requires >= 1 member")
+    term_idx = [i for i, m in enumerate(members) if m[2]]
+    if not term_idx:
+        lead = max(range(len(members)), key=lambda i: (members[i][0], members[i][1]))
+        return SeriesLeadChoice(lead_index=lead, resolved=False, closed_indices=())
+    t_idx = max(term_idx, key=lambda i: members[i][1])
+    t_ts = members[t_idx][1]
+    open_idx = [i for i, m in enumerate(members) if m[1] > t_ts]
+    closed = tuple(i for i, m in enumerate(members) if m[1] <= t_ts)
+    if not open_idx:
+        return SeriesLeadChoice(lead_index=t_idx, resolved=True, closed_indices=closed)
+    lead = max(open_idx, key=lambda i: (members[i][0], members[i][1]))
+    return SeriesLeadChoice(lead_index=lead, resolved=False, closed_indices=closed)
+
+
 def is_draft_eligible_for_thread(
     *,
     ui_zone: UiZone,
@@ -883,6 +939,9 @@ __all__ = [
     "extract_triage_risk_flags",
     "compute_triage_fingerprint",
     "extract_alert_series_info",
+    "is_series_terminal_notice",
+    "choose_series_lead",
+    "SeriesLeadChoice",
     "is_draft_eligible_for_thread",
     "enforce_zone_action_state_invariants",
     "evaluate_triage_policy",

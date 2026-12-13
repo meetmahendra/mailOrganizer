@@ -699,6 +699,25 @@
           </ul>
         </details>
         {% endif %}
+        {% if resolved_briefs %}
+        <details class="sub-drawer" open data-ui-guard="resolved-briefs-drawer">
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.resolved_for_you_heading', count=resolved_briefs | length) }}</span></summary>
+          <div>
+            {% for rb in resolved_briefs %}
+            <div class="group-card-row">
+              <div>
+                <a href="{{ rb.card_url }}">{{ rb.resolution_summary }}</a>
+                <div class="muted">{{ t('apps.mail_organizer.mobile_card.resolved_for_you_note', members=rb.member_count, date=rb.resolved_short) }}</div>
+              </div>
+              <form method="post" action="{{ rb.reopen_url }}" data-ajax-card="true">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn-secondary">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+        </details>
+        {% endif %}
         {% if handled_summary_items %}
         <details class="sub-drawer" data-ui-guard="handled-summary-drawer">
           <summary><span>{{ t('apps.mail_organizer.mobile_card.handled_summary_heading', count=handled_count | default(0)) }}</span></summary>
