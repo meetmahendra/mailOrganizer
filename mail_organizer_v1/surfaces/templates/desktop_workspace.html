@@ -642,6 +642,7 @@
             >
               {{ t('apps.mail_organizer.desktop.grouped_item_label', subject=grp.subject, count=grp.member_count) }}
             </a>
+            {% if grp.brief_pending %}<span class="badge" data-ui-guard="resolved-new-badge">{{ t('apps.mail_organizer.desktop.resolved_new_badge') }}</span>{% endif %}
             <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ grp.thread_id }}/reopen">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit">{{ t('apps.mail_organizer.mobile_card.this_needed_me_btn') }}</button>

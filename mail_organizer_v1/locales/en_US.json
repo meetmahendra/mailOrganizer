@@ -257,6 +257,7 @@
         "zone_resolved_closed": "Resolved & Closed",
         "similar_count_chip": "{count} similar",
         "grouped_item_label": "{subject} ({count}x)",
+        "resolved_new_badge": "Resolved — new",
         "similar_emails_heading": "Similar emails ({count})",
         "similar_newest_first": "newest first",
         "col_subject": "Subject",

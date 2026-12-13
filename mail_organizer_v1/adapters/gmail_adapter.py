@@ -925,6 +925,54 @@ class GmailRestAdapter:
         except Exception:
             return None, ()
 
+    async def fetch_thread_outbound_recipients(
+        self,
+        tenant_id: str,
+        user_id: int,
+        external_thread_id: str,
+        *,
+        access_token: str | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return `(to_handles, cc_handles)` of the newest `SENT` message in a Gmail thread (v2.0.7 heal path)."""
+        from email.utils import getaddresses
+
+        wire_tid = self._clean_gmail_thread_id(external_thread_id)
+        if wire_tid is None:
+            return (), ()
+        try:
+            resp = await self._request_gmail(
+                "GET",
+                f"/threads/{wire_tid}",
+                tenant_id=tenant_id.strip(),
+                user_id=int(user_id),
+                access_token=access_token,
+                params={"format": "metadata", "metadataHeaders": ["To", "Cc"]},
+            )
+            if not resp.is_success:
+                return (), ()
+            body = resp.json()
+            msgs = body.get("messages", []) if isinstance(body, Mapping) else []
+            to_out: tuple[str, ...] = ()
+            cc_out: tuple[str, ...] = ()
+            for m_item in msgs:
+                if not isinstance(m_item, Mapping):
+                    continue
+                lbls = {str(x).upper() for x in (m_item.get("labelIds") or [])}
+                if "SENT" not in lbls:
+                    continue
+                payload = m_item.get("payload")
+                hdrs = payload.get("headers", []) if isinstance(payload, Mapping) else []
+                hmap = {
+                    str(h.get("name", "")).lower(): str(h.get("value") or "")
+                    for h in hdrs
+                    if isinstance(h, Mapping)
+                }
+                to_out = tuple(a.strip().lower() for _, a in getaddresses([hmap.get("to", "")]) if a.strip())
+                cc_out = tuple(a.strip().lower() for _, a in getaddresses([hmap.get("cc", "")]) if a.strip())
+            return to_out, cc_out
+        except Exception:
+            return (), ()
+
     async def _fetch_messages_by_ids(
         self,
         tenant_id: str,

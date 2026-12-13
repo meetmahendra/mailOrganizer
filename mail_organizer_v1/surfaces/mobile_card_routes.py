@@ -2754,7 +2754,18 @@ class MobileCardSurfaceService:
             raw_resolved_to = (
                 tuple(to_handles)
                 if to_handles is not None
-                else (existing.to_handles if existing is not None else (overlay.sender_handle,))
+                else (
+                    existing.to_handles
+                    if existing is not None
+                    else (
+                        tuple(
+                            str(h)
+                            for h in (thread.overlay_meta.get("to_handles") or ())
+                            if str(h).strip() and str(h).strip() != "counterparty@example.com"
+                        )
+                        or (overlay.sender_handle,)
+                    )
+                )
             )
             resolved_to = tuple(
                 _resolve_email_handle_for_participant(

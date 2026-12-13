@@ -1029,6 +1029,39 @@ async def run_bootstrap_job(
             boot_overlay["sender_handle"] = cp_canon
             boot_overlay["sender_display_name"] = cp_canon
             boot_overlay["recipient_tier"] = summary.counterparty_tier.value
+        if summary.channel == ChannelKind.EMAIL:
+            # `PROC-C05` (v2.0.7): outbound / owner-last threads must retain real recipients (never a placeholder).
+            out_evs = sorted(
+                (
+                    e
+                    for e in events_by_ext_tid.get(summary.external_thread_id, [])
+                    if e.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                ),
+                key=lambda x: _ensure_utc(x.occurred_at_utc),
+            )
+            if out_evs:
+                boot_to = tuple(
+                    dict.fromkeys(
+                        c
+                        for c in (canonicalize_handle(h) for h in (out_evs[-1].to_handles or ()))
+                        if c and c not in self_aliases_set
+                    )
+                )
+                boot_cc = tuple(
+                    dict.fromkeys(
+                        c
+                        for c in (canonicalize_handle(h) for h in (getattr(out_evs[-1], "cc_handles", ()) or ()))
+                        if c and c not in self_aliases_set
+                    )
+                )
+                if boot_to:
+                    boot_overlay["to_handles"] = list(boot_to)
+                    if boot_cc:
+                        boot_overlay["cc_handles"] = list(boot_cc)
+                    if not boot_overlay.get("sender_handle"):
+                        boot_overlay["sender_handle"] = boot_to[0]
+                        boot_overlay["sender_display_name"] = boot_to[0]
+                        boot_overlay["recipient_tier"] = summary.counterparty_tier.value
         refined_act, refined_urg = jev_refined_actions.get(
             summary.external_thread_id,
             (

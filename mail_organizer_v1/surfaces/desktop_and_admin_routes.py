@@ -1318,6 +1318,8 @@ class DesktopAndAdminSurfaceService:
                         "urgency_tier": lead_t.urgency_tier.value,
                         "member_count": grp.member_count,
                         "latest_short": lead_t.updated_at_utc.strftime("%b %d"),
+                        "brief_pending": any(bool(m.overlay_meta.get("brief_pending")) for m in grp.members),
+                        "resolution_summary": str(lead_t.overlay_meta.get("resolution_summary") or ""),
                         "members": [
                             {
                                 "thread_id": m.thread_id,
@@ -1342,6 +1344,23 @@ class DesktopAndAdminSurfaceService:
             [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING and t.workflow_state == ThreadWorkflowState.RESOLVED]
         )
         swept_groups = _to_group_vms([t for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT])
+
+        # `PROC-U08`: close-after-brief — badge is rendered from this snapshot, then the flag is cleared once.
+        brief_pending_ids = [
+            t.thread_id
+            for t in all_threads
+            if t.ui_zone == UiZone.BRIEFING_WAITING and t.overlay_meta.get("brief_pending")
+        ]
+        if brief_pending_ids:
+            brief_now = self._clock.now_utc()
+            async with self._card_service.open_vault_session(tenant_id, user_id, write=True) as b_session:
+                b_repo = ThreadAndEventRepo(b_session, self._cipher, keys, clock=self._clock)
+                for b_tid in brief_pending_ids:
+                    b_repo.update_thread_overlay_meta(
+                        b_tid,
+                        {"brief_pending": False, "briefed_at_utc": brief_now.isoformat()},
+                        now_utc=brief_now,
+                    )
 
         if active_tid is not None and all_threads:
             active_thr_obj = next((t for t in all_threads if t.thread_id == active_tid), None)
