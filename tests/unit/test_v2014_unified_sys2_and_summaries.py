@@ -241,6 +241,22 @@ async def test_persisted_ai_summaries_marketing_ask_exclusion_and_single_vs_mult
     )
 
     class _RealisticCombinedAdapter(DeterministicOfflineInferenceAdapter):
+        async def classify_jev_heads(
+            self,
+            call_id: str,
+            lane: PriorityLane,
+            text: str,
+            context: str,
+            specs: Sequence[QuestionSpecPort],
+        ) -> dict[str, Any]:
+            res = await super().classify_jev_heads(call_id, lane, text, context, specs)
+            # Simulate JEV-01 classifying Bima Central as high-confidence READ_KEEP_REF (short_circuit_sys2=True)
+            # while PROC-C09 promotes it to ACTION_QUEUE via `account_access` risk flag!
+            if "Bima Central" in (text or "") and "q2_action" in res["answers"]:
+                res["answers"]["q2_action"]["selected_choice"] = RecipientAction.READ_KEEP_REF.value
+                res["answers"]["q2_action"]["confidence"] = 0.96
+            return res
+
         async def run_structured_sys2(
             self,
             call_id: str,

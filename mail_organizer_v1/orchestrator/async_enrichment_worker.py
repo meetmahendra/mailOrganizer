@@ -41,6 +41,7 @@ from mail_organizer_v1.cognition.cold_start_profiler import (
     infer_bootstrap_relationship_tier,
     run_bootstrap_job,
 )
+from mail_organizer_v1.cognition.context_packer import pack_hierarchical_context
 from mail_organizer_v1.cognition.dormant_hydrator import DormantContactHydrator
 from mail_organizer_v1.cognition.header_gate import is_automated_system_notice
 from mail_organizer_v1.cognition.jev_question_specs import (
@@ -51,6 +52,7 @@ from mail_organizer_v1.cognition.jev_question_specs import (
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
     GatewayTriEngineInferenceAdapter,
+    Sys2CombinedAnalysisSchema,
     Sys2SituationStanceSchema,
 )
 from mail_organizer_v1.cognition.tri_engine_router import (
@@ -83,6 +85,7 @@ from mail_organizer_v1.contracts.enums import (
     EpistemicMode,
     EpistemicStatus,
     EventDirection,
+    EvidenceTier,
     ExternalProviderKey,
     FactVolatility,
     LineageRelationType,
@@ -115,6 +118,7 @@ from mail_organizer_v1.contracts.envelopes import (
     ClaimedQueueJob,
     CntRevDiffRow,
     CommitmentDto,
+    HybridSearchHit,
     OrgMemberRecord,
     RawIngressEnvelope,
     RedactedStaffAskSpec,
@@ -1344,6 +1348,7 @@ class AsyncEnrichmentWorker:
         candidate_situations: list[tuple[str, str]] = []
         prior_wf_state = ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
         has_prior_outbound_on_same_thread = False
+        has_active_staged_draft_in_aq = False
         prior_corrob_backfilled_utc: str | None = None
         is_domain_sweep = False
         sender_hmac = ""
@@ -1602,6 +1607,87 @@ class AsyncEnrichmentWorker:
                     now_utc=now_utc,
                 )
                 rrf_hits = list(four_leg.stratified_rrf_hits)
+                if existing_thr.ui_zone == UiZone.ACTION_QUEUE:
+                    from mail_organizer_v1.storage.vault_models import (
+                        StagedDraftModel as _CheckStagedModel,
+                    )
+
+                    has_active_staged_draft_in_aq = (
+                        id_sess.scalar(
+                            select(_CheckStagedModel.draft_id)
+                            .where(
+                                _CheckStagedModel.thread_id == existing_thr.thread_id,
+                                _CheckStagedModel.status == DraftStatus.STAGED.value,
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                non_bounce_turns = [
+                    e
+                    for e in prior_evs_for_thr
+                    if not is_delivery_bounce_notice(
+                        "", existing_thr.subject, e.raw_body or e.normalized_text
+                    )
+                ]
+                if len(non_bounce_turns) >= 2:
+                    selected_turns: list[Any] = [non_bounce_turns[-1]]
+                    latest_out_t = next(
+                        (
+                            e
+                            for e in reversed(non_bounce_turns[:-1])
+                            if e.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                        ),
+                        None,
+                    )
+                    if latest_out_t is not None and latest_out_t.event_id not in {
+                        x.event_id for x in selected_turns
+                    }:
+                        selected_turns.append(latest_out_t)
+                    latest_inb_t = next(
+                        (
+                            e
+                            for e in reversed(non_bounce_turns[:-1])
+                            if e.direction == EventDirection.INBOUND
+                        ),
+                        None,
+                    )
+                    if latest_inb_t is not None and latest_inb_t.event_id not in {
+                        x.event_id for x in selected_turns
+                    }:
+                        selected_turns.append(latest_inb_t)
+                    opening_t = non_bounce_turns[0]
+                    if opening_t.event_id not in {x.event_id for x in selected_turns}:
+                        selected_turns.append(opening_t)
+                    selected_turns.sort(key=lambda e: e.occurred_at_utc, reverse=True)
+                    seen_hit_ids = {h.item_id for h in rrf_hits}
+                    turn_hits: list[HybridSearchHit] = []
+                    for ev_t in selected_turns[:4]:
+                        if ev_t.event_id in seen_hit_ids:
+                            continue
+                        seen_hit_ids.add(ev_t.event_id)
+                        role_lbl = (
+                            "Owner"
+                            if ev_t.direction in {EventDirection.OUTBOUND, EventDirection.SMB_ECHO}
+                            else "Counterparty"
+                        )
+                        turn_hits.append(
+                            HybridSearchHit(
+                                item_id=ev_t.event_id,
+                                item_kind="THREAD_TURN",
+                                evidence_tier=EvidenceTier.G1_WRITTEN_THREAD,
+                                situation_id=existing_situation_id,
+                                rrf_score=1.0,
+                                title_text=(
+                                    f"ThreadTurn ({role_lbl} {ev_t.occurred_at_utc.strftime('%Y-%m-%d')})"
+                                ),
+                                snippet_text=(ev_t.normalized_text or ev_t.raw_body)[:260],
+                                valid_from_utc=ev_t.occurred_at_utc,
+                                is_stale_volatile=False,
+                                is_stale_wiki=False,
+                            )
+                        )
+                    rrf_hits = [*turn_hits, *rrf_hits]
                 existing_atoms = (
                     list(four_leg.primary_atoms)
                     if four_leg.primary_atoms
@@ -2483,6 +2569,24 @@ class AsyncEnrichmentWorker:
             eff_ui_zone = pol_dec.ui_zone
             eff_wf_state = pol_dec.workflow_state
             eff_recipient_action = pol_dec.recipient_action
+        if (
+            allow_resynthesize_existing
+            and has_active_staged_draft_in_aq
+            and existing_thr is not None
+            and eff_ui_zone != UiZone.ACTION_QUEUE
+        ):
+            eff_ui_zone = UiZone.ACTION_QUEUE
+            eff_wf_state = ThreadWorkflowState.NEEDS_DECISION
+            eff_recipient_action = (
+                existing_thr.recipient_action
+                if existing_thr.recipient_action
+                not in {
+                    RecipientAction.READ_KEEP_REF,
+                    RecipientAction.ARCHIVE_IGNORE,
+                    RecipientAction.ACKNOWLEDGE_RECEIPT,
+                }
+                else RecipientAction.ANSWER_QUESTION
+            )
 
         eff_ui_zone, eff_recipient_action, eff_wf_state, _ = enforce_zone_action_state_invariants(
             ui_zone=eff_ui_zone,
@@ -2494,6 +2598,70 @@ class AsyncEnrichmentWorker:
             allow_1tap = False
 
         eff_dek_scope = route_res.dek_scope
+
+        # `PROC-C14`: If `JEV-01` short-circuited Sys2 (e.g. `READ_KEEP_REF`), yet `PROC-C09` risk flags
+        # (`account_access`, `money`, `deadline`, `legal`, `critical_state_change`) promoted this card into
+        # `ACTION_QUEUE`, run 1 single `Sys2CombinedAnalysisSchema` call so `ACTION_QUEUE` NEVER lacks an AI summary!
+        promoted_aq_exec_summary: str | None = None
+        promoted_aq_milestones: tuple[str, ...] = ()
+        promoted_aq_sys2_ran = False
+        if (
+            eff_ui_zone == UiZone.ACTION_QUEUE
+            and not route_res.sys2_executed
+            and not route_res.sys2_degraded
+            and not route_res.header_gate.bypass_llm
+            and not (route_res.executive_summary and route_res.executive_summary.strip())
+        ):
+            packed_aq = pack_hierarchical_context(
+                owner_title=owner_title,
+                owned_domains=owned_domains,
+                target_dek_scope=eff_dek_scope,
+                allow_personal_scope=True,
+                target_cohort=eff_tier,
+                managerial_mode=eff_mgr_mode,
+                is_bcc_recipient=route_res.is_bcc_recipient,
+                bcc_handles=(),
+                subject=env.subject,
+                authored_body_clean=authored_clean,
+                attachments=verified_attachments,
+                active_atoms=existing_atoms,
+                open_commitments=open_commitments,
+                rrf_hits=rrf_hits,
+                candidate_situations=candidate_situations,
+                max_rrf_hits=max(6, min(10, len(rrf_hits))),
+            )
+            try:
+                aq_combined = await self._inference_port.run_structured_sys2(
+                    call_id=f"sys2_aq_promoted_{env.external_msg_id}",
+                    schema_cls=Sys2CombinedAnalysisSchema,
+                    temp=0.0,
+                    max_in_tokens=5_500,
+                    trusted_ctx=packed_aq.trusted_ctx_xml,
+                    untrusted_data=packed_aq.untrusted_data_xml,
+                )
+                promoted_aq_sys2_ran = True
+                if aq_combined.executive_summary and aq_combined.executive_summary.strip():
+                    promoted_aq_exec_summary = " ".join(
+                        aq_combined.executive_summary.split()
+                    ).strip()
+                if aq_combined.milestone_summaries:
+                    promoted_aq_milestones = tuple(
+                        " ".join(m.split()).strip()
+                        for m in aq_combined.milestone_summaries
+                        if m and m.strip()
+                    )[:4]
+                aq_asks = tuple(q.strip() for q in aq_combined.sender_asks if q.strip())[:5]
+                if aq_asks:
+                    sender_asks = aq_asks
+                elif (
+                    aq_combined.epistemic_mode == EpistemicMode.MERE_INFORMATION
+                    or pol_dec.sender_is_automated
+                ):
+                    sender_asks = ()
+            except PermissionError:
+                raise
+            except Exception:
+                pass
 
         # ── Step G: Drafting & 7-Gate Safety Verifier (`PROC-C06..C07`) ───────────
         draft_to_persist: StagedDraftDto | None = None
@@ -2696,14 +2864,17 @@ class AsyncEnrichmentWorker:
 
             # 2. Initial thread upsert (for FK integrity on event & attachments)
             ai_exec_summary = (
-                route_res.executive_summary.strip()
-                if route_res.executive_summary and route_res.executive_summary.strip()
-                else (
-                    route_res.sys2_situation.executive_summary.strip()
-                    if route_res.sys2_situation is not None
-                    and route_res.sys2_situation.executive_summary
-                    and route_res.sys2_situation.executive_summary.strip()
-                    else None
+                promoted_aq_exec_summary
+                or (
+                    route_res.executive_summary.strip()
+                    if route_res.executive_summary and route_res.executive_summary.strip()
+                    else (
+                        route_res.sys2_situation.executive_summary.strip()
+                        if route_res.sys2_situation is not None
+                        and route_res.sys2_situation.executive_summary
+                        and route_res.sys2_situation.executive_summary.strip()
+                        else None
+                    )
                 )
             )
             prior_ai_card_summary = (
@@ -2721,12 +2892,15 @@ class AsyncEnrichmentWorker:
             )
             card_summary_is_ai = bool(ai_exec_summary or prior_ai_card_summary)
             raw_ai_milestones = (
-                route_res.milestone_summaries
-                if route_res.milestone_summaries
-                else (
-                    route_res.sys2_situation.milestone_summaries
-                    if route_res.sys2_situation is not None
-                    else ()
+                promoted_aq_milestones
+                or (
+                    route_res.milestone_summaries
+                    if route_res.milestone_summaries
+                    else (
+                        route_res.sys2_situation.milestone_summaries
+                        if route_res.sys2_situation is not None
+                        else ()
+                    )
                 )
             )
             prior_ai_milestones: tuple[str, ...] = (
@@ -3568,7 +3742,7 @@ class AsyncEnrichmentWorker:
                 ),
                 **(
                     {"sys2_asks_evaluated": True}
-                    if route_res.sys2_gaps is not None
+                    if (route_res.sys2_gaps is not None or promoted_aq_sys2_ran)
                     else {}
                 ),
                 **(
