@@ -2,6 +2,15 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.12 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.7.0 → **1.8.0** | Updates Pass 5A pointers to `STEP_05A v1.6` & `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.6` |
+| v2.0.12 | `STEP_05A_..._UI_ALGORITHMS` | 1.5.0 → **1.6.0** | Adds `PROC-U11` Calm Decision-First Mobile, Tablet & Foldable UX (`STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC_v1.6.md`) |
+| v2.0.12 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.5.0 → **1.6.0** | Boxless editorial Main Message + 3-line clamp (`Read more ▾`), horizontal Key Changes rail, unfolded latest-first Story, and Auto-Adaptive Bottom Decision Ribbon |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.4.0 → **1.5.0** | Hero-First Eye-Lock Hierarchy with quiet neutral Changes pills & borderless Story (superseded by 1.6.0; archived in `_superseded/`) |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.3.0 → **1.4.0** | Specifies single-row horizontal-scroll Key Changes rail with impact-priority ordering, right-edge peek fade, and `All N ▾` safety-valve sheet (superseded by 1.5.0; archived in `_superseded/`) |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.2.0 → **1.3.0** | Adds Automatic Passive Thumb Detection Engine and removes visible hand-switch clutter from the Bottom Decision Ribbon (superseded by 1.4.0; archived in `_superseded/`) |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.1.0 → **1.2.0** | Encashes middle cognitive zone with unfolded inline Key Changes + compact latest-first Story feed and ambidextrous Left/Right thumb ribbon (superseded by 1.3.0; archived in `_superseded/`) |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.0.0 → **1.1.0** | Replaces top-right `⋯` overflow with thumb-zone Bottom Decision Ribbon & in-place `Decide ⇄ Tools` switcher (superseded by 1.2.0; archived in `_superseded/`) |
+| v2.0.12 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | **1.0.0** | New decision-first calm UX spec for Handset Portrait/Landscape, Tablet Split-View, and Foldable Dual-Screen (superseded by 1.1.0; archived in `_superseded/`) |
 | v2.0.11 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.6.0 → **1.7.0** | Updates Pass 5B pointer to STEP_05B v1.4 |
 | v2.0.11 | `STEP_05B_..._UI_ALGORITHMS` | 1.3.0 → **1.4.0** | Enforces strict Pane 2 (omnichannel timeline) vs Pane 3 (executive synthesis) zero-duplication split |
 | v2.0.9 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.5.0 → **1.6.0** | Updates pass matrix to SHARED_01 v1.4, STEP_03A v1.3, STEP_04C v1.5, STEP_05A v1.5, STEP_05B v1.3 |

@@ -1735,6 +1735,69 @@ class MobileCardSurfaceService:
                 loaded.append(meta)
         return loaded
 
+    @staticmethod
+    def _compute_sender_monogram(display_name: str, handle: str) -> str:
+        """Derive a clean 1-2 character uppercase monogram for avatar badges."""
+        source = (display_name or handle or "?").strip()
+        if "@" in source and not display_name:
+            source = source.split("@", 1)[0]
+        tokens = [tok for tok in re.split(r"[^A-Za-z0-9]+", source) if tok]
+        if len(tokens) >= 2:
+            return (tokens[0][0] + tokens[1][0]).upper()
+        if len(tokens) == 1:
+            return tokens[0][:2].upper()
+        return "?"
+
+    @staticmethod
+    def _cnt_rev_impact_priority(row: Mapping[str, Any], index: int) -> tuple[int, int]:
+        """Sort key changes by decision weight: Money/Amounts -> Deadlines/SLA -> Terms (`PROC-U11` § 3)."""
+        blob = " ".join(
+            str(row.get(k) or "")
+            for k in ("human_label", "slot_label", "cnt_clean", "rev_clean", "delta_clean")
+        ).casefold()
+        if any(sym in blob for sym in ("₹", "$", "€", "£")) or re.search(
+            r"\b(?:rs|inr|usd|quote|amount|price|cost|total|fee|cap|budget|invoice|advance|payment|lakh|lakhs|crore|crores)\b",
+            blob,
+        ):
+            return (0, index)
+        if re.search(
+            r"\b(?:sla|due|deadline|date|day|days|delivery|schedule|cutoff|time|eta|window)\b",
+            blob,
+        ):
+            return (1, index)
+        return (2, index)
+
+    @staticmethod
+    def _build_editorial_verdict_and_body(
+        *,
+        subject: str | None,
+        clean_summary: str,
+        sender_asks: Sequence[str],
+        card_kind_val: str,
+        why_needs_you: str,
+    ) -> tuple[str, str, bool]:
+        """Produce boxless 1-line `verdict_headline`, non-duplicative `editorial_summary`, and `is_long_summary`."""
+        subj_clean = (subject or "").strip() or "Decision Required"
+        summary_clean = clean_summary.strip()
+        if card_kind_val == CardKind.ALERT.value:
+            verdict = subj_clean
+            body = summary_clean or why_needs_you.strip()
+        elif sender_asks:
+            lead_ask = sender_asks[0].strip()
+            if len(lead_ask) <= 96 and lead_ask.casefold() != summary_clean.casefold():
+                verdict = lead_ask
+                body = summary_clean
+            else:
+                verdict = subj_clean
+                body = summary_clean or lead_ask
+        else:
+            verdict = subj_clean
+            body = summary_clean
+        if body.casefold() == verdict.casefold():
+            body = ""
+        is_long = len(body) > 185
+        return (verdict, body, is_long)
+
     async def render_card_state(
         self,
         claims: VerifiedCardTokenClaims,
@@ -2009,6 +2072,13 @@ class MobileCardSurfaceService:
                 cr_dict["delta_clean"] = sanitize_executive_prose(cr_row.delta_summary)
                 cr_dict["human_citation"] = humanize_citation_badge(cr_row.source_citation)
                 cnt_rev_rows_view.append(cr_dict)
+            cnt_rev_rows_view = [
+                row
+                for _, row in sorted(
+                    enumerate(cnt_rev_rows_view),
+                    key=lambda pair: self._cnt_rev_impact_priority(pair[1], pair[0]),
+                )
+            ]
 
             attached_set = set(draft.attached_vault_ids) if draft is not None else set()
             for att in attachments:
@@ -2303,6 +2373,9 @@ class MobileCardSurfaceService:
                             "position": idx + 1,
                             "thread_id": q_thr.thread_id,
                             "subject": q_thr.subject or q_thr.thread_id,
+                            "summary_1line": _truncate_word_safe(
+                                sanitize_executive_prose(q_thr.card_summary or ""), max_chars=74
+                            ),
                             "urgency_tier": q_thr.urgency_tier.value,
                             "workflow_state": q_thr.workflow_state.value,
                             "url": q_url,
@@ -2751,6 +2824,25 @@ class MobileCardSurfaceService:
                 thread_id=LIVE_QUEUE_HEAD_SENTINEL,
             )
 
+            clean_summary_str = sanitize_executive_prose(thread.card_summary)
+            verdict_headline, editorial_summary, is_long_summary = (
+                self._build_editorial_verdict_and_body(
+                    subject=thread.subject,
+                    clean_summary=clean_summary_str,
+                    sender_asks=sender_asks_view,
+                    card_kind_val=card_kind.value,
+                    why_needs_you=why_needs_you,
+                )
+            )
+            sender_monogram = self._compute_sender_monogram(
+                clean_sender_name, overlay.sender_handle or ""
+            )
+            draft_primary_recipient = (
+                (draft.to_handles[0] if draft.to_handles else "")
+                if draft is not None
+                else (clean_sender_name or overlay.sender_handle or "")
+            )
+
             return {
                 "card": view_model,
                 "card_kind": card_kind.value,
@@ -2763,8 +2855,10 @@ class MobileCardSurfaceService:
                 "alert_timeline_steps": alert_timeline_steps,
                 "series_members_view": series_members_view,
                 "series_milestones_view": series_milestones_view,
+                "series_milestones_latest_first": list(series_milestones_view),
                 "conversation_story_steps": conversation_story_steps,
                 "conversation_milestones_view": conversation_milestones_view,
+                "conversation_milestones_latest_first": list(conversation_milestones_view),
                 "bounced_recipients": bounced_recipients,
                 "total_conversation_events": len(conv_raw_evs),
                 "why_needs_you": why_needs_you,
@@ -2777,7 +2871,12 @@ class MobileCardSurfaceService:
                 ],
                 "subject": thread.subject,
                 "card_summary": thread.card_summary,
-                "clean_card_summary": sanitize_executive_prose(thread.card_summary),
+                "clean_card_summary": clean_summary_str,
+                "verdict_headline": verdict_headline,
+                "editorial_summary": editorial_summary,
+                "is_long_summary": is_long_summary,
+                "sender_monogram": sender_monogram,
+                "draft_primary_recipient": draft_primary_recipient,
                 "sender_display_name": clean_sender_name,
                 "sender_handle": overlay.sender_handle or "",
                 "sender_handle_distinct": sender_handle_distinct,
