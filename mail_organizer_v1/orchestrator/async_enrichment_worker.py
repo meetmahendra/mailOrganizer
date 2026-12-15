@@ -2613,7 +2613,6 @@ class AsyncEnrichmentWorker:
             eff_ui_zone == UiZone.ACTION_QUEUE
             and not route_res.sys2_executed
             and not route_res.sys2_degraded
-            and not route_res.header_gate.bypass_llm
             and not (route_res.executive_summary and route_res.executive_summary.strip())
         ):
             packed_aq = pack_hierarchical_context(
