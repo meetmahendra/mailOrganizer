@@ -1663,13 +1663,26 @@ class DesktopAndAdminSurfaceService:
         exclude_unshared_links: bool = False,
         reply_all: bool = False,
         acknowledge_amount_mismatch: bool = False,
+        acknowledge_mixed_domain: bool = False,
         edited_owner_body: str | None = None,
         if_match: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Approve Pane-4 draft enforcing `422` safety gates & `409` atomic `draft_version` CAS."""
         claims = self._claims_for(tenant_id, user_id, thread_id)
         self.vault_session_open_count += 1
-        return await self._card_service.approve_draft(
+        approve_fn: Any = self._card_service.approve_draft
+        extra_kwargs: dict[str, Any] = {}
+        try:
+            import inspect as _insp
+
+            sig_params = _insp.signature(approve_fn).parameters
+            if "acknowledge_mixed_domain" in sig_params or any(
+                p.kind == _insp.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                extra_kwargs["acknowledge_mixed_domain"] = bool(acknowledge_mixed_domain)
+        except (TypeError, ValueError):
+            extra_kwargs["acknowledge_mixed_domain"] = bool(acknowledge_mixed_domain)
+        res: tuple[dict[str, Any], str] = await approve_fn(
             claims,
             draft_id=draft_id,
             expected_draft_version=expected_draft_version,
@@ -1681,7 +1694,9 @@ class DesktopAndAdminSurfaceService:
             edited_owner_body=edited_owner_body,
             if_match=if_match,
             surface="desktop",
+            **extra_kwargs,
         )
+        return res
 
     async def undo_thread_draft(
         self,
@@ -3311,6 +3326,9 @@ def create_desktop_and_admin_router(
                 acknowledge_amount_mismatch=coerce_bool(
                     payload.get("acknowledge_amount_mismatch"), False
                 ),
+                acknowledge_mixed_domain=coerce_bool(
+                    payload.get("acknowledge_mixed_domain"), False
+                ),
                 edited_owner_body=(
                     str(payload["edited_owner_body"])
                     if "edited_owner_body" in payload and payload["edited_owner_body"] is not None
@@ -3320,6 +3338,16 @@ def create_desktop_and_admin_router(
             )
             http_code = int(outcome.get("http_status", 200))
             if _is_partial_panes_request(request):
+                if http_code >= 400:
+                    return await _render_partial_html(
+                        request,
+                        tid=tid,
+                        uid=uid,
+                        thread_id=thread_id,
+                        skip_column1_zones=True,
+                        error_code=str(outcome.get("error_code") or "APPROVE_BLOCKED"),
+                        error_message=str(outcome.get("message") or ""),
+                    )
                 return await _render_partial_html(
                     request,
                     tid=tid,
@@ -3329,6 +3357,13 @@ def create_desktop_and_admin_router(
                     flash_message=str(outcome.get("status") or "APPROVED"),
                 )
             if prefers_html_redirect(request):
+                if http_code >= 400:
+                    return _build_prg_redirect(
+                        f"{ADMIN_APP_PREFIX}/workspace",
+                        thread_id=thread_id,
+                        error_code=str(outcome.get("error_code") or "APPROVE_BLOCKED"),
+                        error_msg=str(outcome.get("message") or ""),
+                    )
                 return _build_prg_redirect(
                     f"{ADMIN_APP_PREFIX}/workspace",
                     thread_id=thread_id,

@@ -394,7 +394,7 @@ async def test_v2015_fullscreen_ajax_default_reply_all_and_member_chips_e2e(
     r_only_html = client.get(f"/mail/triage/{tok_main}", headers={"Accept": "text/html"})
     assert "Reply · Rahul Sharma ▾" in r_only_html.text
 
-    # 5. Toggle back to `Reply All` (`reply_all=True`, `recipient_only_update=True`) -> restores all 3 eligible participants!
+    # 5. Toggle back to `Reply All` (`reply_all=True`, `recipient_only_update=True`) -> restores non-excluded participants while keeping `×`-removed chip excluded (`v2.0.16` sticky exclusion)
     r_back_all = client.post(
         f"/mail/triage/{tok_main}/stage",
         json={"recipient_only_update": True, "reply_all": True},
@@ -406,7 +406,20 @@ async def test_v2015_fullscreen_ajax_default_reply_all_and_member_chips_e2e(
         "rahul.sharma@nobroker.example",
         "priya.nair@nobroker.example",
     ]
-    assert restored["cc_handles"] == ["amit_verma@nobroker.example"]
+    assert restored["cc_handles"] == []
+
+    # Explicit re-add of `amit_verma@nobroker.example` clears sticky exclusion and restores all 3 chips
+    r_readd_cc = client.post(
+        f"/mail/triage/{tok_main}/stage",
+        json={
+            "recipient_only_update": True,
+            "reply_all": True,
+            "cc_handles": ["amit_verma@nobroker.example"],
+        },
+        headers=post_hdrs,
+    )
+    assert r_readd_cc.status_code == 200
+    assert r_readd_cc.json()["draft"]["cc_handles"] == ["amit_verma@nobroker.example"]
 
     # 6. Private 1:1 occasion thread defaults safely to Reply-Only without error, and blocks explicit `reply_all=True` (HTTP 422)
     r_priv_default = client.post(

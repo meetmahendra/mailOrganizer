@@ -547,6 +547,26 @@
       min-inline-size: 1.3rem;
       min-block-size: 1.3rem;
     }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      margin: 0.5rem 0;
+    }
+    .checkbox-row input[type="checkbox"] {
+      accent-color: var(--primary);
+      inline-size: 1.25em;
+      aspect-ratio: 1;
+      margin: 0;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .checkbox-row label {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 2.75rem;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -1515,8 +1535,22 @@
           </select>
           {% endif %}
 
+          {% if card.staged_draft.mixed_domain_warning %}
+          <div class="checkbox-row" data-ui-guard="desktop-mixed-domain-ack">
+            <input type="checkbox" id="desktop-ack-mixed-domain" name="acknowledge_mixed_domain" value="true">
+            <label for="desktop-ack-mixed-domain">{{ t('apps.mail_organizer.desktop.mixed_domain_confirm_checkbox_label') }}</label>
+          </div>
+          {% endif %}
+
           <div class="btn-row">
-            <button type="submit" name="dispatch_mode" value="SEND_30S_UNDO" class="btn-primary">
+            <button
+              type="submit"
+              id="desktop-approve-send-btn"
+              name="dispatch_mode"
+              value="SEND_30S_UNDO"
+              class="btn-primary"
+              {% if card.staged_draft.mixed_domain_warning %}disabled data-mixed-domain-hold="true"{% endif %}
+            >
               {{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=active_state.undo_window_seconds) }}
             </button>
             <button type="submit" name="dispatch_mode" value="STAGE_NATIVE_DRAFT">
@@ -1683,7 +1717,22 @@
         if (draftEl && draftEl.value !== draftEl.defaultValue) {
           return true;
         }
+        const mixedAckEl = document.getElementById("desktop-ack-mixed-domain");
+        if (mixedAckEl instanceof HTMLInputElement && mixedAckEl.checked) {
+          return true;
+        }
         return false;
+      }
+
+      function syncMixedDomainApproveGate() {
+        const ackEl = document.getElementById("desktop-ack-mixed-domain");
+        const approveBtn = document.getElementById("desktop-approve-send-btn");
+        if (!(ackEl instanceof HTMLInputElement) || !(approveBtn instanceof HTMLButtonElement)) {
+          return;
+        }
+        if (approveBtn.getAttribute("data-mixed-domain-hold") === "true") {
+          approveBtn.disabled = !ackEl.checked;
+        }
       }
 
       function swapPaneChildren(targetId, nextDoc, preserveScroll) {
@@ -1731,6 +1780,7 @@
         const selectedId = mainEl.getAttribute("data-selected-thread-id") || "";
         syncAriaCurrent(selectedId);
         syncDocumentTitle();
+        syncMixedDomainApproveGate();
 
         if (!opts.fromBackgroundSynthesis && mainEl.getAttribute("data-needs-synthesis") === "true" && selectedId) {
           triggerBackgroundSynthesis(selectedId);
@@ -1853,6 +1903,14 @@
         loadWorkspaceUrl(window.location.href, false);
       });
 
+      mainEl.addEventListener("change", function (ev) {
+        const target = ev.target instanceof HTMLInputElement ? ev.target : null;
+        if (!target || target.id !== "desktop-ack-mixed-domain") {
+          return;
+        }
+        syncMixedDomainApproveGate();
+      });
+
       mainEl.addEventListener("submit", async function (ev) {
         const form = ev.target instanceof HTMLFormElement ? ev.target : null;
         if (!form || (form.getAttribute("method") || "").toLowerCase() !== "post") {
@@ -1873,6 +1931,12 @@
         const fd = new FormData(form);
         if (submitter && "name" in submitter && submitter.name) {
           fd.set(submitter.name, submitter.value || "");
+        }
+        if (form.getAttribute("data-form") === "desktop-approve") {
+          const mixedAck = document.getElementById("desktop-ack-mixed-domain");
+          if (mixedAck instanceof HTMLInputElement && mixedAck.checked) {
+            fd.set("acknowledge_mixed_domain", "true");
+          }
         }
         const params = new URLSearchParams();
         for (const [k, v] of fd.entries()) {
@@ -1945,6 +2009,7 @@
       });
 
       syncDocumentTitle();
+      syncMixedDomainApproveGate();
       const initialTid = mainEl.getAttribute("data-selected-thread-id") || "";
       if (initialTid && mainEl.getAttribute("data-needs-synthesis") === "true") {
         triggerBackgroundSynthesis(initialTid);

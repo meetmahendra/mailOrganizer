@@ -200,6 +200,46 @@ def extract_cloud_drive_urls(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(urls))
 
 
+def _canon_addr(raw: str) -> str:
+    """Canonicalize an email handle, stripping optional RFC display-name angle brackets (`Name <addr>`)."""
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    if "<" in txt and ">" in txt:
+        txt = txt.split("<", 1)[1].split(">", 1)[0].strip()
+    if txt.lower().startswith("mailto:"):
+        txt = txt[7:].strip()
+    if not txt:
+        return ""
+    return canonicalize_handle(txt).strip().lower()
+
+
+def are_all_external_recipients_preexisting(
+    visible_handles: Sequence[str],
+    *,
+    owned_domains: Collection[str] = (),
+    preexisting_thread_handles: Sequence[str] = (),
+) -> bool:
+    """Return True iff `preexisting_thread_handles` is non-empty and every external handle in `visible_handles` was already on the thread (`PROC-C16`)."""
+    owned_dom_set = {d.strip().lower() for d in owned_domains if d and d.strip()}
+    known_set = {
+        ch
+        for raw_h in preexisting_thread_handles
+        if (ch := _canon_addr(raw_h))
+    }
+    if not known_set:
+        return False
+    ext_handles: list[str] = []
+    for raw_vis in visible_handles:
+        ch = _canon_addr(raw_vis)
+        if not ch:
+            continue
+        dom = domain_of(ch).strip().lower()
+        if dom and dom not in owned_dom_set:
+            ext_handles.append(ch)
+    return all(h in known_set for h in ext_handles)
+
+
 def verify_bcc_and_hard_send_gates_on_text(
     *,
     subject: str,
@@ -370,6 +410,8 @@ def _evaluate_seven_gates_pure(
     unshared_urls: Sequence[str],
     owned_domains: Collection[str],
     owner_override_text: str = "",
+    preexisting_thread_handles: Sequence[str] = (),
+    acknowledge_mixed_domain: bool = False,
 ) -> dict[str, object]:
     body = draft.body_text or ""
     subj_and_body = f"{draft.subject}\n{body}"
@@ -601,14 +643,22 @@ def _evaluate_seven_gates_pure(
         and _ATTACHMENT_PROMISE_RE.search(body) is not None
     )
 
-    # ── GATE-7: Mixed External Domain Blast-Radius Check ─────────────────────
+    # ── GATE-7: Mixed External Domain Blast-Radius Check (`PROC-C16`) ────────
+    _ = acknowledge_mixed_domain
     owned_dom_set = {d.strip().lower() for d in owned_domains if d.strip()}
     ext_domains = {
-        domain_of(h)
+        domain_of(_canon_addr(h))
         for h in visible_out
-        if domain_of(h) and domain_of(h) not in owned_dom_set
+        if domain_of(_canon_addr(h)) and domain_of(_canon_addr(h)) not in owned_dom_set
     }
-    mixed_dom = len(ext_domains) >= 2
+    if len(ext_domains) >= 2 and are_all_external_recipients_preexisting(
+        visible_out,
+        owned_domains=owned_domains,
+        preexisting_thread_handles=preexisting_thread_handles,
+    ):
+        mixed_dom = False
+    else:
+        mixed_dom = len(ext_domains) >= 2
 
     return {
         "gate2_ok": gate2_ok,
@@ -660,6 +710,8 @@ async def verify_outbound_draft_safety(
     inference_port: TriEngineInferencePort | None = None,
     trusted_context_xml: str = "",
     owner_override_text: str = "",
+    preexisting_thread_handles: Sequence[str] = (),
+    acknowledge_mixed_domain: bool = False,
     now_utc: datetime | None = None,
 ) -> SafetyVerificationReport:
     """Execute 7-Gate post-LLM safety verification (`PROC-C07`) with `<= 1` `SYS2_SAFETY_REPAIR` retry."""
@@ -722,6 +774,8 @@ async def verify_outbound_draft_safety(
         unshared_urls=unshared_urls,
         owned_domains=owned_domains,
         owner_override_text=owner_override_text,
+        preexisting_thread_handles=preexisting_thread_handles,
+        acknowledge_mixed_domain=acknowledge_mixed_domain,
     )
 
     repair_calls = 0
@@ -784,6 +838,8 @@ async def verify_outbound_draft_safety(
                 unshared_urls=unshared_urls,
                 owned_domains=owned_domains,
                 owner_override_text=owner_override_text,
+                preexisting_thread_handles=preexisting_thread_handles,
+                acknowledge_mixed_domain=acknowledge_mixed_domain,
             )
             soft_gates_passed = bool(
                 eval_res["gate2_ok"] and eval_res["gate3_ok"] and eval_res["gate4_ok"]
@@ -839,7 +895,7 @@ async def verify_outbound_draft_safety(
         and updated_draft.draft_mode != DraftMode.OWNER_WORDS_TALKING_POINTS
         and not missing_att
         and len(unshared_tuple) == 0
-        and not mixed_dom
+        and (not mixed_dom or acknowledge_mixed_domain)
         and not has_stale_volatile_or_wiki
     )
 
@@ -874,12 +930,14 @@ async def verify_outbound_draft_safety(
     )
 
 
+_evaluate_deterministic_gates = _evaluate_seven_gates_pure
 proc_c07_verify_safety = verify_outbound_draft_safety
 
 __all__ = [
     "BccConfidentialityViolationError",
     "FORBIDDEN_AI_CLICHES",
     "SafetyVerificationReport",
+    "are_all_external_recipients_preexisting",
     "extract_cloud_drive_urls",
     "verify_bcc_and_hard_send_gates_on_text",
     "verify_outbound_draft_safety",

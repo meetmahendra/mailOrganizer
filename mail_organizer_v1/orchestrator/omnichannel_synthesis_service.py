@@ -37,6 +37,7 @@ from mail_organizer_v1.contracts.enums import (
     DekScope,
     EpistemicStatus,
     EventDirection,
+    MemoryTier,
     PriorityLane,
     RelationshipTier,
     ThreadWorkflowState,
@@ -52,6 +53,7 @@ from mail_organizer_v1.contracts.envelopes import (
     has_explicit_parameter_token,
     slot_matches_facets,
 )
+from mail_organizer_v1.contracts.errors import VaultIntegrityOrTamperError
 from mail_organizer_v1.contracts.ports import (
     FullThreadHydrationPort,
     MailProviderPort,
@@ -62,6 +64,7 @@ from mail_organizer_v1.contracts.ports import (
 from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys, is_public_webmail_domain
 from mail_organizer_v1.domain.triage_decision_policy import (
     extract_bounced_recipient_handles,
+    is_allowlisted_portal_console_sender,
     is_delivery_bounce_notice,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import compute_root_claim_hash
@@ -76,9 +79,11 @@ from mail_organizer_v1.normalizers.spoken_normalizer import normalize_spoken_tra
 from mail_organizer_v1.platform_ext.vault_pool import format_utc_iso, parse_utc_iso
 from mail_organizer_v1.storage.repositories import (
     ContactAndIdentityRepo,
+    InteractionEventRecord,
     ProjectAndSituationRepo,
     SemanticAtomAndFactRepo,
     ThreadAndEventRepo,
+    ThreadRecord,
     VaultProfileAndConsentRepo,
     canonicalize_handle,
 )
@@ -93,6 +98,8 @@ from mail_organizer_v1.storage.vault_models import (
 
 def is_automated_notification_subject(subject: str, sender_handle: str = "") -> bool:
     """Return `True` for automated system notices (`GSTR-*`, `E-Way Bill`, bank alerts, newsletters)."""
+    if sender_handle and is_allowlisted_portal_console_sender(sender_handle, subject):
+        return True
     if is_automated_system_notice(subject, sender_handle):
         return True
     low = (subject or "").lower()
@@ -143,6 +150,122 @@ class OmnichannelSynthesisService:
         self._mail_port = mail_port
         self._clock: ClockPort = clock if clock is not None else SystemUtcClock()
 
+    @staticmethod
+    def _personal_unlocked(keys: UnlockedVaultKeys) -> bool:
+        return keys.dek_personal is not None and not keys.is_break_glass_handover
+
+    def _list_thread_events_resilient(
+        self,
+        t_repo: ThreadAndEventRepo,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        thread_id: str,
+    ) -> list[InteractionEventRecord]:
+        try:
+            return t_repo.list_thread_events(thread_id)
+        except VaultIntegrityOrTamperError:
+            stmt = select(InteractionEventModel).where(
+                InteractionEventModel.thread_id == thread_id
+            )
+            if not self._personal_unlocked(keys):
+                stmt = stmt.where(InteractionEventModel.dek_scope == DekScope.WORK.value)
+            stmt = stmt.order_by(
+                InteractionEventModel.occurred_at_utc.asc(),
+                InteractionEventModel.event_id.asc(),
+            )
+            out: list[InteractionEventRecord] = []
+            for row in session.scalars(stmt).all():
+                try:
+                    out.append(t_repo._decode_event(row))
+                except VaultIntegrityOrTamperError:
+                    continue
+            return out
+
+    def _list_threads_by_zone_resilient(
+        self,
+        t_repo: ThreadAndEventRepo,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        ui_zone: UiZone | None = None,
+    ) -> list[ThreadRecord]:
+        try:
+            return t_repo.list_threads_by_zone(ui_zone)
+        except VaultIntegrityOrTamperError:
+            stmt = select(ThreadModel)
+            if ui_zone is not None:
+                stmt = stmt.where(ThreadModel.ui_zone == ui_zone.value)
+            if not self._personal_unlocked(keys):
+                stmt = stmt.where(ThreadModel.dek_scope == DekScope.WORK.value)
+            stmt = stmt.order_by(ThreadModel.updated_at_utc.desc())
+            out: list[ThreadRecord] = []
+            for row in session.scalars(stmt).all():
+                try:
+                    out.append(t_repo._decode_thread(row))
+                except VaultIntegrityOrTamperError:
+                    continue
+            return out
+
+    def _list_situation_hot_atoms_resilient(
+        self,
+        a_repo: SemanticAtomAndFactRepo,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        situation_id: str,
+    ) -> list[SemanticAtomDto]:
+        try:
+            return a_repo.list_situation_hot_atoms(situation_id)
+        except VaultIntegrityOrTamperError:
+            stmt = select(SemanticAtomModel).where(
+                SemanticAtomModel.situation_id == situation_id,
+                SemanticAtomModel.memory_tier != MemoryTier.CONDENSED_ARCHIVE.value,
+                SemanticAtomModel.valid_until_utc.is_(None),
+            )
+            if not self._personal_unlocked(keys):
+                stmt = stmt.where(SemanticAtomModel.dek_scope == DekScope.WORK.value)
+            stmt = stmt.order_by(
+                SemanticAtomModel.activation_score.desc(),
+                SemanticAtomModel.valid_from_utc.desc(),
+            )
+            out: list[SemanticAtomDto] = []
+            for row in session.scalars(stmt).all():
+                try:
+                    out.append(a_repo._decode_atom(row))
+                except VaultIntegrityOrTamperError:
+                    continue
+            return out
+
+    def _get_active_atoms_for_slot_resilient(
+        self,
+        a_repo: SemanticAtomAndFactRepo,
+        session: Session,
+        keys: UnlockedVaultKeys,
+        entity_slot_key: str,
+        *,
+        situation_id: str | None = None,
+    ) -> list[SemanticAtomDto]:
+        try:
+            return a_repo.get_active_atoms_for_slot(
+                entity_slot_key, situation_id=situation_id
+            )
+        except VaultIntegrityOrTamperError:
+            slot_hmac = self._cipher.blind_hmac(entity_slot_key, keys.k_hmac)
+            stmt = select(SemanticAtomModel).where(
+                SemanticAtomModel.entity_slot_hmac == slot_hmac,
+                SemanticAtomModel.valid_until_utc.is_(None),
+            )
+            if situation_id is not None:
+                stmt = stmt.where(SemanticAtomModel.situation_id == situation_id)
+            if not self._personal_unlocked(keys):
+                stmt = stmt.where(SemanticAtomModel.dek_scope == DekScope.WORK.value)
+            stmt = stmt.order_by(SemanticAtomModel.valid_from_utc.desc())
+            out: list[SemanticAtomDto] = []
+            for row in session.scalars(stmt).all():
+                try:
+                    out.append(a_repo._decode_atom(row))
+                except VaultIntegrityOrTamperError:
+                    continue
+            return out
+
     async def verify_active_threads_with_jev(
         self,
         tenant_id: str,
@@ -165,8 +288,16 @@ class OmnichannelSynthesisService:
             )
             sits_by_proj: dict[str, list[tuple[str, str]]] = {}
             for s_row in r_h.session.scalars(select(SituationModel)).all():
+                if (
+                    s_row.dek_scope == DekScope.PERSONAL.value
+                    and not self._personal_unlocked(r_keys)
+                ):
+                    continue
                 if s_row.project_id:
-                    s_rec = p_repo.get_situation(s_row.situation_id)
+                    try:
+                        s_rec = p_repo.get_situation(s_row.situation_id)
+                    except VaultIntegrityOrTamperError:
+                        continue
                     if s_rec is not None:
                         sits_by_proj.setdefault(s_row.project_id, []).append(
                             (s_rec.situation_id, s_rec.canonical_title)
@@ -179,12 +310,22 @@ class OmnichannelSynthesisService:
                     ThreadModel.project_id.is_not(None),
                 )
             ).all():
+                if (
+                    t_row.dek_scope == DekScope.PERSONAL.value
+                    and not self._personal_unlocked(r_keys)
+                ):
+                    continue
                 assert t_row.project_id is not None
                 cand_sits = sits_by_proj.get(t_row.project_id, [])
                 if len(cand_sits) < 2:
                     continue
-                t_dto = t_repo._decode_thread(t_row)
-                evs = t_repo.list_thread_events(t_dto.thread_id)
+                try:
+                    t_dto = t_repo._decode_thread(t_row)
+                except VaultIntegrityOrTamperError:
+                    continue
+                evs = self._list_thread_events_resilient(
+                    t_repo, r_h.session, r_keys, t_dto.thread_id
+                )
                 inb_evs = [e for e in evs if e.direction == EventDirection.INBOUND]
                 latest_txt = (
                     inb_evs[-1].normalized_text
@@ -263,14 +404,22 @@ class OmnichannelSynthesisService:
             ev_row = r_h.session.get(InteractionEventModel, event_id)
             if ev_row is None:
                 return False
-            ev = t_repo._decode_event(ev_row)
-            thr = t_repo.get_thread_by_id(ev.thread_id)
+            try:
+                ev = t_repo._decode_event(ev_row)
+                thr = t_repo.get_thread_by_id(ev.thread_id)
+            except VaultIntegrityOrTamperError:
+                return False
             if thr is None:
                 return False
 
-            sender_c = (
-                c_repo.get_by_id(ev.sender_contact_id) if ev.sender_contact_id else None
-            )
+            try:
+                sender_c = (
+                    c_repo.get_by_id(ev.sender_contact_id)
+                    if ev.sender_contact_id
+                    else None
+                )
+            except VaultIntegrityOrTamperError:
+                sender_c = None
             ov_sh = str(thr.overlay_meta.get("sender_handle") or "").strip()
             ov_sn = str(thr.overlay_meta.get("sender_display_name") or "").strip()
             s_handle = (
@@ -287,7 +436,10 @@ class OmnichannelSynthesisService:
                 if sender_c is not None
                 else (ov_sn or s_handle)
             )
-            prof = p_repo.get_user_profile(uid)
+            try:
+                prof = p_repo.get_user_profile(uid)
+            except VaultIntegrityOrTamperError:
+                prof = None
             owner_aliases = prof.self_aliases if prof is not None else ()
             owner_to = tuple(a for a in owner_aliases if "@" in a)[:1]
 
@@ -350,11 +502,14 @@ class OmnichannelSynthesisService:
                 occurred_at_utc=ev.occurred_at_utc,
             )
 
-        res = await self._envelope_processor(
-            rebuilt_env,
-            allow_resynthesize_existing=True,
-            existing_event_id=event_id,
-        )
+        try:
+            res = await self._envelope_processor(
+                rebuilt_env,
+                allow_resynthesize_existing=True,
+                existing_event_id=event_id,
+            )
+        except VaultIntegrityOrTamperError:
+            return False
         return not bool(res.get("sys2_degraded", False))
 
     async def resynthesize_single_thread_from_vault(
@@ -373,8 +528,13 @@ class OmnichannelSynthesisService:
         ) as r_h:
             r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
             t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
-            thr = t_repo.get_thread_by_id(thread_id)
-            evs = t_repo.list_thread_events(thread_id)
+            try:
+                thr = t_repo.get_thread_by_id(thread_id)
+            except VaultIntegrityOrTamperError:
+                return False
+            evs = self._list_thread_events_resilient(
+                t_repo, r_h.session, r_keys, thread_id
+            )
             if not evs:
                 return False
             subj = thr.subject if thr is not None else ""
@@ -708,14 +868,20 @@ class OmnichannelSynthesisService:
             p_repo = VaultProfileAndConsentRepo(
                 r_sess, self._cipher, r_keys, clock=self._clock
             )
-            thr = t_repo.get_thread_by_id(thread_id)
+            try:
+                thr = t_repo.get_thread_by_id(thread_id)
+            except VaultIntegrityOrTamperError:
+                return False
             if thr is None or not thr.situation_id:
                 return False
             sit_id = thr.situation_id
             proj_id = thr.project_id
             thr_scope = thr.dek_scope
 
-            prof = p_repo.get_user_profile(uid)
+            try:
+                prof = p_repo.get_user_profile(uid)
+            except VaultIntegrityOrTamperError:
+                prof = None
             self_aliases = prof.self_aliases if prof is not None else ()
             owned_domains = prof.owned_domains if prof is not None else ()
             self_set = {canonicalize_handle(h) for h in self_aliases if h.strip()}
@@ -732,7 +898,9 @@ class OmnichannelSynthesisService:
 
             sit_atoms = [
                 a
-                for a in a_repo.list_situation_hot_atoms(sit_id)
+                for a in self._list_situation_hot_atoms_resilient(
+                    a_repo, r_sess, r_keys, sit_id
+                )
                 if not a.entity_slot_key.startswith("cmt_slot:")
             ]
             latest_atom_utc = max((a.valid_from_utc for a in sit_atoms), default=None)
@@ -761,9 +929,15 @@ class OmnichannelSynthesisService:
             for ev_row in ev_rows:
                 if thr_scope == DekScope.WORK and ev_row.dek_scope == DekScope.PERSONAL.value:
                     continue
-                if ev_row.dek_scope == DekScope.PERSONAL.value and r_keys.dek_personal is None:
+                if (
+                    ev_row.dek_scope == DekScope.PERSONAL.value
+                    and not self._personal_unlocked(r_keys)
+                ):
                     continue
-                ev_dto = t_repo._decode_event(ev_row)
+                try:
+                    ev_dto = t_repo._decode_event(ev_row)
+                except VaultIntegrityOrTamperError:
+                    continue
                 if latest_atom_utc is not None and ev_dto.occurred_at_utc <= latest_atom_utc:
                     continue
                 if prior_marker_utc is not None and ev_dto.occurred_at_utc <= prior_marker_utc:
@@ -775,7 +949,10 @@ class OmnichannelSynthesisService:
                 is_internal = ev_dto.direction == EventDirection.OUTBOUND
                 spk_name = "Owner / Team"
                 if not is_internal and ev_dto.sender_contact_id:
-                    c_rec = c_repo.get_by_id(ev_dto.sender_contact_id)
+                    try:
+                        c_rec = c_repo.get_by_id(ev_dto.sender_contact_id)
+                    except VaultIntegrityOrTamperError:
+                        c_rec = None
                     if c_rec is not None:
                         ch_p = canonicalize_handle(c_rec.primary_handle)
                         p_dom = ch_p.rsplit("@", 1)[1].lower() if "@" in ch_p else ""
@@ -868,8 +1045,8 @@ class OmnichannelSynthesisService:
                             if slot_facet != "general_alignment"
                             else "project_update"
                         )
-                    exact_priors = w_a_repo.get_active_atoms_for_slot(
-                        raw_slot, situation_id=sit_id
+                    exact_priors = self._get_active_atoms_for_slot_resilient(
+                        w_a_repo, w_sess, w_keys, raw_slot, situation_id=sit_id
                     )
                     if exact_priors:
                         slot_priors = exact_priors
@@ -877,7 +1054,9 @@ class OmnichannelSynthesisService:
                     else:
                         active_sit_now = [
                             a
-                            for a in w_a_repo.list_situation_hot_atoms(sit_id)
+                            for a in self._list_situation_hot_atoms_resilient(
+                                w_a_repo, w_sess, w_keys, sit_id
+                            )
                             if not a.entity_slot_key.startswith("cmt_slot:")
                         ]
                         fam_new = canonicalize_slot_family_within_situation(raw_slot)
@@ -942,17 +1121,24 @@ class OmnichannelSynthesisService:
             all_sit_atom_rows = w_sess.scalars(
                 select(SemanticAtomModel).where(SemanticAtomModel.situation_id == sit_id)
             ).all()
-            decoded_all_sit = [
-                w_a_repo._decode_atom(ar)
-                for ar in all_sit_atom_rows
-                if not (
-                    ar.dek_scope == DekScope.PERSONAL.value and w_keys.dek_personal is None
-                )
-            ]
+            decoded_all_sit: list[SemanticAtomDto] = []
+            for ar in all_sit_atom_rows:
+                if (
+                    ar.dek_scope == DekScope.PERSONAL.value
+                    and not self._personal_unlocked(w_keys)
+                ):
+                    continue
+                try:
+                    decoded_all_sit.append(w_a_repo._decode_atom(ar))
+                except VaultIntegrityOrTamperError:
+                    continue
             new_cnt_rev = extract_cnt_rev_diff_rows(
                 SemanticAtomGraph.from_atoms(decoded_all_sit)
             )
-            cur_thr = w_t_repo.get_thread_by_id(thread_id)
+            try:
+                cur_thr = w_t_repo.get_thread_by_id(thread_id)
+            except VaultIntegrityOrTamperError:
+                cur_thr = None
             if cur_thr is not None:
                 merged_ov = dict(cur_thr.overlay_meta)
                 merged_ov["internal_corrob_backfilled_upto_utc"] = format_utc_iso(
@@ -1001,10 +1187,18 @@ class OmnichannelSynthesisService:
 
         async with lock:
             if (clean_tid, uid) not in self._reconciled_users:
-                await self._zero_llm_reconciler(clean_tid, uid)
-            return await self.backfill_unsynthesized_internal_corroboration_atoms(
-                clean_tid, uid, thread_id
-            )
+                try:
+                    await self._zero_llm_reconciler(clean_tid, uid)
+                except VaultIntegrityOrTamperError:
+                    pass
+                finally:
+                    self._reconciled_users.add((clean_tid, uid))
+            try:
+                return await self.backfill_unsynthesized_internal_corroboration_atoms(
+                    clean_tid, uid, thread_id
+                )
+            except VaultIntegrityOrTamperError:
+                return False
 
     async def synthesize_thread_with_omnichannel_context(
         self,
@@ -1020,11 +1214,21 @@ class OmnichannelSynthesisService:
 
         async with lock:
             if (clean_tid, uid) not in self._reconciled_users:
-                await self._zero_llm_reconciler(clean_tid, uid)
+                try:
+                    await self._zero_llm_reconciler(clean_tid, uid)
+                except VaultIntegrityOrTamperError:
+                    pass
+                finally:
+                    self._reconciled_users.add((clean_tid, uid))
 
-            backfilled_corrob = await self.backfill_unsynthesized_internal_corroboration_atoms(
-                clean_tid, uid, thread_id
-            )
+            try:
+                backfilled_corrob = (
+                    await self.backfill_unsynthesized_internal_corroboration_atoms(
+                        clean_tid, uid, thread_id
+                    )
+                )
+            except VaultIntegrityOrTamperError:
+                backfilled_corrob = False
 
             need_target = False
             async with self._vault_pool.acquire_user_session(
@@ -1032,10 +1236,15 @@ class OmnichannelSynthesisService:
             ) as r_h:
                 r_keys: UnlockedVaultKeys = getattr(r_h, "keys")
                 t_repo = ThreadAndEventRepo(r_h.session, self._cipher, r_keys, clock=self._clock)
-                thr = t_repo.get_thread_by_id(thread_id)
+                try:
+                    thr = t_repo.get_thread_by_id(thread_id)
+                except VaultIntegrityOrTamperError:
+                    return False
                 if thr is None:
                     return False
-                evs = t_repo.list_thread_events(thread_id)
+                evs = self._list_thread_events_resilient(
+                    t_repo, r_h.session, r_keys, thread_id
+                )
                 if not evs:
                     return False
                 inb_evs = [e for e in evs if e.direction == EventDirection.INBOUND]
@@ -1054,9 +1263,12 @@ class OmnichannelSynthesisService:
 
             # `process_omnichannel_envelope` already runs situation-local `consolidate_duplicate_unanswered_nudges`
             # and atom graph diff extraction, avoiding a second full-vault write-lock sweep on every card open.
-            ok = await self.resynthesize_single_thread_from_vault(
-                clean_tid, uid, thread_id
-            )
+            try:
+                ok = await self.resynthesize_single_thread_from_vault(
+                    clean_tid, uid, thread_id
+                )
+            except VaultIntegrityOrTamperError:
+                ok = False
             return ok or backfilled_corrob
 
     async def sweep_capped_pending_synthesis_for_user(
@@ -1070,7 +1282,12 @@ class OmnichannelSynthesisService:
         coord = (clean_tid, uid)
 
         if coord not in self._reconciled_users:
-            await self._zero_llm_reconciler(clean_tid, uid)
+            try:
+                await self._zero_llm_reconciler(clean_tid, uid)
+            except VaultIntegrityOrTamperError:
+                pass
+            finally:
+                self._reconciled_users.add(coord)
 
         used = self._auto_synthesized_counts.get(coord, 0)
         remaining = self._max_auto_synthesis_threads - used
@@ -1088,10 +1305,15 @@ class OmnichannelSynthesisService:
             )
             aq_threads = [
                 t
-                for t in t_repo.list_threads_by_zone(UiZone.ACTION_QUEUE)
+                for t in self._list_threads_by_zone_resilient(
+                    t_repo, r_h.session, r_keys, UiZone.ACTION_QUEUE
+                )
                 if t.channel == ChannelKind.EMAIL
                 and t.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
-                and not is_automated_notification_subject(t.subject)
+                and not is_automated_notification_subject(
+                    t.subject,
+                    str(t.overlay_meta.get("sender_handle") or ""),
+                )
             ]
 
             project_channels: dict[str, set[str]] = {}
@@ -1111,7 +1333,10 @@ class OmnichannelSynthesisService:
                     if len(p_chs) > 1:
                         multi_score = len(p_chs)
                 if t.situation_id is not None:
-                    sit = p_repo.get_situation(t.situation_id)
+                    try:
+                        sit = p_repo.get_situation(t.situation_id)
+                    except VaultIntegrityOrTamperError:
+                        sit = None
                     if sit is not None and len(sit.sources_badge) > 1:
                         multi_score = max(multi_score, len(sit.sources_badge))
                 scored.append((multi_score, t.updated_at_utc, t.thread_id))
@@ -1120,9 +1345,12 @@ class OmnichannelSynthesisService:
 
         synthesized_now = 0
         for cid in candidate_ids:
-            ok = await self.synthesize_thread_with_omnichannel_context(
-                clean_tid, uid, cid
-            )
+            try:
+                ok = await self.synthesize_thread_with_omnichannel_context(
+                    clean_tid, uid, cid
+                )
+            except VaultIntegrityOrTamperError:
+                continue
             if not ok:
                 break
             synthesized_now += 1

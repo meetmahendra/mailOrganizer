@@ -64,6 +64,7 @@ from mail_organizer_v1.cognition import (
 from mail_organizer_v1.contracts import (
     AtomKind,
     BccReplyLeakBlockedError,
+    CardKind,
     ChannelKind,
     ColdSubkind,
     CommitmentDirection,
@@ -114,10 +115,20 @@ from mail_organizer_v1.contracts import (
     UrgencyTier,
     VoiceGistPill,
 )
+from mail_organizer_v1.domain.triage_decision_policy import (
+    classify_card_kind,
+    compute_default_reply_all_recipients,
+    evaluate_triage_policy,
+    extract_alert_series_info,
+    is_allowlisted_portal_console_sender,
+    is_draft_eligible_for_thread,
+    is_series_terminal_notice,
+)
 from mail_organizer_v1.drafting import (
     FULL_POLISHED_DRAFT,
     BayesianCohortStyleProfiler,
     BccConfidentialityViolationError,
+    are_all_external_recipients_preexisting,
     compose_occasion_note,
     compose_team_cascade_draft,
     compose_voice_gist_draft,
@@ -1578,6 +1589,143 @@ async def test_safety_verifier_bcc_dq2_dq4_dq5_attachments_links_and_single_repa
             is_dispatch_attempt=True,
         )
     assert link_exc.value.http_status == 422
+
+
+@pytest.mark.asyncio
+async def test_proc_c16_gate7_preexisting_participants_override_and_portal_console_alert_rule() -> None:
+    # 1. are_all_external_recipients_preexisting helper
+    assert (
+        are_all_external_recipients_preexisting(
+            ("priya@enterprise.io", "counsel@external-law.com", "staff@acme.com"),
+            owned_domains=("acme.com",),
+            preexisting_thread_handles=(
+                "Priya Nair <Priya@Enterprise.io>",
+                "Counsel <COUNSEL@external-law.com>",
+            ),
+        )
+        is True
+    )
+    assert (
+        are_all_external_recipients_preexisting(
+            ("priya@enterprise.io", "new-party@third.org"),
+            owned_domains=("acme.com",),
+            preexisting_thread_handles=("priya@enterprise.io",),
+        )
+        is False
+    )
+    assert (
+        are_all_external_recipients_preexisting(
+            ("priya@enterprise.io", "counsel@external-law.com"),
+            owned_domains=("acme.com",),
+            preexisting_thread_handles=(),
+        )
+        is False
+    )
+
+    # 2. GATE-7 exemption when all external recipients were pre-existing on the inbound thread
+    clean_multi_draft = _make_staged_draft(
+        "Dear Priya,\n\nConfirmed revised price of INR 450000 for 2026-06-25.\n\nBest regards,",
+        to_handles=("priya@enterprise.io",),
+        cc_handles=("counsel@external-law.com", "ops@acme.com"),
+    )
+    preexisting_rep = await verify_outbound_draft_safety(
+        clean_multi_draft,
+        owned_domains=("acme.com",),
+        preexisting_thread_handles=(
+            "Priya Nair <priya@enterprise.io>",
+            "counsel@external-law.com",
+            "owner@acme.com",
+        ),
+    )
+    assert preexisting_rep.gate7_mixed_domain_warning is False
+    assert preexisting_rep.verified_draft.mixed_domain_warning is False
+    assert preexisting_rep.allow_one_tap_approve is True
+
+    # Newly added third-party external recipient triggers mixed_domain_warning & blocks 1-tap unless acknowledged
+    new_party_rep = await verify_outbound_draft_safety(
+        clean_multi_draft,
+        owned_domains=("acme.com",),
+        preexisting_thread_handles=("priya@enterprise.io", "owner@acme.com"),
+    )
+    assert new_party_rep.gate7_mixed_domain_warning is True
+    assert new_party_rep.verified_draft.mixed_domain_warning is True
+    assert new_party_rep.allow_one_tap_approve is False
+
+    ack_rep = await verify_outbound_draft_safety(
+        clean_multi_draft,
+        owned_domains=("acme.com",),
+        preexisting_thread_handles=("priya@enterprise.io", "owner@acme.com"),
+        acknowledge_mixed_domain=True,
+    )
+    assert ack_rep.gate7_mixed_domain_warning is True
+    assert ack_rep.allow_one_tap_approve is True
+
+    # 3. Allowlisted portal console sender -> automated ALERT, 0 reply draft
+    bima_sender = "Bima Central <info@bimacentral.camsrepository.com>"
+    bima_subj = "Action Required. Verify your contact details on Bima Central"
+    assert is_allowlisted_portal_console_sender(bima_sender, bima_subj) is True
+    assert is_allowlisted_portal_console_sender("alerts@sub.console.cloud.google.com") is True
+    assert is_allowlisted_portal_console_sender("priya@gmail.com") is False
+
+    assert extract_alert_series_info(bima_sender, bima_subj) == (
+        "series:bimacentral.camsrepository.com:account_verification",
+        90,
+    )
+    assert (
+        is_series_terminal_notice(
+            bima_sender,
+            "Your account verification is complete on Bima Central",
+        )
+        is True
+    )
+    assert (
+        is_draft_eligible_for_thread(
+            ui_zone=UiZone.ACTION_QUEUE,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            to_handles=(bima_sender,),
+            sender_handle=bima_sender,
+        )
+        is False
+    )
+    bima_dec = evaluate_triage_policy(
+        subject=bima_subj,
+        body_text="Please verify your contact details at https://bimacentral.camsrepository.com/verify",
+        sender_handle=bima_sender,
+    )
+    assert bima_dec.ui_zone == UiZone.ACTION_QUEUE
+    assert bima_dec.sender_is_automated is True
+    assert bima_dec.draft_eligible is False
+    assert (
+        classify_card_kind(
+            ui_zone=bima_dec.ui_zone,
+            draft_eligible=bima_dec.draft_eligible,
+            sender_is_automated=bima_dec.sender_is_automated,
+            series_key=bima_dec.series_key,
+            risk_flags=bima_dec.risk_flags,
+        )
+        == CardKind.ALERT
+    )
+
+    # 4. compute_default_reply_all_recipients with excluded_handles & portal console pruning
+    ra_pruned = compute_default_reply_all_recipients(
+        sender_handle="alice@client.com",
+        thread_to_handles=("owner@acme.com", "bob@client.com"),
+        thread_cc_handles=("carol@partner.com", "dave@partner.com", bima_sender),
+        self_aliases=("owner@acme.com",),
+        excluded_handles=("bob@client.com", "carol@partner.com"),
+    )
+    assert ra_pruned.to_handles == ("alice@client.com",)
+    assert ra_pruned.cc_handles == ("dave@partner.com",)
+    assert ra_pruned.is_reply_all is True
+
+    ra_sole_fallback = compute_default_reply_all_recipients(
+        sender_handle="alice@client.com",
+        thread_to_handles=("owner@acme.com",),
+        self_aliases=("owner@acme.com",),
+        excluded_handles=("alice@client.com",),
+    )
+    assert ra_sole_fallback.to_handles == ("alice@client.com",)
+    assert ra_sole_fallback.cc_handles == ()
 
 
 # ============================================================================

@@ -2,6 +2,9 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.16 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.11.0 → **1.12.0** | Updates Pass 4C pointer to `STEP_04C v1.8` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.11` |
+| v2.0.16 | `STEP_04C_..._ALGORITHMS` | 1.7.0 → **1.8.0** | Adds `PROC-C16`: `GATE-7` pre-existing inbound thread participant exemption (`JRN-52` preserved for newly added multi-domain recipients) + allowlisted portal console sender `CardKind.ALERT` eligibility (`info@bimacentral.camsrepository.com`, etc.) |
+| v2.0.16 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.10.0 → **1.11.0** | Reversible `mixed-domain` confirmation override checkbox (Mobile & Desktop Pane 4), `Retry AI draft` default Reply-All + sticky `excluded_reply_handles`, alphanumeric trailing-digit handle humanization, and single-click Fullscreen + Android Back-gesture sheet guard + WhatsApp Custom Tab Chrome breakout |
 | v2.0.15 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.10.0 → **1.11.0** | Updates Pass 4C pointer to `STEP_04C v1.7` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.10` |
 | v2.0.15 | `STEP_04C_..._ALGORITHMS` | 1.6.0 → **1.7.0** | Adds `PROC-C15`: pure `compute_default_reply_all_recipients` (default Reply-All across thread `To`/`Cc`, preserving BCC & Private-1:1 Reply-Only locks and pruning `self_aliases`, `bounced_recipients`, and automated `noreply@`) |
 | v2.0.15 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.9.0 → **1.10.0** | Zero-install First-Tap `requestFullscreen` + top-bar `⛶` toggle + `mo2_fs_user_exited` session memory + `navigateCardAjax` `<main>` swap + mobile outer-scroll sticky dock fallback; compact single-line recipient header, `[ Reply All (N) | Reply Only (1) ]` toggle, and removable member name chips across Mobile & Desktop Pane 4 |

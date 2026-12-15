@@ -145,6 +145,38 @@ def _canon_email(raw: str) -> str:
     return txt
 
 
+_ALLOWLISTED_SOURCE_CONSOLE_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "console.cloud.google.com",
+        "myaccount.google.com",
+        "payments.google.com",
+        "admin.google.com",
+        "play.google.com",
+        "developers.facebook.com",
+        "business.facebook.com",
+        "bimacentral.camsrepository.com",
+    }
+)
+
+
+def is_allowlisted_portal_console_sender(
+    sender_handle: str,
+    subject: str = "",
+    body_text: str = "",
+) -> bool:
+    """Return True when `sender_handle` belongs to an allowlisted portal console host (`PROC-C16`)."""
+    _ = (subject, body_text)
+    sender_c = _canon_email(sender_handle)
+    if not sender_c or "@" not in sender_c:
+        return False
+    dom = sender_c.rsplit("@", 1)[1].strip().lower()
+    if not dom:
+        return False
+    if dom in _ALLOWLISTED_SOURCE_CONSOLE_HOSTS:
+        return True
+    return any(dom.endswith(f".{host}") for host in _ALLOWLISTED_SOURCE_CONSOLE_HOSTS)
+
+
 def extract_triage_risk_flags(
     subject: str,
     body_text: str,
@@ -194,7 +226,9 @@ def extract_alert_series_info(
     low_subj = subj.lower()
     if not sender_c:
         return None
-    is_auto = is_automated_or_noreply_handle(sender_c)
+    is_auto = is_automated_or_noreply_handle(sender_c) or is_allowlisted_portal_console_sender(
+        sender_c, subj
+    )
     spend_match = _RE_SPEND_CAP_PCT.search(subj)
     if spend_match is not None or "spend cap" in low_subj or "budget reached" in low_subj:
         pct = int(spend_match.group(1)) if spend_match is not None else 0
@@ -235,7 +269,10 @@ _RE_SERIES_TERMINAL_BLOCK: Final = re.compile(
 def is_series_terminal_notice(sender_handle: str, subject: str) -> bool:
     """`PROC-C11`: automated-sender subject that closes an alert series (`verification is complete`)."""
     sender_c = _canon_email(sender_handle)
-    if not sender_c or not is_automated_or_noreply_handle(sender_c):
+    if not sender_c or not (
+        is_automated_or_noreply_handle(sender_c)
+        or is_allowlisted_portal_console_sender(sender_c, subject)
+    ):
         return False
     subj = subject or ""
     if _RE_SERIES_TERMINAL_BLOCK.search(subj) is not None:
@@ -299,10 +336,16 @@ def is_draft_eligible_for_thread(
     if series_escalated_non_reply:
         return False
     if channel == ChannelKind.EMAIL:
-        if sender_handle and is_automated_or_noreply_handle(sender_handle):
+        if sender_handle and (
+            is_automated_or_noreply_handle(sender_handle)
+            or is_allowlisted_portal_console_sender(sender_handle)
+        ):
             return False
         reply_targets = [h for h in to_handles if _canon_email(h)]
-        if reply_targets and all(is_automated_or_noreply_handle(h) for h in reply_targets):
+        if reply_targets and all(
+            is_automated_or_noreply_handle(h) or is_allowlisted_portal_console_sender(h)
+            for h in reply_targets
+        ):
             return False
     return True
 
@@ -396,7 +439,10 @@ def evaluate_triage_policy(
 ) -> TriagePolicyDecision:
     """Evaluate single shared Decision Gate + Invariant Enforcement for both bootstrap & polling."""
     risk_flags = extract_triage_risk_flags(subject, body_text, contact_tier=contact_tier)
-    sender_is_auto = is_automated_or_noreply_handle(sender_handle)
+    sender_is_auto = bool(
+        is_automated_or_noreply_handle(sender_handle)
+        or is_allowlisted_portal_console_sender(sender_handle, subject, body_text)
+    )
     fingerprint = compute_triage_fingerprint(sender_handle, subject, body_text)
     series_info = extract_alert_series_info(sender_handle, subject)
     series_key = series_info[0] if series_info is not None else None
@@ -690,18 +736,6 @@ def evaluate_monotonic_reopen_promotion(
     return (True, "+".join(triggers))
 
 
-_ALLOWLISTED_SOURCE_CONSOLE_HOSTS: Final[frozenset[str]] = frozenset(
-    {
-        "console.cloud.google.com",
-        "myaccount.google.com",
-        "payments.google.com",
-        "admin.google.com",
-        "play.google.com",
-        "developers.facebook.com",
-        "business.facebook.com",
-        "bimacentral.camsrepository.com",
-    }
-)
 _SOURCE_HOST_LABELS: Final[dict[str, str]] = {
     "console.cloud.google.com": "Open Google Cloud",
     "myaccount.google.com": "Open Google Account",
@@ -1326,15 +1360,22 @@ def compute_default_reply_all_recipients(
     thread_cc_handles: Sequence[str] = (),
     self_aliases: Sequence[str] = (),
     bounced_recipients: Sequence[str] = (),
+    excluded_handles: Sequence[str] = (),
     is_bcc_recipient: bool = False,
     is_private_1to1: bool = False,
     reply_all_requested: bool = True,
 ) -> DefaultReplyRecipients:
-    """Derive default Reply-All `To`/`Cc` handles while enforcing BCC, 1:1, self-alias & bounce locks (`PROC-C15`)."""
+    """Derive default Reply-All `To`/`Cc` handles while enforcing BCC, 1:1, self-alias, bounce & exclusion locks (`PROC-C15` / `PROC-C16`)."""
     self_set = {_canon_email(a) for a in self_aliases if _canon_email(a)}
     bounce_set = {_canon_email(b) for b in bounced_recipients if _canon_email(b)}
+    excluded_set = {_canon_email(e) for e in excluded_handles if _canon_email(e)}
 
-    def _eligible_email(raw: str, *, allow_placeholder: bool = False) -> str:
+    def _eligible_email(
+        raw: str,
+        *,
+        allow_placeholder: bool = False,
+        ignore_excluded: bool = False,
+    ) -> str:
         c = _canon_email(raw)
         if not c:
             return ""
@@ -1342,7 +1383,9 @@ def compute_default_reply_all_recipients(
             return ""
         if c in self_set or c in bounce_set:
             return ""
-        if is_automated_or_noreply_handle(c):
+        if not ignore_excluded and c in excluded_set:
+            return ""
+        if is_automated_or_noreply_handle(c) or is_allowlisted_portal_console_sender(c):
             return ""
         local_part = c.partition("@")[0]
         if local_part in {"mailer-daemon", "postmaster"}:
@@ -1356,15 +1399,33 @@ def compute_default_reply_all_recipients(
             if primary_to:
                 break
     if not primary_to:
+        # Keep primary sender (or sole To recipient) when excluding it would leave to_handles empty
+        primary_to = _eligible_email(sender_handle, ignore_excluded=True)
+        if not primary_to:
+            for cand_to in thread_to_handles:
+                primary_to = _eligible_email(cand_to, ignore_excluded=True)
+                if primary_to:
+                    break
+    if not primary_to:
         fallback_sender = _canon_email(sender_handle)
-        if fallback_sender and fallback_sender != "counterparty@example.com":
+        if (
+            fallback_sender
+            and fallback_sender != "counterparty@example.com"
+            and fallback_sender not in self_set
+        ):
             primary_to = fallback_sender
         else:
             for cand_to in thread_to_handles:
                 fb_to = _canon_email(cand_to)
-                if fb_to and fb_to not in self_set:
+                if fb_to and fb_to not in self_set and fb_to not in excluded_set:
                     primary_to = fb_to
                     break
+            if not primary_to:
+                for cand_to in thread_to_handles:
+                    fb_to = _canon_email(cand_to)
+                    if fb_to and fb_to not in self_set:
+                        primary_to = fb_to
+                        break
             if not primary_to and fallback_sender:
                 primary_to = fallback_sender
 
@@ -1429,6 +1490,7 @@ __all__ = [
     "choose_series_lead",
     "SeriesLeadChoice",
     "is_automated_or_noreply_handle",
+    "is_allowlisted_portal_console_sender",
     "is_delivery_bounce_notice",
     "extract_bounced_recipient_handles",
     "extract_clean_delta_and_reference",

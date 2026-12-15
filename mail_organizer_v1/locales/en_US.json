@@ -304,7 +304,9 @@
         "recipients_mode_group_aria": "Reply recipient mode",
         "remove_recipient_aria": "Remove {name}",
         "remove_recipient_glyph": "×",
-        "bcc_lock_compact_badge": "Reply Only · BCC Lock"
+        "bcc_lock_compact_badge": "Reply Only · BCC Lock",
+        "mixed_domain_confirm_checkbox_label": "Confirm sending across multiple external domains",
+        "open_chrome_fullscreen_aria": "Open in Chrome fullscreen"
       },
       "vocal_brief": {
         "page_title": "Elvis Hands-Free Vocal Brief",
@@ -441,7 +443,8 @@
         "meeting_transcript_label": "Meeting Notes or Transcript Text",
         "meeting_audio_label": "Optional Audio Recording (<= 25 MB, processed in RAM only)",
         "meeting_consent_checkbox": "I confirm all participants consented to recording & AI summary processing (DPDP Act).",
-        "meeting_submit_btn": "Transcribe & Link to Situation"
+        "meeting_submit_btn": "Transcribe & Link to Situation",
+        "mixed_domain_confirm_checkbox_label": "Confirm sending across multiple external domains"
       },
       "admin": {
         "page_title": "Mail Organizer — Zero-Content Admin & Continuity Console",

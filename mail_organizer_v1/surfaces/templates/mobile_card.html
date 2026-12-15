@@ -740,6 +740,33 @@
       border-color: var(--warn-border);
       color: var(--warn-fg);
     }
+    .hold-override-check {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      margin-block-start: 0.45rem;
+      min-block-size: max(2.75rem, var(--target-size));
+    }
+    .hold-override-check input[type="checkbox"] {
+      accent-color: var(--primary);
+      inline-size: 1.2rem;
+      aspect-ratio: 1;
+      margin: 0;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .hold-override-check input[type="checkbox"]:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .hold-override-check label {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 2.75rem;
+      font-size: 0.82rem;
+      font-weight: 650;
+      cursor: pointer;
+    }
     .crop-preview {
       max-inline-size: 100%;
       block-size: auto;
@@ -1485,6 +1512,21 @@
     {% endif %}
   </main>
   {% else %}
+  {% set has_overridable_hold = (
+    has_amount_mismatch_hold
+    or card.complexity_mode.value == "VISUAL_CROP_REVIEW_REQUIRED"
+    or (card.staged_draft and card.staged_draft.unshared_cloud_link_warning)
+    or (card.staged_draft and card.staged_draft.mixed_domain_warning)
+  ) %}
+  {% set has_non_overridable_lock = (
+    superseded_by_external_send
+    or missing_promised_attachment
+    or card.complexity_mode.value in ("HIGH_DELTA_ROLLUP", "LAPTOP_HANDOFF_REQUIRED")
+    or (not card.staged_draft)
+    or (card.staged_draft and card.staged_draft.status.value != "STAGED")
+    or (card.staged_draft and card.staged_draft.draft_mode.value == "OWNER_WORDS_TALKING_POINTS")
+    or ((not card.allow_one_tap_approve) and (not has_overridable_hold))
+  ) %}
   <main
     id="resq-mobile-card"
     class="resq-shell"
@@ -1494,6 +1536,7 @@
     data-etag="{{ etag }}"
     data-csrf-token="{{ csrf_token }}"
     data-complexity-mode="{{ card.complexity_mode.value }}"
+    data-non-overridable-lock="{{ 'true' if has_non_overridable_lock else 'false' }}"
     data-needs-synthesis="{{ 'true' if needs_background_synthesis else 'false' }}"
     data-prev-card-url="{{ prev_card_url or '' }}"
     data-next-card-url="{{ next_card_url or '' }}"
@@ -1566,6 +1609,8 @@
             aria-pressed="false"
             aria-label="{{ t('apps.mail_organizer.mobile_card.fullscreen_toggle_aria') }}"
             title="{{ t('apps.mail_organizer.mobile_card.fullscreen_toggle_aria') }}"
+            data-fullscreen-aria="{{ t('apps.mail_organizer.mobile_card.fullscreen_toggle_aria') }}"
+            data-open-chrome-aria="{{ t('apps.mail_organizer.mobile_card.open_chrome_fullscreen_aria') }}"
             data-ui-guard="resq-fullscreen-toggle"
           ><span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.fullscreen_glyph') }}</span></button>
         </div>
@@ -1941,6 +1986,10 @@
               <section class="inline-guard inline-guard--warn" role="alert" data-ui-guard="mixed-domain-warning">
                 <strong>{{ t('apps.mail_organizer.holds.mixed_domain_heading') }}</strong>
                 <p>{{ t('apps.mail_organizer.holds.mixed_domain_body') }}</p>
+                <div class="hold-override-check">
+                  <input type="checkbox" id="inline-ack-mixed-domain" value="true">
+                  <label for="inline-ack-mixed-domain">{{ t('apps.mail_organizer.mobile_card.mixed_domain_confirm_checkbox_label') }}</label>
+                </div>
               </section>
               {% endif %}
 
@@ -2155,6 +2204,9 @@
               {% if card.staged_draft.unshared_cloud_link_warning %}
               <input type="hidden" name="unshared_link_action" id="ribbon-synced-unshared-action" value="BLOCK_AWAITING_CHOICE">
               {% endif %}
+              {% if card.staged_draft.mixed_domain_warning %}
+              <input type="hidden" name="acknowledge_mixed_domain" id="ribbon-synced-ack-mixed-domain" value="">
+              {% endif %}
               <button
                 type="submit"
                 name="dispatch_mode"
@@ -2170,7 +2222,7 @@
             {% else %}
             <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" name="reply_all" value="false" class="btn-primary-cta">
+              <button type="submit" class="btn-primary-cta">
                 <span>{{ t('apps.mail_organizer.mobile_card.retry_ai_draft_primary') }}</span>
                 <span class="btn-sub">{{ t('apps.mail_organizer.mobile_card.retry_ai_draft_sub') }}</span>
               </button>
@@ -2623,6 +2675,12 @@
             <label for="draft-body-preview"><strong>{{ t('apps.mail_organizer.mobile_card.draft_body_label') }}</strong></label>
             <textarea id="draft-body-preview" name="edited_owner_body" rows="6">{{ card.staged_draft.body_text }}</textarea>
           </div>
+          {% if card.staged_draft.mixed_domain_warning %}
+          <div class="hold-override-check">
+            <input type="checkbox" name="acknowledge_mixed_domain" id="dialog-ack-mixed-domain" value="true">
+            <label for="dialog-ack-mixed-domain">{{ t('apps.mail_organizer.mobile_card.mixed_domain_confirm_checkbox_label') }}</label>
+          </div>
+          {% endif %}
           <div class="btn-grid" style="margin-block-start: 0.6rem;">
             <button type="submit" name="dispatch_mode" value="SEND_30S_UNDO" class="btn-primary-cta" {% if not card.allow_one_tap_approve %}disabled aria-disabled="true"{% endif %}>
               <span>{{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=undo_window_seconds) }}</span>
@@ -2680,7 +2738,45 @@
       let undoTimerId = null;
       let statusToastTimer = null;
       let wasFullscreenActive = Boolean(document.fullscreenElement);
+      let fsRequestInFlight = false;
+      let explicitFsExitRequested = false;
       let ajaxNavInFlight = false;
+
+      function isAndroidUserAgent() {
+        try {
+          return /Android/i.test((window.navigator && window.navigator.userAgent) || "");
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function isCoarseOrMobileViewport() {
+        try {
+          if (isAndroidUserAgent()) return true;
+          return Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function isNativeFullscreenSupported() {
+        return Boolean(
+          document.fullscreenEnabled &&
+          document.documentElement &&
+          typeof document.documentElement.requestFullscreen === "function"
+        );
+      }
+
+      function openExternalChromeIntentFallback() {
+        if (!isAndroidUserAgent()) return;
+        const loc = window.location;
+        const scheme = (loc.protocol || "https:").replace(":", "") || "https";
+        const intentUrl =
+          `intent://${loc.host}${loc.pathname}${loc.search}` +
+          `#Intent;scheme=${scheme};package=com.android.chrome;` +
+          `S.browser_fallback_url=${encodeURIComponent(loc.href)};end`;
+        window.location.assign(intentUrl);
+      }
 
       function isStandaloneDisplayMode() {
         try {
@@ -2716,17 +2812,63 @@
       function syncFullscreenButtonState() {
         const fsBtn = document.getElementById("resq-fullscreen-btn");
         if (!fsBtn) return;
-        const canFullscreen = Boolean(
-          document.fullscreenEnabled &&
-          typeof document.documentElement.requestFullscreen === "function" &&
-          !isStandaloneDisplayMode()
-        );
-        if (!canFullscreen) {
+        if (isStandaloneDisplayMode()) {
+          fsBtn.hidden = true;
+          return;
+        }
+        const nativeFs = isNativeFullscreenSupported();
+        const mobileOrCoarse = isCoarseOrMobileViewport();
+        if (!nativeFs && !mobileOrCoarse) {
           fsBtn.hidden = true;
           return;
         }
         fsBtn.hidden = false;
         fsBtn.setAttribute("aria-pressed", document.fullscreenElement ? "true" : "false");
+        if (!nativeFs && isAndroidUserAgent()) {
+          const chromeAria = fsBtn.dataset.openChromeAria || fsBtn.getAttribute("aria-label") || "";
+          if (chromeAria) {
+            fsBtn.setAttribute("aria-label", chromeAria);
+            fsBtn.setAttribute("title", chromeAria);
+          }
+        } else if (fsBtn.dataset.fullscreenAria) {
+          fsBtn.setAttribute("aria-label", fsBtn.dataset.fullscreenAria);
+          fsBtn.setAttribute("title", fsBtn.dataset.fullscreenAria);
+        }
+      }
+
+      function requestDeckFullscreen(withAndroidFallback) {
+        if (fsRequestInFlight || document.fullscreenElement) return;
+        if (!isNativeFullscreenSupported()) {
+          if (withAndroidFallback && isAndroidUserAgent()) {
+            openExternalChromeIntentFallback();
+          }
+          return;
+        }
+        fsRequestInFlight = true;
+        let reqPromise;
+        try {
+          reqPromise = document.documentElement.requestFullscreen({ navigationUI: "hide" });
+        } catch (_syncErr) {
+          fsRequestInFlight = false;
+          if (withAndroidFallback && isAndroidUserAgent()) {
+            openExternalChromeIntentFallback();
+          }
+          return;
+        }
+        if (reqPromise && typeof reqPromise.then === "function") {
+          reqPromise
+            .catch(() => {
+              if (withAndroidFallback && isAndroidUserAgent()) {
+                openExternalChromeIntentFallback();
+              }
+            })
+            .finally(() => {
+              fsRequestInFlight = false;
+              syncFullscreenButtonState();
+            });
+        } else {
+          fsRequestInFlight = false;
+        }
       }
 
       function tryAutoEnterFullscreenOnFirstGesture(ev) {
@@ -2734,29 +2876,31 @@
           return;
         }
         if (
-          !document.fullscreenEnabled ||
-          typeof document.documentElement.requestFullscreen !== "function" ||
+          fsRequestInFlight ||
+          !isNativeFullscreenSupported() ||
           isStandaloneDisplayMode() ||
           document.fullscreenElement ||
           hasUserExitedFullscreenInSession()
         ) {
           return;
         }
-        document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+        requestDeckFullscreen(false);
       }
 
       document.addEventListener("fullscreenchange", () => {
         const isNowFs = Boolean(document.fullscreenElement);
         if (wasFullscreenActive && !isNowFs) {
-          setUserExitedFullscreenInSession(true);
+          if (explicitFsExitRequested) {
+            setUserExitedFullscreenInSession(true);
+          }
+          explicitFsExitRequested = false;
         } else if (isNowFs) {
-          wasFullscreenActive = true;
+          explicitFsExitRequested = false;
         }
         wasFullscreenActive = isNowFs;
         syncFullscreenButtonState();
       });
-      document.addEventListener("pointerup", tryAutoEnterFullscreenOnFirstGesture, { capture: true, passive: true });
-      document.addEventListener("click", tryAutoEnterFullscreenOnFirstGesture, { capture: true, passive: true });
+      document.addEventListener("click", tryAutoEnterFullscreenOnFirstGesture, { capture: true });
 
       /* Passive Thumb Detection Engine (3-signal + 3-gesture hysteresis + 220ms settle) */
       let thumbGestureWindow = [];
@@ -3231,11 +3375,24 @@
         const fsBtn = document.getElementById("resq-fullscreen-btn");
         fsBtn?.addEventListener("click", () => {
           if (document.fullscreenElement) {
+            explicitFsExitRequested = true;
             setUserExitedFullscreenInSession(true);
-            document.exitFullscreen?.().catch(() => {});
-          } else if (typeof document.documentElement.requestFullscreen === "function") {
-            setUserExitedFullscreenInSession(false);
-            document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+            document.exitFullscreen?.().catch(() => {
+              explicitFsExitRequested = false;
+            });
+            return;
+          }
+          explicitFsExitRequested = false;
+          setUserExitedFullscreenInSession(false);
+          if (isNativeFullscreenSupported()) {
+            requestDeckFullscreen(true);
+          } else if (isAndroidUserAgent()) {
+            const chromeAria = fsBtn.dataset.openChromeAria || fsBtn.getAttribute("aria-label") || "";
+            if (chromeAria) {
+              fsBtn.setAttribute("aria-label", chromeAria);
+              fsBtn.setAttribute("title", chromeAria);
+            }
+            openExternalChromeIntentFallback();
           }
         });
 
@@ -3386,21 +3543,53 @@
         const syncedAck = document.getElementById("ribbon-synced-ack-mismatch");
         const linkSelect = document.getElementById("unshared-link-action");
         const syncedLink = document.getElementById("ribbon-synced-unshared-action");
+        const inlineMixedChk = document.getElementById("inline-ack-mixed-domain");
+        const dialogMixedChk = document.getElementById("dialog-ack-mixed-domain");
+        const syncedMixed = document.getElementById("ribbon-synced-ack-mixed-domain");
+        const nonOverridableLock = mainEl.dataset.nonOverridableLock === "true";
 
         function syncHoldOverrideState() {
           if (syncedAck && ackBox) syncedAck.value = ackBox.checked ? "true" : "";
           if (syncedLink && linkSelect) syncedLink.value = linkSelect.value;
+          const hasMixedDomainHold = Boolean(inlineMixedChk || dialogMixedChk);
+          const isMixedChecked = Boolean(
+            (inlineMixedChk && inlineMixedChk.checked) ||
+            (dialogMixedChk && dialogMixedChk.checked)
+          );
+          if (inlineMixedChk && inlineMixedChk.checked !== isMixedChecked) {
+            inlineMixedChk.checked = isMixedChecked;
+          }
+          if (dialogMixedChk && dialogMixedChk.checked !== isMixedChecked) {
+            dialogMixedChk.checked = isMixedChecked;
+          }
+          if (syncedMixed) {
+            syncedMixed.value = isMixedChecked ? "true" : "";
+          }
           const mismatchOk = !ackBox || ackBox.checked;
-          const linkOk = !linkSelect || linkSelect.value !== "BLOCK_AWAITING_CHOICE";
-          if ((ackBox || linkSelect) && mismatchOk && linkOk) {
+          const unsharedOk = !linkSelect || linkSelect.value !== "BLOCK_AWAITING_CHOICE";
+          const mixedDomainOk = !hasMixedDomainHold || isMixedChecked;
+          if (ackBox || linkSelect || hasMixedDomainHold) {
+            const canEnable = !nonOverridableLock && mismatchOk && unsharedOk && mixedDomainOk;
             approveBtns.forEach((b) => {
-              b.disabled = false;
-              b.removeAttribute("aria-disabled");
+              b.disabled = !canEnable;
+              if (canEnable) {
+                b.removeAttribute("aria-disabled");
+              } else {
+                b.setAttribute("aria-disabled", "true");
+              }
             });
           }
         }
         ackBox?.addEventListener("change", syncHoldOverrideState);
         linkSelect?.addEventListener("change", syncHoldOverrideState);
+        inlineMixedChk?.addEventListener("change", () => {
+          if (dialogMixedChk) dialogMixedChk.checked = inlineMixedChk.checked;
+          syncHoldOverrideState();
+        });
+        dialogMixedChk?.addEventListener("change", () => {
+          if (inlineMixedChk) inlineMixedChk.checked = dialogMixedChk.checked;
+          syncHoldOverrideState();
+        });
 
         /* Voice Dictation Studio Handlers */
         const micBtn = document.getElementById("voice-mic-toggle-btn");

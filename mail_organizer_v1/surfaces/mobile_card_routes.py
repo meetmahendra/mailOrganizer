@@ -72,6 +72,7 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     extract_bounced_recipient_handles,
     extract_safe_source_url,
     group_similar_threads,
+    is_allowlisted_portal_console_sender,
     is_delivery_bounce_notice,
     is_draft_eligible_for_thread,
     series_group_key_for_thread,
@@ -169,6 +170,7 @@ from mail_organizer_v1.domain.thread_state_machine import (
 )
 from mail_organizer_v1.drafting.bayesian_style import resolve_owner_display_name
 from mail_organizer_v1.drafting.safety_verifier import (
+    are_all_external_recipients_preexisting,
     extract_cloud_drive_urls,
     verify_bcc_and_hard_send_gates_on_text,
     verify_outbound_draft_safety,
@@ -334,6 +336,24 @@ def _truncate_word_safe(text: str, max_chars: int = 68) -> str:
     return f"{window.rstrip(' ,;:-—·')}…"
 
 
+_HUMANIZE_ALPHA_DIGITS_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z]+)\d+$")
+_HUMANIZE_ACRONYMS: Final[frozenset[str]] = frozenset(
+    {"crm", "hr", "it", "qa", "pr", "ops", "vip", "ai", "erp", "gst", "kyc"}
+)
+
+
+def _is_raw_handle_or_alnum_token(name_val: str, canonical_addr: str) -> bool:
+    """Return True when `name_val` is empty, equals the email handle, or is a single alphanumeric+digits token."""
+    cleaned = (name_val or "").strip()
+    if not cleaned or "<" in cleaned:
+        return True
+    if cleaned.casefold() in {"counterparty", (canonical_addr or "").strip().casefold()}:
+        return True
+    if " " not in cleaned and _HUMANIZE_ALPHA_DIGITS_RE.match(cleaned) is not None:
+        return True
+    return False
+
+
 def _derive_clean_sender_display(
     raw_name: str | None,
     raw_handle: str | None,
@@ -341,16 +361,20 @@ def _derive_clean_sender_display(
     """Return `(clean_display_name, distinct_handle)` so `From:` never prints `email (email)`."""
     name_clean = (raw_name or "").strip()
     handle_clean = (raw_handle or "").strip()
-    if (
-        not name_clean
-        or name_clean.casefold() in {"counterparty", handle_clean.casefold()}
-    ) and "@" in handle_clean:
+    if _is_raw_handle_or_alnum_token(name_clean, handle_clean) and "@" in handle_clean:
         local_part = handle_clean.partition("@")[0]
-        tokens = [
-            tok.capitalize()
-            for tok in re.split(r"[._+\-]+", local_part)
-            if tok and not tok.isdigit()
-        ]
+        tokens: list[str] = []
+        for raw_tok in re.split(r"[._+\-]+", local_part):
+            if not raw_tok or raw_tok.isdigit():
+                continue
+            m_alnum = _HUMANIZE_ALPHA_DIGITS_RE.match(raw_tok)
+            alpha_tok = m_alnum.group(1) if m_alnum is not None else raw_tok
+            if not alpha_tok:
+                continue
+            if alpha_tok.lower() in _HUMANIZE_ACRONYMS:
+                tokens.append(alpha_tok.upper())
+            else:
+                tokens.append(alpha_tok.capitalize())
         if tokens:
             name_clean = " ".join(tokens)
     if not name_clean:
@@ -373,6 +397,32 @@ def _split_inline_rfc_name_and_handle(raw_value: str | None) -> tuple[str, str]:
     return "", canonicalize_handle(txt)
 
 
+def _collect_self_aliases_with_overlay(
+    base_aliases: Iterable[str],
+    overlay_meta: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Combine profile `self_aliases` with any `delivered_to` / `x_original_to` owner handles in `overlay_meta`."""
+    out: list[str] = []
+    for raw_a in base_aliases:
+        if str(raw_a).strip():
+            _, ca = _split_inline_rfc_name_and_handle(str(raw_a))
+            if ca and ca not in out:
+                out.append(ca)
+    for hdr_key in ("delivered_to", "x_original_to"):
+        raw_hdr = overlay_meta.get(hdr_key)
+        if isinstance(raw_hdr, str) and raw_hdr.strip():
+            _, ch = _split_inline_rfc_name_and_handle(raw_hdr)
+            if ch and ch not in out:
+                out.append(ch)
+        elif isinstance(raw_hdr, (list, tuple)):
+            for item in raw_hdr:
+                if str(item).strip():
+                    _, ch = _split_inline_rfc_name_and_handle(str(item))
+                    if ch and ch not in out:
+                        out.append(ch)
+    return tuple(out)
+
+
 def _resolve_recipient_chips(
     contact_repo: ContactAndIdentityRepo,
     *,
@@ -381,7 +431,7 @@ def _resolve_recipient_chips(
     primary_sender_handle: str = "",
     fallback_sender_name: str = "",
 ) -> dict[str, Any]:
-    """Resolve `To` and `Cc` handles into clean human member chips & 1-line compact header (`v2.0.15`)."""
+    """Resolve `To` and `Cc` handles into clean human member chips & 1-line compact header (`v2.0.16`)."""
     primary_canon = canonicalize_handle(primary_sender_handle) if primary_sender_handle else ""
 
     def _build_raw_chip(raw_h: str, field_kind: str) -> dict[str, Any] | None:
@@ -393,18 +443,16 @@ def _resolve_recipient_chips(
         if (
             c_rec is not None
             and c_rec.display_name
-            and c_rec.display_name.strip()
-            and "<" not in c_rec.display_name
-            and c_rec.display_name.strip().casefold() not in {"counterparty", canon_h.casefold()}
+            and not _is_raw_handle_or_alnum_token(c_rec.display_name, canon_h)
         ):
             cand_name = c_rec.display_name.strip()
-        elif inline_name and inline_name.casefold() not in {"counterparty", canon_h.casefold()}:
+        elif inline_name and not _is_raw_handle_or_alnum_token(inline_name, canon_h):
             cand_name = inline_name
         elif (
             primary_canon
             and canon_h == primary_canon
             and fallback_sender_name.strip()
-            and fallback_sender_name.strip().casefold() not in {"counterparty", canon_h.casefold()}
+            and not _is_raw_handle_or_alnum_token(fallback_sender_name, canon_h)
         ):
             cand_name = fallback_sender_name.strip()
 
@@ -2073,11 +2121,135 @@ class MobileCardSurfaceService:
                     now_utc=now_utc,
                 )
 
+            raw_synth_evs = thr_repo.list_thread_events(thread.thread_id)
+            latest_body_text = "\n".join(
+                f"{e.raw_body or ''}\n{e.normalized_text or ''}" for e in raw_synth_evs[-2:]
+            ).strip()
+            raw_risk_flags = tuple(str(r) for r in (thread.overlay_meta.get("risk_flags") or ()))
+            portal_auto = is_allowlisted_portal_console_sender(
+                overlay.sender_handle or "",
+                thread.subject or "",
+                latest_body_text,
+            )
+            sender_is_auto = bool(thread.overlay_meta.get("sender_is_automated")) or portal_auto
+            draft_eligible_flag = (
+                False
+                if portal_auto
+                else is_draft_eligible_for_thread(
+                    ui_zone=thread.ui_zone,
+                    recipient_action=thread.recipient_action,
+                    to_handles=[overlay.sender_handle] if overlay.sender_handle else [],
+                    sender_handle=overlay.sender_handle or "",
+                    channel=thread.channel,
+                    series_escalated_non_reply=bool(
+                        sender_is_auto
+                        and (
+                            "critical_state_change" in raw_risk_flags
+                            or int(thread.overlay_meta.get("series_severity") or 0) >= 90
+                        )
+                    ),
+                    workflow_state=thread.workflow_state,
+                    allow_sent_waiting_followup=True,
+                )
+            )
+            card_kind = classify_card_kind(
+                ui_zone=thread.ui_zone,
+                draft_eligible=draft_eligible_flag,
+                sender_is_automated=sender_is_auto,
+                series_key=str(thread.overlay_meta.get("series_key") or "") or None,
+                risk_flags=raw_risk_flags,
+            )
+
+            # Self-Heal B: Suppress failed-draft state on allowlisted portal / non-reply ALERT cards
+            if (
+                (card_kind == CardKind.ALERT or not draft_eligible_flag)
+                and draft is not None
+                and draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+            ):
+                draft = None
+
             missing_att = bool(
                 draft is not None
                 and len(draft.attached_vault_ids) == 0
                 and has_promised_attachment_cue(draft.body_text)
             )
+
+            # Self-Heal A: Clear false-positive mixed_domain_warning when all external recipients were pre-existing on the thread
+            heal_prof_repo = VaultProfileAndConsentRepo(
+                session, self._cipher, keys, clock=self._clock
+            )
+            heal_user_prof = heal_prof_repo.get_user_profile(claims.user_id)
+            heal_owned_domains = heal_user_prof.owned_domains if heal_user_prof is not None else ()
+            heal_meta_to = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("to_handles") or ())
+                if str(h).strip()
+            )
+            heal_meta_cc = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("cc_handles") or ())
+                if str(h).strip()
+            )
+            heal_preexisting_handles = (overlay.sender_handle, *heal_meta_to, *heal_meta_cc)
+            if (
+                draft is not None
+                and draft.mixed_domain_warning
+                and are_all_external_recipients_preexisting(
+                    (*draft.to_handles, *draft.cc_handles),
+                    owned_domains=heal_owned_domains,
+                    preexisting_thread_handles=heal_preexisting_handles,
+                )
+            ):
+                draft_row_heal = session.get(StagedDraftModel, draft.draft_id)
+                if draft_row_heal is not None:
+                    draft_row_heal.mixed_domain_warning = 0
+                    session.flush()
+                draft = draft.model_copy(update={"mixed_domain_warning": False})
+                can_restore_1tap = bool(
+                    draft_eligible_flag
+                    and comp_eval.allow_one_tap_approve
+                    and not has_amount_mismatch_hold
+                    and not superseded_external
+                    and not thread.is_bcc_recipient
+                    and draft.status == DraftStatus.STAGED
+                    and draft.draft_mode != DraftMode.OWNER_WORDS_TALKING_POINTS
+                    and not draft.unshared_cloud_link_warning
+                    and not missing_att
+                )
+                if not thread.allow_one_tap_approve and can_restore_1tap:
+                    ext_tid_heal = str(
+                        thread.overlay_meta.get("external_thread_id")
+                        or thread.external_thread_id
+                        or overlay.external_thread_id
+                        or f"ext:{thread.thread_id}"
+                    )
+                    thread = thr_repo.upsert_thread(
+                        external_thread_id=ext_tid_heal,
+                        channel=thread.channel,
+                        dek_scope=thread.dek_scope,
+                        ui_zone=thread.ui_zone,
+                        workflow_state=thread.workflow_state,
+                        recipient_action=thread.recipient_action,
+                        urgency_tier=thread.urgency_tier,
+                        subject=thread.subject,
+                        project_id=thread.project_id,
+                        situation_id=thread.situation_id,
+                        managerial_mode=thread.managerial_mode,
+                        ball_in_court=thread.ball_in_court,
+                        pre_t0_bucket=thread.pre_t0_bucket,
+                        is_bcc_recipient=thread.is_bcc_recipient,
+                        allow_one_tap_approve=True,
+                        sla_due_utc=thread.sla_due_utc,
+                        resurface_at_utc=thread.resurface_at_utc,
+                        desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                        card_summary=thread.card_summary,
+                        precomputed_diff=thread.precomputed_diff,
+                        cnt_rev_rows=thread.cnt_rev_rows,
+                        loss_aversion_banner=thread.loss_aversion_banner,
+                        overlay_meta=thread.overlay_meta,
+                        thread_id=thread.thread_id,
+                        now_utc=thread.updated_at_utc,
+                    )
 
             allow_reply_all = not thread.is_bcc_recipient
             allow_1tap = bool(
@@ -2176,7 +2348,6 @@ class MobileCardSurfaceService:
                 for ln in thread.overlay_meta.get("dictation_lines", ())
                 if str(ln).strip()
             ]
-            raw_synth_evs = thr_repo.list_thread_events(thread.thread_id)
             inb_synth_evs = [e for e in raw_synth_evs if e.direction == EventDirection.INBOUND]
             latest_synth_ev_id = (
                 (inb_synth_evs[-1] if inb_synth_evs else raw_synth_evs[-1]).event_id
@@ -2184,9 +2355,8 @@ class MobileCardSurfaceService:
                 else ""
             )
             synth_marker = str(thread.overlay_meta.get("sys2_synthesized_event_id") or "")
-            auto_heal_attempted_ver = int(
-                thread.overlay_meta.get("auto_heal_attempted_draft_ver") or 0
-            )
+            raw_auto_heal_ver = thread.overlay_meta.get("auto_heal_attempted_draft_ver")
+            auto_heal_attempted_ver = int(raw_auto_heal_ver or 0)
             needs_background_synthesis = bool(
                 self._on_demand_synthesizer is not None
                 and (
@@ -2203,6 +2373,10 @@ class MobileCardSurfaceService:
                     )
                 )
             )
+            if (card_kind == CardKind.ALERT or not draft_eligible_flag) and (
+                bool((thread.card_summary or "").strip()) or raw_auto_heal_ver is not None
+            ):
+                needs_background_synthesis = False
 
             for cr_row in thread.cnt_rev_rows:
                 cr_dict = cr_row.model_dump(mode="json")
@@ -2851,41 +3025,41 @@ class MobileCardSurfaceService:
                     }
                 )
 
-            raw_risk_flags = tuple(str(r) for r in (thread.overlay_meta.get("risk_flags") or ()))
-            sender_is_auto = bool(thread.overlay_meta.get("sender_is_automated"))
-            draft_eligible_flag = is_draft_eligible_for_thread(
-                ui_zone=thread.ui_zone,
-                recipient_action=thread.recipient_action,
-                to_handles=[overlay.sender_handle] if overlay.sender_handle else [],
-                sender_handle=overlay.sender_handle or "",
-                channel=thread.channel,
-                series_escalated_non_reply=bool(
-                    sender_is_auto and ("critical_state_change" in raw_risk_flags or int(thread.overlay_meta.get("series_severity") or 0) >= 90)
-                ),
-                workflow_state=thread.workflow_state,
-                allow_sent_waiting_followup=True,
-            )
-            card_kind = classify_card_kind(
-                ui_zone=thread.ui_zone,
-                draft_eligible=draft_eligible_flag,
-                sender_is_automated=sender_is_auto,
-                series_key=str(thread.overlay_meta.get("series_key") or "") or None,
-                risk_flags=raw_risk_flags,
-            )
-            latest_body_for_url = ""
+            raw_url_parts: list[str] = [
+                f"{e.raw_body or ''}\n{e.normalized_text or ''}" for e in raw_synth_evs[-3:]
+            ]
             if timeline_events_view:
-                latest_body_for_url = "\n".join(
+                raw_url_parts.extend(
                     str(ev.get("display_text") or "") for ev in timeline_events_view[-2:]
                 )
-            else:
-                raw_evs_url = thr_repo.list_thread_events(thread.thread_id)
-                latest_body_for_url = "\n".join(e.raw_body or e.normalized_text for e in raw_evs_url[-2:])
+            latest_body_for_url = "\n".join(p for p in raw_url_parts if p.strip())
             source_url, source_label = extract_safe_source_url(
                 latest_body_for_url,
                 sender_handle=overlay.sender_handle or "",
                 external_thread_id=thread.external_thread_id,
             )
-            conv_raw_evs = thr_repo.list_thread_events(thread.thread_id)
+            if (
+                portal_auto
+                and source_label == "Open Gmail thread"
+                and "@" in (overlay.sender_handle or "")
+            ):
+                _, portal_canon = _split_inline_rfc_name_and_handle(overlay.sender_handle)
+                if "@" in portal_canon:
+                    p_dom_parts = portal_canon.rsplit("@", 1)[1].split(".")
+                    portal_fallbacks = [
+                        f"https://{'.'.join(p_dom_parts[idx:])}"
+                        for idx in range(len(p_dom_parts) - 1)
+                        if is_allowlisted_portal_console_sender(
+                            f"noreply@{'.'.join(p_dom_parts[idx:])}"
+                        )
+                    ]
+                    if portal_fallbacks:
+                        source_url, source_label = extract_safe_source_url(
+                            "\n".join(reversed(portal_fallbacks)),
+                            sender_handle=overlay.sender_handle or "",
+                            external_thread_id=thread.external_thread_id,
+                        )
+            conv_raw_evs = raw_synth_evs
             if conv_raw_evs:
                 conv_contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
                 conv_prof_repo = VaultProfileAndConsentRepo(session, self._cipher, keys, clock=self._clock)
@@ -3025,7 +3199,15 @@ class MobileCardSurfaceService:
             rcpt_contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
             rcpt_prof_repo = VaultProfileAndConsentRepo(session, self._cipher, keys, clock=self._clock)
             rcpt_cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
-            rcpt_self_aliases = tuple(rcpt_prof_repo.get_self_aliases())
+            rcpt_self_aliases = _collect_self_aliases_with_overlay(
+                rcpt_prof_repo.get_self_aliases(),
+                thread.overlay_meta,
+            )
+            rcpt_excluded_handles = tuple(
+                canonicalize_handle(str(x))
+                for x in (thread.overlay_meta.get("excluded_reply_handles") or ())
+                if str(x).strip()
+            )
             rcpt_primary_c = (
                 rcpt_contact_repo.get_by_handle(overlay.sender_handle)
                 if overlay.sender_handle
@@ -3056,6 +3238,7 @@ class MobileCardSurfaceService:
                 thread_cc_handles=rcpt_seed_cc,
                 self_aliases=rcpt_self_aliases,
                 bounced_recipients=tuple(bounced_recipients),
+                excluded_handles=rcpt_excluded_handles,
                 is_bcc_recipient=thread.is_bcc_recipient,
                 is_private_1to1=rcpt_priv_1to1,
                 reply_all_requested=True,
@@ -3190,8 +3373,13 @@ class MobileCardSurfaceService:
                 return
             upd_meta = dict(thread.overlay_meta)
             upd_meta["auto_heal_attempted_draft_ver"] = int(draft_version)
+            ext_tid = str(
+                thread.overlay_meta.get("external_thread_id")
+                or thread.external_thread_id
+                or f"ext:{thread.thread_id}"
+            )
             thr_repo.upsert_thread(
-                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                external_thread_id=ext_tid,
                 channel=thread.channel,
                 dek_scope=thread.dek_scope,
                 ui_zone=thread.ui_zone,
@@ -3300,7 +3488,10 @@ class MobileCardSurfaceService:
                     },
                 )
 
-            stage_self_aliases = prof_repo.get_self_aliases()
+            stage_self_aliases = _collect_self_aliases_with_overlay(
+                prof_repo.get_self_aliases(),
+                thread.overlay_meta,
+            )
             explicit_cc_clean: tuple[str, ...] | None = (
                 tuple(str(h).strip() for h in cc_handles if str(h).strip())
                 if cc_handles is not None
@@ -3375,9 +3566,29 @@ class MobileCardSurfaceService:
 
             prior_reply_mode = str(thread.overlay_meta.get("reply_mode_explicit") or "")
             reply_mode_to_persist = prior_reply_mode
+            prev_excluded = [
+                canonicalize_handle(str(x))
+                for x in (thread.overlay_meta.get("excluded_reply_handles") or ())
+                if str(x).strip()
+            ]
+            excluded_dirty = False
+            if explicit_to_clean is not None or explicit_cc_clean is not None:
+                readded_handles = {
+                    _split_inline_rfc_name_and_handle(h)[1]
+                    for h in (*(explicit_to_clean or ()), *(explicit_cc_clean or ()))
+                    if str(h).strip()
+                }
+                if any(ex_h in readded_handles for ex_h in prev_excluded):
+                    prev_excluded = [ex_h for ex_h in prev_excluded if ex_h not in readded_handles]
+                    excluded_dirty = True
 
             if remove_recipient_handle is not None and remove_recipient_handle.strip():
-                rem_canon = canonicalize_handle(remove_recipient_handle)
+                _, rem_canon = _split_inline_rfc_name_and_handle(remove_recipient_handle)
+                candidate_excluded = (
+                    list(dict.fromkeys([*prev_excluded, rem_canon]))
+                    if rem_canon
+                    else list(prev_excluded)
+                )
                 if existing is not None and (existing.to_handles or existing.cc_handles):
                     base_to_rem: tuple[str, ...] = existing.to_handles
                     base_cc_rem: tuple[str, ...] = existing.cc_handles
@@ -3388,6 +3599,7 @@ class MobileCardSurfaceService:
                         thread_cc_handles=seed_cc_stage,
                         self_aliases=tuple(stage_self_aliases),
                         bounced_recipients=tuple(bounced_set_stage),
+                        excluded_handles=tuple(candidate_excluded),
                         is_bcc_recipient=thread.is_bcc_recipient,
                         is_private_1to1=has_priv_1to1,
                         reply_all_requested=True,
@@ -3402,6 +3614,12 @@ class MobileCardSurfaceService:
                 )
                 raw_resolved_to = filt_to if filt_to else base_to_rem[:1]
                 raw_resolved_cc = filt_cc
+                remaining_canon = {
+                    canonicalize_handle(h) for h in (*raw_resolved_to, *raw_resolved_cc)
+                }
+                if rem_canon and rem_canon not in remaining_canon:
+                    prev_excluded = candidate_excluded
+                    excluded_dirty = True
                 reply_mode_to_persist = "CUSTOM"
             elif explicit_to_clean is not None:
                 raw_resolved_to = explicit_to_clean
@@ -3414,6 +3632,7 @@ class MobileCardSurfaceService:
                     thread_cc_handles=seed_cc_stage,
                     self_aliases=tuple(stage_self_aliases),
                     bounced_recipients=tuple(bounced_set_stage),
+                    excluded_handles=tuple(prev_excluded),
                     is_bcc_recipient=thread.is_bcc_recipient,
                     is_private_1to1=has_priv_1to1,
                     reply_all_requested=False,
@@ -3428,6 +3647,7 @@ class MobileCardSurfaceService:
                     thread_cc_handles=seed_cc_stage,
                     self_aliases=tuple(stage_self_aliases),
                     bounced_recipients=tuple(bounced_set_stage),
+                    excluded_handles=tuple(prev_excluded),
                     is_bcc_recipient=thread.is_bcc_recipient,
                     is_private_1to1=has_priv_1to1,
                     reply_all_requested=True,
@@ -3457,6 +3677,7 @@ class MobileCardSurfaceService:
                     thread_cc_handles=seed_cc_stage,
                     self_aliases=tuple(stage_self_aliases),
                     bounced_recipients=tuple(bounced_set_stage),
+                    excluded_handles=tuple(prev_excluded),
                     is_bcc_recipient=thread.is_bcc_recipient,
                     is_private_1to1=has_priv_1to1,
                     reply_all_requested=True,
@@ -3717,6 +3938,7 @@ class MobileCardSurfaceService:
             inference_port=self._inference_port,
             trusted_context_xml=atoms_ctx_xml,
             owner_override_text=raw_voice_gist,
+            preexisting_thread_handles=(overlay.sender_handle, *meta_to, *meta_cc),
             now_utc=now_utc,
         )
 
@@ -3766,10 +3988,17 @@ class MobileCardSurfaceService:
                 and not has_blocking_chase
                 and not missing_att_after_stage
             )
+            stage_meta_updates: dict[str, Any] = {}
             if reply_mode_to_persist != prior_reply_mode:
+                stage_meta_updates["reply_mode_explicit"] = reply_mode_to_persist
+            if excluded_dirty:
+                stage_meta_updates["excluded_reply_handles"] = list(
+                    dict.fromkeys(prev_excluded)
+                )
+            if stage_meta_updates:
                 w_thr_repo.update_thread_overlay_meta(
                     thread.thread_id,
-                    {"reply_mode_explicit": reply_mode_to_persist},
+                    stage_meta_updates,
                     now_utc=now_utc,
                 )
             cur_thr_for_unlock = w_thr_repo.get_thread_by_id(thread.thread_id)
@@ -3992,6 +4221,7 @@ class MobileCardSurfaceService:
         exclude_unshared_links: bool = False,
         reply_all: bool = False,
         acknowledge_amount_mismatch: bool = False,
+        acknowledge_mixed_domain: bool = False,
         edited_owner_body: str | None = None,
         if_match: str | None = None,
         surface: str = "mobile",
@@ -4283,18 +4513,90 @@ class MobileCardSurfaceService:
                     details={"invalid_recipients": invalid_rcpts or list(draft.to_handles)},
                 )
 
+            # 6b. GATE-7 Mixed External Domain verification (`HTTP 422` unless pre-existing or acknowledged)
+            app_meta_to = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("to_handles") or ())
+                if str(h).strip()
+            )
+            app_meta_cc = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("cc_handles") or ())
+                if str(h).strip()
+            )
+            preexisting_handles = (overlay.sender_handle, *app_meta_to, *app_meta_cc)
+            dispatch_candidate = draft.model_copy(
+                update={
+                    "to_handles": upgraded_to,
+                    "body_text": effective_body,
+                    "attached_vault_ids": tuple(effective_attached),
+                    "unshared_cloud_link_warning": (
+                        False if exclude_unshared_links else draft.unshared_cloud_link_warning
+                    ),
+                    "unshared_drive_urls": tuple(unshared_urls),
+                    "status": (
+                        DraftStatus.STAGED
+                        if draft.status == DraftStatus.DRAFT_GENERATION_FAILED
+                        and edited_owner_body is not None
+                        and edited_owner_body.strip()
+                        else draft.status
+                    ),
+                    "draft_mode": (
+                        DraftMode.FULL_PROSE_DRAFT
+                        if draft.draft_mode == DraftMode.OWNER_WORDS_TALKING_POINTS
+                        and "[Owner-Words Prompt" not in effective_body
+                        else draft.draft_mode
+                    ),
+                }
+            )
+            dispatch_prechecked_acls: dict[str, bool] = dict(overlay.prechecked_cloud_url_acls)
+            if detected_urls and not has_unshared:
+                for u in detected_urls:
+                    dispatch_prechecked_acls.setdefault(u, True)
+            verified_report = await verify_outbound_draft_safety(
+                dispatch_candidate,
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allowed_bcc_reply_handle=overlay.sender_handle,
+                bcc_handles=overlay.bcc_handles,
+                reply_all_requested=reply_all,
+                recipient_tier=overlay.recipient_tier,
+                target_dek_scope=thread.dek_scope,
+                enforce_hallucination_clamp=False,
+                owned_domains=owned_domains,
+                cloud_drive_port=self._cloud_drive_port,
+                prechecked_cloud_url_acls=dispatch_prechecked_acls or None,
+                unshared_link_action=(
+                    UnsharedLinkAction.SEND_LINK_ANYWAY
+                    if exclude_unshared_links
+                    else unshared_link_action
+                ),
+                is_dispatch_attempt=True,
+                preexisting_thread_handles=preexisting_handles,
+                acknowledge_mixed_domain=acknowledge_mixed_domain,
+                now_utc=now_utc,
+            )
+            eff_mixed_domain = verified_report.verified_draft.mixed_domain_warning
+            if eff_mixed_domain and not acknowledge_mixed_domain:
+                raise InvalidHandoverPayloadError(
+                    "Mixed external domains require explicit confirmation before sending."
+                )
+
             # Persist body / recipient / attachment adjustments before final status CAS if modified
             active_expected_ver = expected_draft_version
             if (
                 effective_body != draft.body_text
                 or tuple(effective_attached) != draft.attached_vault_ids
                 or upgraded_to != draft.to_handles
+                or eff_mixed_domain != draft.mixed_domain_warning
             ):
                 mutated = draft.model_copy(
                     update={
                         "to_handles": upgraded_to,
                         "body_text": effective_body,
                         "attached_vault_ids": tuple(effective_attached),
+                        "mixed_domain_warning": eff_mixed_domain,
                         "unshared_cloud_link_warning": False if exclude_unshared_links else draft.unshared_cloud_link_warning,
                         "unshared_drive_urls": tuple(unshared_urls),
                         "draft_mode": (
@@ -4312,9 +4614,10 @@ class MobileCardSurfaceService:
                 )
                 active_expected_ver = draft.draft_version
 
-            # Record explicit audit trail when manual mismatch or link override was confirmed
+            # Record explicit audit trail when manual mismatch, mixed-domain, or link override was confirmed
             if self._audit_engine is not None and (
                 acknowledge_amount_mismatch
+                or acknowledge_mixed_domain
                 or unshared_link_action == UnsharedLinkAction.SEND_LINK_ANYWAY
             ):
                 self._audit_engine.record_event(
@@ -4323,6 +4626,7 @@ class MobileCardSurfaceService:
                         "thread_id": thread.thread_id,
                         "draft_id": draft.draft_id,
                         "acknowledge_amount_mismatch": acknowledge_amount_mismatch,
+                        "acknowledge_mixed_domain": acknowledge_mixed_domain,
                         "unshared_link_action": unshared_link_action.value,
                     },
                     operator_id=str(claims.user_id),
@@ -4439,6 +4743,8 @@ class MobileCardSurfaceService:
                 },
                 etag,
             )
+
+    approve_and_dispatch_draft = approve_draft
 
     async def undo_draft_send(
         self,
@@ -6193,14 +6499,17 @@ def create_mobile_card_router(
             _enforce_csrf_if_cookie_present(request, payload)
             synthesized = False
             if svc.on_demand_synthesizer is not None:
-                synthesized = bool(
-                    await svc.on_demand_synthesizer(
-                        claims.tenant_id, claims.user_id, claims.thread_id
+                try:
+                    synthesized = bool(
+                        await svc.on_demand_synthesizer(
+                            claims.tenant_id, claims.user_id, claims.thread_id
+                        )
                     )
-                )
+                except Exception:
+                    synthesized = False
             state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
             cur_draft = state["card"].staged_draft
-            if (
+            if state.get("card_kind") == "REPLY" and (
                 (
                     cur_draft is not None
                     and cur_draft.status == DraftStatus.DRAFT_GENERATION_FAILED
@@ -6218,8 +6527,16 @@ def create_mobile_card_router(
                     if not synthesized:
                         await svc.mark_auto_heal_attempted(claims, staged_dr.draft_version)
                 except Exception:
-                    if cur_draft is not None:
-                        await svc.mark_auto_heal_attempted(claims, cur_draft.draft_version)
+                    await svc.mark_auto_heal_attempted(
+                        claims,
+                        cur_draft.draft_version if cur_draft is not None else 0,
+                    )
+                state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
+            elif state.get("card_kind") != "REPLY" and not synthesized:
+                await svc.mark_auto_heal_attempted(
+                    claims,
+                    cur_draft.draft_version if cur_draft is not None else 0,
+                )
                 state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
             etag = str(state["etag"])
             if _prefers_browser_html_redirect(request):
@@ -6413,6 +6730,9 @@ def create_mobile_card_router(
                 reply_all=_coerce_bool(payload.get("reply_all", False)),
                 acknowledge_amount_mismatch=_coerce_bool(
                     payload.get("acknowledge_amount_mismatch", False)
+                ),
+                acknowledge_mixed_domain=_coerce_bool(
+                    payload.get("acknowledge_mixed_domain", False)
                 ),
                 edited_owner_body=(
                     str(payload["edited_owner_body"])
