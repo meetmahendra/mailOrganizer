@@ -1547,8 +1547,10 @@ class DesktopAndAdminSurfaceService:
         raw_voice_gist: str = "",
         pills: Sequence[VoiceGistPill] | None = None,
         to_handles: Sequence[str] | None = None,
-        cc_handles: Sequence[str] = (),
-        reply_all: bool = False,
+        cc_handles: Sequence[str] | None = None,
+        reply_all: bool | None = None,
+        remove_recipient_handle: str | None = None,
+        recipient_only_update: bool = False,
         attached_vault_ids: Sequence[str] | None = None,
         expected_draft_version: int | None = None,
         if_match: str | None = None,
@@ -1563,6 +1565,8 @@ class DesktopAndAdminSurfaceService:
             to_handles=to_handles,
             cc_handles=cc_handles,
             reply_all=reply_all,
+            remove_recipient_handle=remove_recipient_handle,
+            recipient_only_update=recipient_only_update,
             attached_vault_ids=attached_vault_ids,
             expected_draft_version=expected_draft_version,
             if_match=if_match,
@@ -3163,17 +3167,21 @@ def create_desktop_and_admin_router(
                 else None
             )
             raw_to = payload.get("to_handles")
-            to_seq = (
-                tuple(str(h) for h in raw_to)
-                if isinstance(raw_to, list)
-                else ((str(raw_to),) if isinstance(raw_to, str) and raw_to.strip() else None)
-            )
+            to_seq: tuple[str, ...] | None
+            if isinstance(raw_to, list):
+                to_seq = tuple(str(h) for h in raw_to if str(h).strip())
+            elif isinstance(raw_to, str) and raw_to.strip():
+                to_seq = tuple(str(h).strip() for h in raw_to.split(",") if str(h).strip())
+            else:
+                to_seq = None
             raw_cc = payload.get("cc_handles")
-            cc_seq = (
-                tuple(str(h) for h in raw_cc)
-                if isinstance(raw_cc, list)
-                else ((str(raw_cc),) if isinstance(raw_cc, str) and raw_cc.strip() else ())
-            )
+            cc_seq: tuple[str, ...] | None
+            if isinstance(raw_cc, list):
+                cc_seq = tuple(str(h) for h in raw_cc if str(h).strip())
+            elif isinstance(raw_cc, str):
+                cc_seq = tuple(str(h).strip() for h in raw_cc.split(",") if str(h).strip())
+            else:
+                cc_seq = None
             raw_att = payload.get("attached_vault_ids")
             att_seq = (
                 tuple(str(a) for a in raw_att)
@@ -3186,6 +3194,20 @@ def create_desktop_and_admin_router(
                 if exp_ver_raw is not None and str(exp_ver_raw) != ""
                 else None
             )
+            reply_all_opt: bool | None = (
+                coerce_bool(payload["reply_all"], False)
+                if "reply_all" in payload
+                and payload["reply_all"] is not None
+                and str(payload["reply_all"]).strip() != ""
+                else None
+            )
+            rem_rcpt = (
+                str(payload["remove_recipient_handle"]).strip()
+                if payload.get("remove_recipient_handle")
+                and str(payload["remove_recipient_handle"]).strip()
+                else None
+            )
+            rcpt_only = coerce_bool(payload.get("recipient_only_update"), False)
 
             out, etag = await svc.stage_thread_draft(
                 tenant_id=tid,
@@ -3195,7 +3217,9 @@ def create_desktop_and_admin_router(
                 pills=parsed_pills,
                 to_handles=to_seq,
                 cc_handles=cc_seq,
-                reply_all=coerce_bool(payload.get("reply_all"), False),
+                reply_all=reply_all_opt,
+                remove_recipient_handle=rem_rcpt,
+                recipient_only_update=rcpt_only,
                 attached_vault_ids=att_seq,
                 expected_draft_version=exp_ver,
                 if_match=request.headers.get("If-Match"),

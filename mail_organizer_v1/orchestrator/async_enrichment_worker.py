@@ -63,6 +63,7 @@ from mail_organizer_v1.cognition.unified_triage_core import build_triage_overlay
 from mail_organizer_v1.contracts.clock import ClockPort, SystemUtcClock
 from mail_organizer_v1.domain.triage_decision_policy import (
     choose_series_lead,
+    compute_default_reply_all_recipients,
     enforce_zone_action_state_invariants,
     evaluate_monotonic_reopen_promotion,
     evaluate_triage_policy,
@@ -3304,6 +3305,13 @@ class AsyncEnrichmentWorker:
                 if contact_rec is not None
                 else False
             )
+            has_private_1to1_occasion = bool(
+                contact_rec is not None
+                and any(
+                    o.private_1to1_only
+                    for o in cmt_repo.list_occasion_events(contact_id=contact_rec.contact_id)
+                )
+            )
             if contact_rec is not None and active_occasion_kind is not None:
                 occ_consent = (
                     env.headers_map.get("X-Occasion-Save-Consent", "").strip().upper()
@@ -3320,6 +3328,8 @@ class AsyncEnrichmentWorker:
                     )
                 )
                 if occ_pol.persist_allowed:
+                    if occ_pol.private_1to1_only:
+                        has_private_1to1_occasion = True
                     cmt_repo.upsert_occasion_event(
                         contact_id=contact_rec.contact_id,
                         occasion_kind=active_occasion_kind,
@@ -3543,10 +3553,30 @@ class AsyncEnrichmentWorker:
                         else "; ".join(authoritative_resolutions)
                     )
                 )
+                bounced_addrs_for_draft = tuple(
+                    str(b).strip()
+                    for b in (
+                        (existing_thr.overlay_meta.get("bounced_recipients") or ())
+                        if existing_thr is not None
+                        else ()
+                    )
+                    if str(b).strip()
+                )
+                def_rcpts = compute_default_reply_all_recipients(
+                    sender_handle=sender_canon,
+                    thread_to_handles=norm_to_handles,
+                    thread_cc_handles=norm_cc_handles,
+                    self_aliases=tuple(self_aliases),
+                    bounced_recipients=bounced_addrs_for_draft,
+                    is_bcc_recipient=route_res.is_bcc_recipient,
+                    is_private_1to1=has_private_1to1_occasion,
+                    reply_all_requested=True,
+                )
                 vg_out = await compose_voice_gist_draft(
                     thread_id=persisted_thread_id,
                     parent_subject=persisted_subj,
-                    to_handles=(sender_canon,),
+                    to_handles=def_rcpts.to_handles or (sender_canon,),
+                    cc_handles=def_rcpts.cc_handles,
                     recipient_tiers=(eff_tier,),
                     recipient_contact_id=(
                         contact_rec.contact_id if contact_rec else None
@@ -3560,6 +3590,7 @@ class AsyncEnrichmentWorker:
                     tone_flag=tone_flag,
                     occasion_kind=active_occasion_kind,
                     is_bcc_recipient=route_res.is_bcc_recipient,
+                    reply_all_requested=def_rcpts.is_reply_all,
                     channel=env.channel,
                     inbound_reference_words=count_prose_words(authored_clean),
                     attached_vault_ids=tuple(
@@ -3583,6 +3614,7 @@ class AsyncEnrichmentWorker:
                     user_id=uid,
                     is_bcc_recipient=route_res.is_bcc_recipient,
                     allowed_bcc_reply_handle=sender_canon,
+                    reply_all_requested=(len(cand_draft.to_handles) + len(cand_draft.cc_handles) > 1),
                     sender_asks=sender_asks,
                     explicit_covered_ask_indices=covered_indices_out or None,
                     recipient_tier=eff_tier,

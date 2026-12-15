@@ -1309,14 +1309,121 @@ def build_progressive_conversation_milestones(
     return (tuple(story), tuple(ms_out), tuple(all_bounced))
 
 
+@dataclass(frozen=True, slots=True)
+class DefaultReplyRecipients:
+    """Pure recipient derivation result for `PROC-C15` Default Reply-All (`v2.0.15`)."""
+
+    to_handles: tuple[str, ...]
+    cc_handles: tuple[str, ...]
+    is_reply_all: bool
+    total_eligible_count: int
+
+
+def compute_default_reply_all_recipients(
+    *,
+    sender_handle: str,
+    thread_to_handles: Sequence[str] = (),
+    thread_cc_handles: Sequence[str] = (),
+    self_aliases: Sequence[str] = (),
+    bounced_recipients: Sequence[str] = (),
+    is_bcc_recipient: bool = False,
+    is_private_1to1: bool = False,
+    reply_all_requested: bool = True,
+) -> DefaultReplyRecipients:
+    """Derive default Reply-All `To`/`Cc` handles while enforcing BCC, 1:1, self-alias & bounce locks (`PROC-C15`)."""
+    self_set = {_canon_email(a) for a in self_aliases if _canon_email(a)}
+    bounce_set = {_canon_email(b) for b in bounced_recipients if _canon_email(b)}
+
+    def _eligible_email(raw: str, *, allow_placeholder: bool = False) -> str:
+        c = _canon_email(raw)
+        if not c:
+            return ""
+        if not allow_placeholder and c == "counterparty@example.com":
+            return ""
+        if c in self_set or c in bounce_set:
+            return ""
+        if is_automated_or_noreply_handle(c):
+            return ""
+        local_part = c.partition("@")[0]
+        if local_part in {"mailer-daemon", "postmaster"}:
+            return ""
+        return c
+
+    primary_to = _eligible_email(sender_handle)
+    if not primary_to:
+        for cand_to in thread_to_handles:
+            primary_to = _eligible_email(cand_to)
+            if primary_to:
+                break
+    if not primary_to:
+        fallback_sender = _canon_email(sender_handle)
+        if fallback_sender and fallback_sender != "counterparty@example.com":
+            primary_to = fallback_sender
+        else:
+            for cand_to in thread_to_handles:
+                fb_to = _canon_email(cand_to)
+                if fb_to and fb_to not in self_set:
+                    primary_to = fb_to
+                    break
+            if not primary_to and fallback_sender:
+                primary_to = fallback_sender
+
+    full_to: list[str] = []
+    seen: set[str] = set()
+    if primary_to:
+        full_to.append(primary_to)
+        seen.add(primary_to)
+    for raw_to in thread_to_handles:
+        eh = _eligible_email(raw_to)
+        if eh and eh not in seen:
+            full_to.append(eh)
+            seen.add(eh)
+
+    full_cc: list[str] = []
+    for raw_cc in thread_cc_handles:
+        eh = _eligible_email(raw_cc)
+        if eh and eh not in seen:
+            full_cc.append(eh)
+            seen.add(eh)
+
+    if is_bcc_recipient or is_private_1to1:
+        locked_to = (primary_to,) if primary_to else ()
+        return DefaultReplyRecipients(
+            to_handles=locked_to,
+            cc_handles=(),
+            is_reply_all=False,
+            total_eligible_count=len(locked_to),
+        )
+
+    total_eligible = len(full_to) + len(full_cc)
+    if not reply_all_requested:
+        only_to = (primary_to,) if primary_to else ()
+        return DefaultReplyRecipients(
+            to_handles=only_to,
+            cc_handles=(),
+            is_reply_all=False,
+            total_eligible_count=max(len(only_to), total_eligible),
+        )
+
+    is_ra = (len(full_to) + len(full_cc)) > 1 or len(full_cc) > 0
+    return DefaultReplyRecipients(
+        to_handles=tuple(full_to),
+        cc_handles=tuple(full_cc),
+        is_reply_all=is_ra,
+        total_eligible_count=total_eligible,
+    )
+
+
 __all__ = [
     "NeedsOwnerVerdict",
     "TriageTierLabel",
     "TriagePolicyDecision",
+    "DefaultReplyRecipients",
     "ThreadSeriesGroup",
     "ProgressiveMilestoneItem",
     "extract_triage_risk_flags",
     "compute_triage_fingerprint",
+    "compute_default_reply_all_recipients",
     "extract_alert_series_info",
     "is_series_terminal_notice",
     "choose_series_lead",

@@ -163,12 +163,13 @@
       margin: 0.45rem 0;
     }
 
-    /* Locked 100dvh App Shell (Prevents Android/iOS bottom browser chrome bars from bouncing!) */
+    /* Mobile-First Outer-Scroll App Shell (< 900px allows natural browser chrome collapse + sticky dock; >= 900px locks split rail) */
+    html {
+      scroll-padding-bottom: calc(7.8rem + env(safe-area-inset-bottom, 0px));
+    }
     .resq-shell {
       display: flex;
-      block-size: 100dvh;
-      max-block-size: 100dvh;
-      overflow: hidden;
+      min-block-size: 100dvh;
       inline-size: 100%;
     }
 
@@ -275,19 +276,17 @@
       inline-size: 100%;
     }
 
-    /* Main Right / Phone Decision Column (Locked 100dvh) */
+    /* Main Right / Phone Decision Column */
     .main-pane {
       flex: 1;
       min-inline-size: 0;
       display: flex;
       flex-direction: column;
-      block-size: 100dvh;
-      max-block-size: 100dvh;
-      overflow: hidden;
+      min-block-size: 100dvh;
       position: relative;
     }
 
-    /* Zone 1: Top Progress Strip WITH Quiet ‹ › Chevrons (< 12% Viewport) */
+    /* Zone 1: Top Progress Strip WITH Quiet ‹ › Chevrons + Quiet ⛶ Fullscreen Toggle (< 12% Viewport) */
     .top-bar-passive {
       padding-block-start: max(0.25rem, env(safe-area-inset-top, 0px));
       padding-block-end: 0.15rem;
@@ -297,6 +296,22 @@
       justify-content: space-between;
       gap: 0.45rem;
       flex-shrink: 0;
+    }
+    .top-bar-side {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+    }
+    .fs-toggle-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      font-size: 1.05rem;
+      cursor: pointer;
+    }
+    .fs-toggle-btn[aria-pressed="true"] {
+      color: var(--primary);
+      background: var(--primary-soft);
+      border-color: var(--primary);
     }
     .chevron-nav {
       inline-size: 2.35rem;
@@ -339,14 +354,11 @@
       background: var(--primary);
     }
 
-    /* Zone 2: Inner Scrollable Container (Window never scrolls!) */
+    /* Zone 2: Decision Content Container (Outer window scrolls on mobile; inner scroll on >= 900px split rail) */
     .decision-scroll {
       flex: 1;
-      min-block-size: 0;
-      overflow-y: auto;
-      overscroll-behavior-y: contain;
       padding-block-start: 0.2rem;
-      padding-block-end: 2rem;
+      padding-block-end: 1.5rem;
       padding-inline: max(0.75rem, env(safe-area-inset-left, 0px)) max(0.75rem, env(safe-area-inset-right, 0px));
       display: flex;
       flex-direction: column;
@@ -852,6 +864,119 @@
     }
     .edit-pill-btn:hover { border-color: var(--primary); }
 
+    .recipient-summary-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-soft);
+      font: inherit;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.18rem 0.35rem;
+      margin-inline-start: -0.35rem;
+      border-radius: 0.45rem;
+      cursor: pointer;
+      min-inline-size: 0;
+      min-block-size: 1.85rem;
+      max-inline-size: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: start;
+    }
+    .recipient-summary-btn:hover {
+      background: var(--surface-hover);
+      color: var(--primary);
+    }
+
+    .reply-mode-segmented {
+      display: inline-grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.22rem;
+      padding: 0.22rem;
+      border-radius: 0.72rem;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      inline-size: 100%;
+    }
+    .seg-mode-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 0.38rem 0.65rem;
+      border-radius: 0.55rem;
+      cursor: pointer;
+      min-block-size: 2.15rem;
+    }
+    .seg-mode-btn[aria-pressed="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .seg-mode-btn[disabled] {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .recipient-chips-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+    }
+    .member-chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .member-field-label {
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--muted);
+      min-inline-size: 1.7rem;
+    }
+    .member-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      font-size: 0.77rem;
+      font-weight: 650;
+      color: var(--text);
+      max-inline-size: 100%;
+    }
+    .member-chip--cc {
+      border-style: dashed;
+    }
+    .member-chip form {
+      display: inline-flex;
+      margin: 0;
+    }
+    .member-chip-remove {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.88rem;
+      font-weight: 750;
+      line-height: 1;
+      padding: 0 0.18rem;
+      border-radius: 999px;
+      cursor: pointer;
+      min-inline-size: 1.35rem;
+      min-block-size: 1.35rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .member-chip-remove:hover {
+      background: var(--danger-bg);
+      color: var(--danger-fg);
+    }
+
     .draft-readable-body {
       font-size: 0.86rem;
       line-height: 1.48;
@@ -878,7 +1003,7 @@
 
     /* Floating Non-Intrusive Bottom Pill Toast (Anchored Above Bottom Decision Ribbon!) */
     .dock-toast-region {
-      position: absolute;
+      position: fixed;
       inset-inline: 0.75rem;
       inset-block-end: calc(7.6rem + env(safe-area-inset-bottom, 0px));
       z-index: 35;
@@ -923,8 +1048,12 @@
       flex-shrink: 0;
     }
 
-    /* Zone 3: Auto-Adaptive Bottom Decision Ribbon (Locked Bottom, 0px Same-Spot Toggle) */
+    /* Zone 3: Auto-Adaptive Bottom Decision Ribbon (Sticky Bottom on Mobile, 0px Same-Spot Toggle) */
     .decision-ribbon {
+      position: sticky;
+      inset-block-end: 0;
+      z-index: 30;
+      margin-block-start: auto;
       background: var(--surface);
       border-block-start: 1px solid var(--border);
       box-shadow: var(--shadow-dock);
@@ -1241,6 +1370,23 @@
 
     /* Breakpoint 3: Tablet Split-View (>= 900px) */
     @media (min-width: 900px) {
+      .resq-shell {
+        block-size: 100dvh;
+        max-block-size: 100dvh;
+        overflow: hidden;
+      }
+      .main-pane {
+        block-size: 100dvh;
+        max-block-size: 100dvh;
+        overflow: hidden;
+      }
+      .decision-scroll {
+        min-block-size: 0;
+        overflow-y: auto;
+        overscroll-behavior-y: contain;
+        padding-block-end: 2rem;
+      }
+      .dock-toast-region { position: absolute; }
       .left-rail { display: flex; }
       .mobile-only-queue-trigger { display: none !important; }
       .story-feed { max-block-size: 9.25rem; }
@@ -1407,11 +1553,22 @@
           <span>{{ t('apps.mail_organizer.mobile_card.progress_compact', current=(deck_position | default(1)), total=(deck_total | default(1))) }}</span>
         </div>
 
-        {% if next_card_url %}
-        <a class="chevron-nav" href="{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}" data-nav="next-card" aria-label="{{ t('apps.mail_organizer.mobile_card.next_card_aria') }}">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</a>
-        {% else %}
-        <span class="chevron-nav is-disabled" aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</span>
-        {% endif %}
+        <div class="top-bar-side">
+          {% if next_card_url %}
+          <a class="chevron-nav" href="{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}" data-nav="next-card" aria-label="{{ t('apps.mail_organizer.mobile_card.next_card_aria') }}">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</a>
+          {% else %}
+          <span class="chevron-nav is-disabled" aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</span>
+          {% endif %}
+          <button
+            type="button"
+            id="resq-fullscreen-btn"
+            class="chevron-nav fs-toggle-btn"
+            aria-pressed="false"
+            aria-label="{{ t('apps.mail_organizer.mobile_card.fullscreen_toggle_aria') }}"
+            title="{{ t('apps.mail_organizer.mobile_card.fullscreen_toggle_aria') }}"
+            data-ui-guard="resq-fullscreen-toggle"
+          ><span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.fullscreen_glyph') }}</span></button>
+        </div>
       </header>
 
       <!-- Zone 2: Inner Scrollable Container (Zero Top Banners — Card Starts Immediately!) -->
@@ -1817,13 +1974,20 @@
                 {% endif %}
                 <div class="unified-draft-area">
                   <div class="draft-header-row">
-                    <span>
-                      {% if draft_primary_recipient %}
-                        {{ t('apps.mail_organizer.mobile_card.ready_reply_to', recipient=draft_primary_recipient) }}
+                    <button
+                      type="button"
+                      class="recipient-summary-btn"
+                      data-open-dialog="edit-draft-dialog"
+                      data-ui-guard="compact-recipient-header"
+                    >
+                      {% if draft_is_reply_all is defined and draft_is_reply_all %}
+                        {{ t('apps.mail_organizer.mobile_card.reply_all_compact_header', recipients=(draft_recipients_compact or draft_primary_recipient)) }}
+                      {% elif (draft_recipients_compact is defined and draft_recipients_compact) or draft_primary_recipient %}
+                        {{ t('apps.mail_organizer.mobile_card.reply_only_compact_header', recipients=(draft_recipients_compact if (draft_recipients_compact is defined and draft_recipients_compact) else draft_primary_recipient)) }}
                       {% else %}
                         {{ t('apps.mail_organizer.mobile_card.ready_reply_generic') }}
                       {% endif %}
-                    </span>
+                    </button>
                     <button type="button" class="edit-pill-btn" data-open-dialog="edit-draft-dialog">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</button>
                   </div>
                   <div class="draft-readable-body" id="inline-draft-preview-snippet">{{ card.staged_draft.body_text }}</div>
@@ -2336,11 +2500,84 @@
         <form method="dialog"><button type="submit" class="ribbon-pill">{{ t('apps.mail_organizer.mobile_card.close_sheet_btn') }}</button></form>
       </div>
       <div class="sheet-body" aria-label="{{ t('apps.mail_organizer.a11y.mobile_staged_draft') }}">
-        {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
+        {% set eff_allow_ra = allow_reply_all_effective if (allow_reply_all_effective is defined) else card.allow_reply_all %}
+        {% set eff_is_ra = (draft_is_reply_all if (draft_is_reply_all is defined) else false) and eff_allow_ra %}
+        {% set eff_ra_count = thread_reply_all_count if (thread_reply_all_count is defined and thread_reply_all_count) else 1 %}
+
+        <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode" data-ajax-card="true" data-keep-dialog="edit-draft-dialog">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="recipient_only_update" value="true">
+          <div class="reply-mode-segmented" role="group" aria-label="{{ t('apps.mail_organizer.mobile_card.recipients_mode_group_aria') }}" data-ui-guard="reply-mode-segmented">
+            <button
+              type="submit"
+              name="reply_all"
+              value="true"
+              class="seg-mode-btn"
+              data-action="reply-all"
+              aria-pressed="{{ 'true' if eff_is_ra else 'false' }}"
+              {% if not eff_allow_ra %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}
+            >{{ t('apps.mail_organizer.mobile_card.reply_all_count_btn', count=eff_ra_count) }}</button>
+            <button
+              type="submit"
+              name="reply_all"
+              value="false"
+              class="seg-mode-btn"
+              data-action="reply-sender-only"
+              aria-pressed="{{ 'false' if eff_is_ra else 'true' }}"
+            >{{ t('apps.mail_organizer.mobile_card.reply_only_count_btn') }}</button>
+          </div>
+        </form>
+        {% if not eff_allow_ra %}
+        <div><span class="quiet-chip quiet-chip--danger">{{ t('apps.mail_organizer.mobile_card.bcc_lock_compact_badge') }}</span></div>
+        {% endif %}
+
+        {% if draft_to_chips is defined and draft_to_chips %}
+        <div class="recipient-chips-group" data-ui-guard="recipient-member-chips">
+          <div class="member-chips-row">
+            <span class="member-field-label">{{ t('apps.mail_organizer.common.to_label') }}</span>
+            {% for r_chip in draft_to_chips %}
+            <span class="member-chip" {% if r_chip.distinct_email %}title="{{ r_chip.distinct_email }}"{% endif %} data-recipient-handle="{{ r_chip.handle }}">
+              <span>{{ r_chip.display_name }}</span>
+              {% if r_chip.can_remove %}
+              <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true" data-keep-dialog="edit-draft-dialog">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="recipient_only_update" value="true">
+                <input type="hidden" name="remove_recipient_handle" value="{{ r_chip.handle }}">
+                <button type="submit" class="member-chip-remove" data-action="remove-recipient-chip" aria-label="{{ t('apps.mail_organizer.mobile_card.remove_recipient_aria', name=r_chip.display_name) }}">
+                  <span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.remove_recipient_glyph') }}</span>
+                </button>
+              </form>
+              {% endif %}
+            </span>
+            {% endfor %}
+          </div>
+          {% if draft_cc_chips is defined and draft_cc_chips %}
+          <div class="member-chips-row">
+            <span class="member-field-label">{{ t('apps.mail_organizer.common.cc_label') }}</span>
+            {% for c_chip in draft_cc_chips %}
+            <span class="member-chip member-chip--cc" {% if c_chip.distinct_email %}title="{{ c_chip.distinct_email }}"{% endif %} data-recipient-handle="{{ c_chip.handle }}">
+              <span>{{ c_chip.display_name }}</span>
+              <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true" data-keep-dialog="edit-draft-dialog">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="recipient_only_update" value="true">
+                <input type="hidden" name="remove_recipient_handle" value="{{ c_chip.handle }}">
+                <button type="submit" class="member-chip-remove" data-action="remove-recipient-chip" aria-label="{{ t('apps.mail_organizer.mobile_card.remove_recipient_aria', name=c_chip.display_name) }}">
+                  <span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.remove_recipient_glyph') }}</span>
+                </button>
+              </form>
+            </span>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% elif card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
         <p class="turn-text"><strong>{{ t('apps.mail_organizer.common.to_label') }}</strong> <span class="wrap-anywhere">{{ card.staged_draft.to_handles | join(", ") }}</span></p>
         {% if card.staged_draft.cc_handles %}
         <p class="turn-text"><strong>{{ t('apps.mail_organizer.common.cc_label') }}</strong> <span class="wrap-anywhere">{{ card.staged_draft.cc_handles | join(", ") }}</span></p>
         {% endif %}
+        {% endif %}
+
+        {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
 
         {% if card.staged_draft.track_changes_html_tokens or card.staged_draft.readback_chips %}
         <div class="diff-box" data-ui-guard="track-changes-composer">
@@ -2396,23 +2633,15 @@
           </div>
         </form>
 
-        <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode" data-ajax-card="true">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <div class="btn-grid">
-            <button type="submit" name="reply_all" value="false" class="ribbon-pill" data-action="reply-sender-only">{{ t('apps.mail_organizer.mobile_card.reply_btn') }}</button>
-            <button type="submit" name="reply_all" value="true" class="ribbon-pill" data-action="reply-all" {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}>{{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}</button>
-          </div>
-        </form>
         {% else %}
-        <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-reply-mode" data-ajax-card="true">
+        <form method="post" action="/mail/triage/{{ card_token }}/stage" data-form="stage-gist-compose" data-ajax-card="true">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field-group">
             <label for="mobile-voice-gist"><strong>{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</strong></label>
             <textarea id="mobile-voice-gist" name="raw_voice_gist" rows="4"></textarea>
           </div>
           <div class="btn-grid" style="margin-block-start: 0.5rem;">
-            <button type="submit" name="reply_all" value="false" class="btn-primary-cta" data-action="reply-sender-only">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
-            <button type="submit" name="reply_all" value="true" class="ribbon-pill" data-action="reply-all" {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}>{{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}</button>
+            <button type="submit" class="btn-primary-cta">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
           </div>
         </form>
 
@@ -2443,12 +2672,91 @@
   <script>
     (function () {
       const THUMB_STORAGE_KEY = "mo2_thumb_side";
+      const FS_EXIT_SESSION_KEY = "mo2_fs_user_exited";
       const voiceUndoStack = [];
       let activeMediaRecorder = null;
       let activeMediaStream = null;
       let recordedChunks = [];
       let undoTimerId = null;
       let statusToastTimer = null;
+      let wasFullscreenActive = Boolean(document.fullscreenElement);
+      let ajaxNavInFlight = false;
+
+      function isStandaloneDisplayMode() {
+        try {
+          if (window.matchMedia && window.matchMedia("(display-mode: standalone), (display-mode: fullscreen)").matches) {
+            return true;
+          }
+          return window.navigator && window.navigator.standalone === true;
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function hasUserExitedFullscreenInSession() {
+        try {
+          return window.sessionStorage.getItem(FS_EXIT_SESSION_KEY) === "1";
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function setUserExitedFullscreenInSession(exited) {
+        try {
+          if (exited) {
+            window.sessionStorage.setItem(FS_EXIT_SESSION_KEY, "1");
+          } else {
+            window.sessionStorage.removeItem(FS_EXIT_SESSION_KEY);
+          }
+        } catch (_err) {
+          /* sessionStorage optional */
+        }
+      }
+
+      function syncFullscreenButtonState() {
+        const fsBtn = document.getElementById("resq-fullscreen-btn");
+        if (!fsBtn) return;
+        const canFullscreen = Boolean(
+          document.fullscreenEnabled &&
+          typeof document.documentElement.requestFullscreen === "function" &&
+          !isStandaloneDisplayMode()
+        );
+        if (!canFullscreen) {
+          fsBtn.hidden = true;
+          return;
+        }
+        fsBtn.hidden = false;
+        fsBtn.setAttribute("aria-pressed", document.fullscreenElement ? "true" : "false");
+      }
+
+      function tryAutoEnterFullscreenOnFirstGesture(ev) {
+        if (ev.target instanceof Element && ev.target.closest("#resq-fullscreen-btn")) {
+          return;
+        }
+        if (
+          !document.fullscreenEnabled ||
+          typeof document.documentElement.requestFullscreen !== "function" ||
+          isStandaloneDisplayMode() ||
+          document.fullscreenElement ||
+          hasUserExitedFullscreenInSession()
+        ) {
+          return;
+        }
+        document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+      }
+
+      document.addEventListener("fullscreenchange", () => {
+        const isNowFs = Boolean(document.fullscreenElement);
+        if (wasFullscreenActive && !isNowFs) {
+          setUserExitedFullscreenInSession(true);
+        } else if (isNowFs) {
+          wasFullscreenActive = true;
+        }
+        wasFullscreenActive = isNowFs;
+        syncFullscreenButtonState();
+      });
+      document.addEventListener("pointerup", tryAutoEnterFullscreenOnFirstGesture, { capture: true, passive: true });
+      document.addEventListener("click", tryAutoEnterFullscreenOnFirstGesture, { capture: true, passive: true });
 
       /* Passive Thumb Detection Engine (3-signal + 3-gesture hysteresis + 220ms settle) */
       let thumbGestureWindow = [];
@@ -2555,10 +2863,14 @@
         });
       }
 
-      async function refreshCardInPlace(statusNotice) {
+      async function refreshCardInPlace(statusNotice, reopenDialogId) {
         closeAllOpenDialogs();
         const resp = await fetch(window.location.pathname, {
-          headers: { "Accept": "text/html", "Cache-Control": "no-cache" },
+          headers: {
+            "Accept": "text/html",
+            "X-Requested-With": "fetch",
+            "Cache-Control": "no-cache",
+          },
           credentials: "same-origin",
         });
         if (!resp.ok) return;
@@ -2569,7 +2881,75 @@
         if (nextMain && currMain) {
           currMain.replaceWith(nextMain);
           bindInteractiveHandlers();
+          if (reopenDialogId) {
+            const dlgToOpen = document.getElementById(reopenDialogId);
+            if (dlgToOpen && typeof dlgToOpen.showModal === "function" && !dlgToOpen.open) {
+              dlgToOpen.showModal();
+            }
+          }
           if (statusNotice) showStatus(statusNotice);
+        }
+      }
+
+      async function navigateCardAjax(targetUrl, statusNotice) {
+        if (!targetUrl || ajaxNavInFlight) return;
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(targetUrl, window.location.origin);
+        } catch (_err) {
+          window.location.assign(targetUrl);
+          return;
+        }
+        if (
+          parsedUrl.origin !== window.location.origin ||
+          !parsedUrl.pathname.startsWith("/mail/triage/") ||
+          parsedUrl.pathname.includes("/attachment/")
+        ) {
+          window.location.assign(targetUrl);
+          return;
+        }
+        ajaxNavInFlight = true;
+        if (undoTimerId) {
+          clearInterval(undoTimerId);
+          undoTimerId = null;
+        }
+        closeAllOpenDialogs();
+        try {
+          const resp = await fetch(parsedUrl.pathname + parsedUrl.search, {
+            headers: {
+              "Accept": "text/html",
+              "X-Requested-With": "fetch",
+              "Cache-Control": "no-cache",
+            },
+            credentials: "same-origin",
+          });
+          if (!resp.ok) {
+            window.location.assign(targetUrl);
+            return;
+          }
+          const htmlText = await resp.text();
+          const doc = new DOMParser().parseFromString(htmlText, "text/html");
+          const nextMain = doc.getElementById("resq-mobile-card") || doc.querySelector("main.zen-main");
+          const currMain = getMainEl() || document.querySelector("main.zen-main");
+          if (!nextMain || !currMain) {
+            window.location.assign(targetUrl);
+            return;
+          }
+          currMain.replaceWith(nextMain);
+          if (doc.title) {
+            document.title = doc.title;
+          }
+          const finalUrl = resp.url || (parsedUrl.pathname + parsedUrl.search);
+          window.history.replaceState({}, document.title, finalUrl);
+          window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+          const innerScroll = document.getElementById("resq-decision-scroll");
+          if (innerScroll) innerScroll.scrollTop = 0;
+          bindInteractiveHandlers();
+          if (statusNotice) showStatus(statusNotice);
+        } catch (_err) {
+          window.location.assign(targetUrl);
+        } finally {
+          ajaxNavInFlight = false;
         }
       }
 
@@ -2702,7 +3082,7 @@
             undoTimerId = null;
             const nextUrl = mainEl.dataset.nextCardUrl || mainEl.dataset.queueClearUrl || "";
             if (nextUrl) {
-              window.location.assign(nextUrl);
+              void navigateCardAjax(nextUrl);
             }
             return;
           }
@@ -2825,13 +3205,13 @@
             if (dx < 0 && skipNextUrl) {
               swipeCard.style.transform = "translateX(-48px)";
               swipeCard.style.opacity = "0.35";
-              window.location.assign(skipNextUrl);
+              void navigateCardAjax(skipNextUrl);
               return;
             }
             if (dx > 0 && prevUrl) {
               swipeCard.style.transform = "translateX(48px)";
               swipeCard.style.opacity = "0.35";
-              window.location.assign(prevUrl);
+              void navigateCardAjax(prevUrl);
               return;
             }
           }
@@ -2844,8 +3224,32 @@
         if (!mainEl) return;
 
         applyThumbSide(getStoredThumbSide());
+        syncFullscreenButtonState();
         bindDialogOverlays(mainEl);
         bindFullCardSwipeNavigation(mainEl);
+
+        const fsBtn = document.getElementById("resq-fullscreen-btn");
+        fsBtn?.addEventListener("click", () => {
+          if (document.fullscreenElement) {
+            setUserExitedFullscreenInSession(true);
+            document.exitFullscreen?.().catch(() => {});
+          } else if (typeof document.documentElement.requestFullscreen === "function") {
+            setUserExitedFullscreenInSession(false);
+            document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+          }
+        });
+
+        /* AJAX Card-Swap Navigation on Chevrons, Queue Rail, & Sheet Card Links (Preserves Fullscreen!) */
+        mainEl.querySelectorAll('a[href^="/mail/triage/"]').forEach((linkEl) => {
+          if (linkEl.getAttribute("target") === "_blank") return;
+          const href = linkEl.getAttribute("href") || "";
+          if (!href || href.includes("/attachment/")) return;
+          linkEl.addEventListener("click", (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+            ev.preventDefault();
+            void navigateCardAjax(href);
+          });
+        });
 
         /* Toast Dismiss Buttons */
         mainEl.querySelectorAll("[data-dismiss-toast]").forEach((btn) => {
@@ -3096,13 +3500,17 @@
                 return;
               }
               const autoAdvance = formEl.dataset.autoAdvance === "true";
+              const keepDialogId = formEl.dataset.keepDialog || "";
               const isUndoHold = data.status === "UNDO_HOLD";
               const nextUrl = data.next_card_url || mainEl.dataset.nextCardUrl || mainEl.dataset.queueClearUrl || "";
               if (autoAdvance && !isUndoHold && nextUrl) {
-                window.location.assign(nextUrl);
+                await navigateCardAjax(nextUrl);
                 return;
               }
-              await refreshCardInPlace(`Saved (${data.status || data.workflow_state || "OK"}).`);
+              await refreshCardInPlace(
+                `Saved (${data.status || data.workflow_state || "OK"}).`,
+                keepDialogId
+              );
             } finally {
               submitter?.removeAttribute("disabled");
             }

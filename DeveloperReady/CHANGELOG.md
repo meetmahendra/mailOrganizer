@@ -2,6 +2,9 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.15 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.10.0 → **1.11.0** | Updates Pass 4C pointer to `STEP_04C v1.7` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.10` |
+| v2.0.15 | `STEP_04C_..._ALGORITHMS` | 1.6.0 → **1.7.0** | Adds `PROC-C15`: pure `compute_default_reply_all_recipients` (default Reply-All across thread `To`/`Cc`, preserving BCC & Private-1:1 Reply-Only locks and pruning `self_aliases`, `bounced_recipients`, and automated `noreply@`) |
+| v2.0.15 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.9.0 → **1.10.0** | Zero-install First-Tap `requestFullscreen` + top-bar `⛶` toggle + `mo2_fs_user_exited` session memory + `navigateCardAjax` `<main>` swap + mobile outer-scroll sticky dock fallback; compact single-line recipient header, `[ Reply All (N) | Reply Only (1) ]` toggle, and removable member name chips across Mobile & Desktop Pane 4 |
 | v2.0.14 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.9.0 → **1.10.0** | Updates Pass 4C pointer to `STEP_04C v1.6` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.9` |
 | v2.0.14 | `STEP_04C_..._ALGORITHMS` | 1.5.0 → **1.6.0** | Adds `PROC-C14`: single-call `Sys2CombinedAnalysisSchema` (merging `Sys2SituationStance` + `Sys2GapAndRedactor`), adaptive complete `executive_summary` + multi-turn `milestone_summaries`, 6 numbered anti-dilution prompt rules, `Sys1` `executive_summary`, & split-call fallback |
 | v2.0.14 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.8.0 → **1.9.0** | Consumes complete AI `card_summary` & multi-turn `milestone_summaries` across Mobile, Desktop & Vocal Brief; deduplicates single-turn raw Story rows while keeping `Original ↗` 1 tap away |

@@ -468,6 +468,85 @@
     @keyframes mo2-spinner-rotate {
       to { transform: rotate(1turn); }
     }
+    .reply-mode-segmented {
+      display: inline-grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.22rem;
+      padding: 0.2rem;
+      border-radius: 0.55rem;
+      background: var(--surface-2, rgba(127, 127, 127, 0.1));
+      border: 1px solid var(--border);
+      inline-size: 100%;
+      margin-block-end: 0.5rem;
+    }
+    .seg-mode-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 0.35rem 0.65rem;
+      border-radius: 0.42rem;
+      cursor: pointer;
+    }
+    .seg-mode-btn[aria-pressed="true"] {
+      background: var(--primary);
+      color: #ffffff;
+      border-color: var(--primary);
+    }
+    .seg-mode-btn[disabled] {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .recipient-chips-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      margin-block-end: 0.65rem;
+    }
+    .member-chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .member-field-label {
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--muted);
+      min-inline-size: 1.8rem;
+    }
+    .member-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.18rem 0.52rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2, rgba(127, 127, 127, 0.08));
+      font-size: 0.78rem;
+      font-weight: 650;
+    }
+    .member-chip--cc {
+      border-style: dashed;
+    }
+    .member-chip form {
+      display: inline-flex;
+      margin: 0;
+    }
+    .member-chip-remove {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.86rem;
+      font-weight: 750;
+      line-height: 1;
+      padding: 0 0.15rem;
+      border-radius: 999px;
+      cursor: pointer;
+      min-inline-size: 1.3rem;
+      min-block-size: 1.3rem;
+    }
   </style>
 </head>
 <body>
@@ -1298,6 +1377,77 @@
         </div>
         {% endif %}
 
+        {% if active_draft_eligible %}
+        {% set desk_allow_ra = active_state.allow_reply_all_effective if (active_state.allow_reply_all_effective is defined) else card.allow_reply_all %}
+        {% set desk_is_ra = (active_state.draft_is_reply_all if (active_state.draft_is_reply_all is defined) else false) and desk_allow_ra %}
+        {% set desk_ra_count = active_state.thread_reply_all_count if (active_state.thread_reply_all_count is defined and active_state.thread_reply_all_count) else 1 %}
+
+        <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/stage" data-form="desktop-reply-mode">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="recipient_only_update" value="true">
+          <div class="reply-mode-segmented" role="group" aria-label="{{ t('apps.mail_organizer.mobile_card.recipients_mode_group_aria') }}" data-ui-guard="desktop-reply-mode-segmented">
+            <button
+              type="submit"
+              name="reply_all"
+              value="true"
+              class="seg-mode-btn"
+              data-action="desktop-reply-all"
+              aria-pressed="{{ 'true' if desk_is_ra else 'false' }}"
+              {% if not desk_allow_ra %}disabled aria-disabled="true"{% endif %}
+            >{{ t('apps.mail_organizer.mobile_card.reply_all_count_btn', count=desk_ra_count) }}</button>
+            <button
+              type="submit"
+              name="reply_all"
+              value="false"
+              class="seg-mode-btn"
+              data-action="desktop-reply"
+              aria-pressed="{{ 'false' if desk_is_ra else 'true' }}"
+            >{{ t('apps.mail_organizer.mobile_card.reply_only_count_btn') }}</button>
+          </div>
+        </form>
+
+        {% if active_state.draft_to_chips is defined and active_state.draft_to_chips %}
+        <div class="recipient-chips-group" data-ui-guard="desktop-recipient-member-chips">
+          <div class="member-chips-row">
+            <span class="member-field-label">{{ t('apps.mail_organizer.common.to_label') }}</span>
+            {% for r_chip in active_state.draft_to_chips %}
+            <span class="member-chip" {% if r_chip.distinct_email %}title="{{ r_chip.distinct_email }}"{% endif %} data-recipient-handle="{{ r_chip.handle }}">
+              <span>{{ r_chip.display_name }}</span>
+              {% if r_chip.can_remove %}
+              <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/stage" data-form="desktop-remove-recipient">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="recipient_only_update" value="true">
+                <input type="hidden" name="remove_recipient_handle" value="{{ r_chip.handle }}">
+                <button type="submit" class="member-chip-remove" aria-label="{{ t('apps.mail_organizer.mobile_card.remove_recipient_aria', name=r_chip.display_name) }}">
+                  <span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.remove_recipient_glyph') }}</span>
+                </button>
+              </form>
+              {% endif %}
+            </span>
+            {% endfor %}
+          </div>
+          {% if active_state.draft_cc_chips is defined and active_state.draft_cc_chips %}
+          <div class="member-chips-row">
+            <span class="member-field-label">{{ t('apps.mail_organizer.common.cc_label') }}</span>
+            {% for c_chip in active_state.draft_cc_chips %}
+            <span class="member-chip member-chip--cc" {% if c_chip.distinct_email %}title="{{ c_chip.distinct_email }}"{% endif %} data-recipient-handle="{{ c_chip.handle }}">
+              <span>{{ c_chip.display_name }}</span>
+              <form method="post" action="{{ admin_app_prefix }}/api/threads/{{ card.thread_id }}/stage" data-form="desktop-remove-recipient">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="recipient_only_update" value="true">
+                <input type="hidden" name="remove_recipient_handle" value="{{ c_chip.handle }}">
+                <button type="submit" class="member-chip-remove" aria-label="{{ t('apps.mail_organizer.mobile_card.remove_recipient_aria', name=c_chip.display_name) }}">
+                  <span aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.remove_recipient_glyph') }}</span>
+                </button>
+              </form>
+            </span>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
+        {% endif %}
+
         {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
         {% if card.staged_draft.track_changes_html_tokens or card.staged_draft.voice_gist_pills or card.staged_draft.readback_chips %}
         <div class="diff-box" data-ui-guard="track-changes-composer">
@@ -1422,17 +1572,7 @@
           <label for="desktop-voice-gist">{{ t('apps.mail_organizer.desktop.voice_gist_label') }}</label>
           <textarea id="desktop-voice-gist" name="raw_voice_gist" rows="3"></textarea>
           <div class="btn-row">
-            <button type="submit" name="reply_all" value="false" class="btn-primary">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
-            <button type="submit" name="reply_all" value="false" data-action="desktop-reply">{{ t('apps.mail_organizer.mobile_card.reply_btn') }}</button>
-            <button
-              type="submit"
-              name="reply_all"
-              value="true"
-              data-action="desktop-reply-all"
-              {% if not card.allow_reply_all %}disabled aria-disabled="true"{% endif %}
-            >
-              {{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}
-            </button>
+            <button type="submit" class="btn-primary">{{ t('apps.mail_organizer.desktop.restage_btn') }}</button>
           </div>
         </form>
 

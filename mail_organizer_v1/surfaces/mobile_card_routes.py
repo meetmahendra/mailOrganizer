@@ -64,6 +64,7 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     build_progressive_conversation_milestones,
     build_progressive_series_milestones,
     classify_card_kind,
+    compute_default_reply_all_recipients,
     compute_snooze_resurface_utc,
     evaluate_monotonic_reopen_promotion,
     evaluate_triage_policy,
@@ -360,6 +361,129 @@ def _derive_clean_sender_display(
         else handle_clean
     )
     return name_clean, distinct_handle
+
+
+def _split_inline_rfc_name_and_handle(raw_value: str | None) -> tuple[str, str]:
+    """Split optional RFC display name and canonical email address (never keeping `<...>` brackets)."""
+    txt = (raw_value or "").strip()
+    if "<" in txt and ">" in txt:
+        inline_name = txt.split("<", 1)[0].strip().strip('"').strip("'")
+        addr_raw = txt.split("<", 1)[1].split(">", 1)[0].strip()
+        return inline_name, canonicalize_handle(addr_raw)
+    return "", canonicalize_handle(txt)
+
+
+def _resolve_recipient_chips(
+    contact_repo: ContactAndIdentityRepo,
+    *,
+    to_handles: Sequence[str],
+    cc_handles: Sequence[str],
+    primary_sender_handle: str = "",
+    fallback_sender_name: str = "",
+) -> dict[str, Any]:
+    """Resolve `To` and `Cc` handles into clean human member chips & 1-line compact header (`v2.0.15`)."""
+    primary_canon = canonicalize_handle(primary_sender_handle) if primary_sender_handle else ""
+
+    def _build_raw_chip(raw_h: str, field_kind: str) -> dict[str, Any] | None:
+        inline_name, canon_h = _split_inline_rfc_name_and_handle(raw_h)
+        if not canon_h:
+            return None
+        c_rec = contact_repo.get_by_handle(canon_h)
+        cand_name = ""
+        if (
+            c_rec is not None
+            and c_rec.display_name
+            and c_rec.display_name.strip()
+            and "<" not in c_rec.display_name
+            and c_rec.display_name.strip().casefold() not in {"counterparty", canon_h.casefold()}
+        ):
+            cand_name = c_rec.display_name.strip()
+        elif inline_name and inline_name.casefold() not in {"counterparty", canon_h.casefold()}:
+            cand_name = inline_name
+        elif (
+            primary_canon
+            and canon_h == primary_canon
+            and fallback_sender_name.strip()
+            and fallback_sender_name.strip().casefold() not in {"counterparty", canon_h.casefold()}
+        ):
+            cand_name = fallback_sender_name.strip()
+
+        clean_name, distinct_email = _derive_clean_sender_display(cand_name, canon_h)
+        clean_name = clean_name.replace("<", "").replace(">", "").strip() or canon_h
+        if distinct_email.casefold() == clean_name.casefold():
+            distinct_email = ""
+        return {
+            "handle": canon_h,
+            "display_name": clean_name,
+            "short_name": clean_name,
+            "distinct_email": distinct_email,
+            "field": field_kind,
+            "can_remove": True,
+        }
+
+    to_chips: list[dict[str, Any]] = []
+    seen_handles: set[str] = set()
+    for raw_to in to_handles:
+        ch = _build_raw_chip(raw_to, "to")
+        if ch is not None and ch["handle"] not in seen_handles:
+            seen_handles.add(str(ch["handle"]))
+            to_chips.append(ch)
+
+    cc_chips: list[dict[str, Any]] = []
+    for raw_cc in cc_handles:
+        ch = _build_raw_chip(raw_cc, "cc")
+        if ch is not None and ch["handle"] not in seen_handles:
+            seen_handles.add(str(ch["handle"]))
+            cc_chips.append(ch)
+
+    if len(to_chips) <= 1:
+        for tc in to_chips:
+            tc["can_remove"] = False
+
+    all_chips = [*to_chips, *cc_chips]
+    first_counts: dict[str, int] = {}
+    for ch in all_chips:
+        words = str(ch["display_name"]).split()
+        first_key = (words[0] if words else str(ch["display_name"])).casefold()
+        first_counts[first_key] = first_counts.get(first_key, 0) + 1
+
+    for ch in all_chips:
+        disp = str(ch["display_name"])
+        words = disp.split()
+        if len(all_chips) <= 1 or not words:
+            ch["short_name"] = disp
+        else:
+            first_tok = words[0]
+            if first_counts.get(first_tok.casefold(), 0) > 1 and len(words) > 1 and words[-1]:
+                ch["short_name"] = f"{first_tok} {words[-1][0].upper()}."
+            else:
+                ch["short_name"] = first_tok
+
+    total_rcpts = len(all_chips)
+    if total_rcpts == 0:
+        compact_str = (fallback_sender_name or "Counterparty").strip()
+    elif total_rcpts == 1:
+        compact_str = str(all_chips[0]["display_name"])
+    elif total_rcpts == 2:
+        compact_str = f"{all_chips[0]['short_name']}, {all_chips[1]['short_name']}"
+    else:
+        compact_str = (
+            f"{all_chips[0]['short_name']}, {all_chips[1]['short_name']} +{total_rcpts - 2}"
+        )
+
+    primary_disp = (
+        str(to_chips[0]["display_name"])
+        if to_chips
+        else ((fallback_sender_name or "Counterparty").strip())
+    )
+    return {
+        "to_chips": to_chips,
+        "cc_chips": cc_chips,
+        "recipients_compact": compact_str,
+        "total_recipients": total_rcpts,
+        "is_reply_all": total_rcpts > 1 or len(cc_chips) > 0,
+        "primary_display_name": primary_disp,
+    }
 MAX_SHORT_CARD_TICKETS: Final[int] = 4_096
 _SHORT_CARD_TICKET_REGISTRY: dict[str, tuple[str, int]] = {}
 _JWT_TO_SHORT_CARD_TICKET: dict[str, tuple[str, int]] = {}
@@ -2898,10 +3022,67 @@ class MobileCardSurfaceService:
             sender_monogram = self._compute_sender_monogram(
                 clean_sender_name, overlay.sender_handle or ""
             )
+            rcpt_contact_repo = ContactAndIdentityRepo(session, self._cipher, keys, clock=self._clock)
+            rcpt_prof_repo = VaultProfileAndConsentRepo(session, self._cipher, keys, clock=self._clock)
+            rcpt_cmt_repo = CommitmentAndOccasionRepo(session, self._cipher, keys, clock=self._clock)
+            rcpt_self_aliases = tuple(rcpt_prof_repo.get_self_aliases())
+            rcpt_primary_c = (
+                rcpt_contact_repo.get_by_handle(overlay.sender_handle)
+                if overlay.sender_handle
+                else None
+            )
+            rcpt_priv_1to1 = bool(
+                rcpt_primary_c is not None
+                and any(
+                    o.private_1to1_only
+                    for o in rcpt_cmt_repo.list_occasion_events(contact_id=rcpt_primary_c.contact_id)
+                )
+            )
+            rcpt_meta_to = tuple(
+                str(h) for h in (thread.overlay_meta.get("to_handles") or ()) if str(h).strip()
+            )
+            rcpt_meta_cc = tuple(
+                str(h) for h in (thread.overlay_meta.get("cc_handles") or ()) if str(h).strip()
+            )
+            if not rcpt_meta_to and not rcpt_meta_cc and draft is not None and draft.to_handles:
+                rcpt_seed_to: Sequence[str] = draft.to_handles
+                rcpt_seed_cc: Sequence[str] = draft.cc_handles
+            else:
+                rcpt_seed_to = rcpt_meta_to
+                rcpt_seed_cc = rcpt_meta_cc
+            default_ra_preview = compute_default_reply_all_recipients(
+                sender_handle=overlay.sender_handle or "",
+                thread_to_handles=rcpt_seed_to,
+                thread_cc_handles=rcpt_seed_cc,
+                self_aliases=rcpt_self_aliases,
+                bounced_recipients=tuple(bounced_recipients),
+                is_bcc_recipient=thread.is_bcc_recipient,
+                is_private_1to1=rcpt_priv_1to1,
+                reply_all_requested=True,
+            )
+            active_to_for_chips: Sequence[str] = (
+                draft.to_handles
+                if (draft is not None and (draft.to_handles or draft.cc_handles))
+                else default_ra_preview.to_handles
+            )
+            active_cc_for_chips: Sequence[str] = (
+                draft.cc_handles
+                if (draft is not None and (draft.to_handles or draft.cc_handles))
+                else default_ra_preview.cc_handles
+            )
+            rcpt_chip_bundle = _resolve_recipient_chips(
+                rcpt_contact_repo,
+                to_handles=active_to_for_chips,
+                cc_handles=active_cc_for_chips,
+                primary_sender_handle=overlay.sender_handle or "",
+                fallback_sender_name=clean_sender_name,
+            )
+            allow_reply_all_eff = bool(view_model.allow_reply_all) and not rcpt_priv_1to1
             draft_primary_recipient = (
-                (draft.to_handles[0] if draft.to_handles else "")
-                if draft is not None
-                else (clean_sender_name or overlay.sender_handle or "")
+                str(rcpt_chip_bundle["primary_display_name"])
+                or clean_sender_name
+                or overlay.sender_handle
+                or ""
             )
 
             return {
@@ -2938,6 +3119,17 @@ class MobileCardSurfaceService:
                 "is_long_summary": is_long_summary,
                 "sender_monogram": sender_monogram,
                 "draft_primary_recipient": draft_primary_recipient,
+                "draft_to_chips": rcpt_chip_bundle["to_chips"],
+                "draft_cc_chips": rcpt_chip_bundle["cc_chips"],
+                "draft_recipients_compact": rcpt_chip_bundle["recipients_compact"],
+                "draft_total_recipients": rcpt_chip_bundle["total_recipients"],
+                "draft_is_reply_all": bool(rcpt_chip_bundle["is_reply_all"]) and allow_reply_all_eff,
+                "thread_reply_all_count": max(
+                    int(rcpt_chip_bundle["total_recipients"]),
+                    int(default_ra_preview.total_eligible_count),
+                    1,
+                ),
+                "allow_reply_all_effective": allow_reply_all_eff,
                 "sender_display_name": clean_sender_name,
                 "sender_handle": overlay.sender_handle or "",
                 "sender_handle_distinct": sender_handle_distinct,
@@ -3033,8 +3225,10 @@ class MobileCardSurfaceService:
         raw_voice_gist: str = "",
         pills: Sequence[VoiceGistPill] | None = None,
         to_handles: Sequence[str] | None = None,
-        cc_handles: Sequence[str] = (),
-        reply_all: bool = False,
+        cc_handles: Sequence[str] | None = None,
+        reply_all: bool | None = None,
+        remove_recipient_handle: str | None = None,
+        recipient_only_update: bool = False,
         attached_vault_ids: Sequence[str] | None = None,
         expected_draft_version: int | None = None,
         if_match: str | None = None,
@@ -3107,24 +3301,173 @@ class MobileCardSurfaceService:
                 )
 
             stage_self_aliases = prof_repo.get_self_aliases()
-            raw_resolved_to = (
-                tuple(to_handles)
+            explicit_cc_clean: tuple[str, ...] | None = (
+                tuple(str(h).strip() for h in cc_handles if str(h).strip())
+                if cc_handles is not None
+                else None
+            )
+            explicit_to_clean: tuple[str, ...] | None = (
+                tuple(str(h).strip() for h in to_handles if str(h).strip())
                 if to_handles is not None
-                else (
-                    existing.to_handles
-                    if existing is not None
-                    else (
-                        tuple(
-                            str(h)
-                            for h in (thread.overlay_meta.get("to_handles") or ())
-                            if str(h).strip()
-                            and str(h).strip() != "counterparty@example.com"
-                            and canonicalize_handle(str(h)) not in stage_self_aliases
-                        )
-                        or (overlay.sender_handle,)
+                else None
+            )
+
+            if thread.is_bcc_recipient and (
+                reply_all is True
+                or (explicit_cc_clean is not None and len(explicit_cc_clean) > 0)
+                or (explicit_to_clean is not None and len(explicit_to_clean) > 1)
+            ):
+                raise BccReplyLeakBlockedError(
+                    "BCC confidentiality lock: Reply-All and multi-recipient staging are blocked."
+                )
+
+            sender_contact_chk = (
+                contact_repo.get_by_handle(overlay.sender_handle)
+                if overlay.sender_handle
+                else None
+            )
+            has_priv_1to1 = bool(
+                sender_contact_chk is not None
+                and any(
+                    o.private_1to1_only
+                    for o in cmt_repo.list_occasion_events(
+                        contact_id=sender_contact_chk.contact_id
                     )
                 )
             )
+            if has_priv_1to1 and (
+                reply_all is True
+                or (explicit_cc_clean is not None and len(explicit_cc_clean) > 0)
+                or (explicit_to_clean is not None and len(explicit_to_clean) > 1)
+            ):
+                raise InvalidHandoverPayloadError(
+                    "Private 1:1 check-in lock: Cc and multi-recipient staging are blocked for sensitive life events."
+                )
+
+            meta_to = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("to_handles") or ())
+                if str(h).strip()
+            )
+            meta_cc = tuple(
+                str(h).strip()
+                for h in (thread.overlay_meta.get("cc_handles") or ())
+                if str(h).strip()
+            )
+            bounced_set_stage: list[str] = [
+                canonicalize_handle(str(b))
+                for b in (thread.overlay_meta.get("bounced_recipients") or ())
+                if str(b).strip()
+            ]
+            for ev_b in thr_repo.list_thread_events(thread.thread_id):
+                ev_b_body = ev_b.raw_body or ev_b.normalized_text
+                if is_delivery_bounce_notice("", thread.subject or "", ev_b_body):
+                    for bh in extract_bounced_recipient_handles(ev_b_body):
+                        if bh not in bounced_set_stage:
+                            bounced_set_stage.append(bh)
+
+            if not meta_to and not meta_cc and existing is not None and existing.to_handles:
+                seed_to_stage: Sequence[str] = existing.to_handles
+                seed_cc_stage: Sequence[str] = existing.cc_handles
+            else:
+                seed_to_stage = meta_to
+                seed_cc_stage = meta_cc
+
+            prior_reply_mode = str(thread.overlay_meta.get("reply_mode_explicit") or "")
+            reply_mode_to_persist = prior_reply_mode
+
+            if remove_recipient_handle is not None and remove_recipient_handle.strip():
+                rem_canon = canonicalize_handle(remove_recipient_handle)
+                if existing is not None and (existing.to_handles or existing.cc_handles):
+                    base_to_rem: tuple[str, ...] = existing.to_handles
+                    base_cc_rem: tuple[str, ...] = existing.cc_handles
+                else:
+                    def_for_rem = compute_default_reply_all_recipients(
+                        sender_handle=overlay.sender_handle,
+                        thread_to_handles=seed_to_stage,
+                        thread_cc_handles=seed_cc_stage,
+                        self_aliases=tuple(stage_self_aliases),
+                        bounced_recipients=tuple(bounced_set_stage),
+                        is_bcc_recipient=thread.is_bcc_recipient,
+                        is_private_1to1=has_priv_1to1,
+                        reply_all_requested=True,
+                    )
+                    base_to_rem = def_for_rem.to_handles
+                    base_cc_rem = def_for_rem.cc_handles
+                filt_to = tuple(
+                    h for h in base_to_rem if canonicalize_handle(h) != rem_canon
+                )
+                filt_cc = tuple(
+                    h for h in base_cc_rem if canonicalize_handle(h) != rem_canon
+                )
+                raw_resolved_to = filt_to if filt_to else base_to_rem[:1]
+                raw_resolved_cc = filt_cc
+                reply_mode_to_persist = "CUSTOM"
+            elif explicit_to_clean is not None:
+                raw_resolved_to = explicit_to_clean
+                raw_resolved_cc = explicit_cc_clean if explicit_cc_clean is not None else ()
+                reply_mode_to_persist = "CUSTOM"
+            elif reply_all is False:
+                def_only = compute_default_reply_all_recipients(
+                    sender_handle=overlay.sender_handle,
+                    thread_to_handles=seed_to_stage,
+                    thread_cc_handles=seed_cc_stage,
+                    self_aliases=tuple(stage_self_aliases),
+                    bounced_recipients=tuple(bounced_set_stage),
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    is_private_1to1=has_priv_1to1,
+                    reply_all_requested=False,
+                )
+                raw_resolved_to = def_only.to_handles or (overlay.sender_handle,)
+                raw_resolved_cc = explicit_cc_clean if explicit_cc_clean is not None else ()
+                reply_mode_to_persist = "REPLY_ONLY"
+            elif reply_all is True:
+                def_ra_exp = compute_default_reply_all_recipients(
+                    sender_handle=overlay.sender_handle,
+                    thread_to_handles=seed_to_stage,
+                    thread_cc_handles=seed_cc_stage,
+                    self_aliases=tuple(stage_self_aliases),
+                    bounced_recipients=tuple(bounced_set_stage),
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    is_private_1to1=has_priv_1to1,
+                    reply_all_requested=True,
+                )
+                raw_resolved_to = def_ra_exp.to_handles or (overlay.sender_handle,)
+                raw_resolved_cc = (
+                    explicit_cc_clean
+                    if (explicit_cc_clean is not None and len(explicit_cc_clean) > 0)
+                    else def_ra_exp.cc_handles
+                )
+                reply_mode_to_persist = "REPLY_ALL"
+            elif (
+                existing is not None
+                and prior_reply_mode in {"REPLY_ONLY", "CUSTOM"}
+                and existing.to_handles
+            ):
+                raw_resolved_to = existing.to_handles
+                raw_resolved_cc = (
+                    explicit_cc_clean
+                    if explicit_cc_clean is not None
+                    else existing.cc_handles
+                )
+            else:
+                def_ra_auto = compute_default_reply_all_recipients(
+                    sender_handle=overlay.sender_handle,
+                    thread_to_handles=seed_to_stage,
+                    thread_cc_handles=seed_cc_stage,
+                    self_aliases=tuple(stage_self_aliases),
+                    bounced_recipients=tuple(bounced_set_stage),
+                    is_bcc_recipient=thread.is_bcc_recipient,
+                    is_private_1to1=has_priv_1to1,
+                    reply_all_requested=True,
+                )
+                raw_resolved_to = def_ra_auto.to_handles or (overlay.sender_handle,)
+                raw_resolved_cc = (
+                    explicit_cc_clean
+                    if (explicit_cc_clean is not None and len(explicit_cc_clean) > 0)
+                    else def_ra_auto.cc_handles
+                )
+
             resolved_to = tuple(
                 _resolve_email_handle_for_participant(
                     contact_repo,
@@ -3135,10 +3478,17 @@ class MobileCardSurfaceService:
                 for h in raw_resolved_to
                 if (h or "").strip()
             ) or raw_resolved_to
-            resolved_cc = tuple(cc_handles)
+            resolved_cc = tuple(
+                canonicalize_handle(h) for h in raw_resolved_cc if (h or "").strip()
+            )
+            eff_reply_all_requested = bool(
+                reply_all is True
+                or len(resolved_cc) > 0
+                or len(resolved_to) > 1
+            )
 
             if thread.is_bcc_recipient:
-                if reply_all or len(resolved_cc) > 0 or len(resolved_to) > 1:
+                if eff_reply_all_requested or len(resolved_cc) > 0 or len(resolved_to) > 1:
                     raise BccReplyLeakBlockedError(
                         "BCC confidentiality lock: Reply-All and multi-recipient staging are blocked."
                     )
@@ -3176,7 +3526,7 @@ class MobileCardSurfaceService:
                 contact_repo.get_by_handle(primary_target) if primary_target else None
             )
             if rcpt_contact is not None and (
-                reply_all or len(resolved_cc) > 0 or len(resolved_to) > 1
+                eff_reply_all_requested or len(resolved_cc) > 0 or len(resolved_to) > 1
             ):
                 occ_rows = cmt_repo.list_occasion_events(contact_id=rcpt_contact.contact_id)
                 if any(o.private_1to1_only for o in occ_rows):
@@ -3291,42 +3641,65 @@ class MobileCardSurfaceService:
         )
 
         # 2. Compose & verify OUTSIDE `write=True` lock
-        composed = await compose_voice_gist_draft(
-            thread_id=thread.thread_id,
-            parent_subject=thread.subject,
-            to_handles=resolved_to,
-            cc_handles=resolved_cc,
-            recipient_tiers=(overlay.recipient_tier,),
-            recipient_display_name=overlay.sender_display_name,
-            owner_display_name=owner_display_name,
-            raw_voice_gist=raw_voice_gist,
-            pills=pills,
-            sender_asks=clean_asks,
-            tone_flag=overlay.tone_flag,
-            is_bcc_recipient=thread.is_bcc_recipient,
-            reply_all_requested=reply_all,
-            channel=thread.channel,
-            attached_vault_ids=resolved_att,
-            inference_port=self._inference_port,
-            trusted_context_xml=atoms_ctx_xml,
-            inbound_body_context=latest_inbound_txt,
-            previous_body_text=prior_body_text,
-            require_sys2=(self._inference_port is not None),
-            now_utc=now_utc,
-            draft_id=existing_draft_id,
-            draft_version=curr_ver + 1,
-        )
+        if (
+            recipient_only_update
+            and existing is not None
+            and existing.status != DraftStatus.DRAFT_GENERATION_FAILED
+            and bool(existing.body_text.strip())
+            and not raw_voice_gist.strip()
+            and pills is None
+        ):
+            candidate_draft = existing.model_copy(
+                update={
+                    "to_handles": resolved_to,
+                    "cc_handles": resolved_cc,
+                    "attached_vault_ids": resolved_att,
+                    "draft_version": curr_ver + 1,
+                    "status": DraftStatus.STAGED,
+                }
+            )
+            covered_indices_for_verify: tuple[int, ...] | None = tuple(
+                range(len(clean_asks))
+            )
+        else:
+            composed = await compose_voice_gist_draft(
+                thread_id=thread.thread_id,
+                parent_subject=thread.subject,
+                to_handles=resolved_to,
+                cc_handles=resolved_cc,
+                recipient_tiers=(overlay.recipient_tier,),
+                recipient_display_name=overlay.sender_display_name,
+                owner_display_name=owner_display_name,
+                raw_voice_gist=raw_voice_gist,
+                pills=pills,
+                sender_asks=clean_asks,
+                tone_flag=overlay.tone_flag,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                reply_all_requested=eff_reply_all_requested,
+                channel=thread.channel,
+                attached_vault_ids=resolved_att,
+                inference_port=self._inference_port,
+                trusted_context_xml=atoms_ctx_xml,
+                inbound_body_context=latest_inbound_txt,
+                previous_body_text=prior_body_text,
+                require_sys2=(self._inference_port is not None),
+                now_utc=now_utc,
+                draft_id=existing_draft_id,
+                draft_version=curr_ver + 1,
+            )
+            candidate_draft = composed.staged_draft
+            covered_indices_for_verify = composed.covered_ask_indices or None
 
         safety_rep = await verify_outbound_draft_safety(
-            composed.staged_draft,
+            candidate_draft,
             tenant_id=claims.tenant_id,
             user_id=claims.user_id,
             is_bcc_recipient=thread.is_bcc_recipient,
             allowed_bcc_reply_handle=overlay.sender_handle,
             bcc_handles=overlay.bcc_handles,
-            reply_all_requested=reply_all,
+            reply_all_requested=eff_reply_all_requested,
             sender_asks=clean_asks,
-            explicit_covered_ask_indices=composed.covered_ask_indices or None,
+            explicit_covered_ask_indices=covered_indices_for_verify,
             recipient_tier=overlay.recipient_tier,
             target_dek_scope=thread.dek_scope,
             active_atoms=active_atoms,
@@ -3393,6 +3766,12 @@ class MobileCardSurfaceService:
                 and not has_blocking_chase
                 and not missing_att_after_stage
             )
+            if reply_mode_to_persist != prior_reply_mode:
+                w_thr_repo.update_thread_overlay_meta(
+                    thread.thread_id,
+                    {"reply_mode_explicit": reply_mode_to_persist},
+                    now_utc=now_utc,
+                )
             cur_thr_for_unlock = w_thr_repo.get_thread_by_id(thread.thread_id)
             if cur_thr_for_unlock is not None and (
                 cur_thr_for_unlock.allow_one_tap_approve != can_unlock_one_tap
@@ -4460,7 +4839,7 @@ class MobileCardSurfaceService:
         mime_type: str = "audio/webm",
         spoken_text_override: str | None = None,
         existing_dictation: Sequence[str] | str | None = None,
-        reply_all: bool = False,
+        reply_all: bool | None = None,
         if_match: str | None = None,
     ) -> dict[str, Any]:
         """Transcribe HTML5 voice in RAM (`0` disk writes), apply on-the-go spoken edit commands & re-stage draft."""
@@ -5892,7 +6271,13 @@ def create_mobile_card_router(
                     else None
                 ),
                 existing_dictation=existing_lines,
-                reply_all=_coerce_bool(payload.get("reply_all", False)),
+                reply_all=(
+                    _coerce_bool(payload["reply_all"])
+                    if "reply_all" in payload
+                    and payload["reply_all"] is not None
+                    and str(payload["reply_all"]).strip() != ""
+                    else None
+                ),
                 if_match=request.headers.get("If-Match"),
             )
             if _prefers_browser_html_redirect(request):
@@ -5937,11 +6322,13 @@ def create_mobile_card_router(
             )
             eff_to = tuple(to_seq) if to_seq is not None else None
             raw_cc = payload.get("cc_handles")
-            cc_seq = (
-                tuple(str(h) for h in raw_cc)
-                if isinstance(raw_cc, list)
-                else (tuple(str(h).strip() for h in str(raw_cc).split(",") if str(h).strip()) if isinstance(raw_cc, str) and raw_cc.strip() else ())
-            )
+            cc_seq: tuple[str, ...] | None
+            if isinstance(raw_cc, list):
+                cc_seq = tuple(str(h) for h in raw_cc if str(h).strip())
+            elif isinstance(raw_cc, str):
+                cc_seq = tuple(str(h).strip() for h in raw_cc.split(",") if str(h).strip())
+            else:
+                cc_seq = None
             raw_att = payload.get("attached_vault_ids")
             att_seq: tuple[str, ...] | None
             if isinstance(raw_att, list):
@@ -5952,6 +6339,20 @@ def create_mobile_card_router(
                 att_seq = None
             exp_ver_raw = payload.get("expected_draft_version")
             exp_ver = int(exp_ver_raw) if exp_ver_raw is not None and str(exp_ver_raw) != "" else None
+            reply_all_opt: bool | None = (
+                _coerce_bool(payload["reply_all"])
+                if "reply_all" in payload
+                and payload["reply_all"] is not None
+                and str(payload["reply_all"]).strip() != ""
+                else None
+            )
+            rem_rcpt = (
+                str(payload["remove_recipient_handle"]).strip()
+                if payload.get("remove_recipient_handle")
+                and str(payload["remove_recipient_handle"]).strip()
+                else None
+            )
+            rcpt_only = _coerce_bool(payload.get("recipient_only_update", False))
 
             staged, etag = await svc.stage_draft_update(
                 claims,
@@ -5959,7 +6360,9 @@ def create_mobile_card_router(
                 pills=parsed_pills,
                 to_handles=eff_to,
                 cc_handles=cc_seq,
-                reply_all=_coerce_bool(payload.get("reply_all", False)),
+                reply_all=reply_all_opt,
+                remove_recipient_handle=rem_rcpt,
+                recipient_only_update=rcpt_only,
                 attached_vault_ids=att_seq,
                 expected_draft_version=exp_ver,
                 if_match=request.headers.get("If-Match"),

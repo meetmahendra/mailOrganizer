@@ -294,7 +294,17 @@
         "prev_card_aria": "Previous decision card",
         "next_card_aria": "Next decision card",
         "dismiss_toast_btn": "✕",
-        "dismiss_toast_aria": "Dismiss notification"
+        "dismiss_toast_aria": "Dismiss notification",
+        "fullscreen_toggle_aria": "Toggle full-screen deck view",
+        "fullscreen_glyph": "⛶",
+        "reply_all_compact_header": "Reply All · {recipients} ▾",
+        "reply_only_compact_header": "Reply · {recipients} ▾",
+        "reply_all_count_btn": "Reply All ({count})",
+        "reply_only_count_btn": "Reply Only (1)",
+        "recipients_mode_group_aria": "Reply recipient mode",
+        "remove_recipient_aria": "Remove {name}",
+        "remove_recipient_glyph": "×",
+        "bcc_lock_compact_badge": "Reply Only · BCC Lock"
       },
       "vocal_brief": {
         "page_title": "Elvis Hands-Free Vocal Brief",
