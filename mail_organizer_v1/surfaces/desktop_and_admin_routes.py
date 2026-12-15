@@ -194,6 +194,7 @@ from mail_organizer_v1.surfaces.mobile_card_routes import (
     MobileCardSurfaceService,
     VerifiedCardTokenClaims,
     build_mail_organizer_templates,
+    sanitize_executive_prose,
 )
 from mail_organizer_v1.surfaces.whatsapp_surface import InMemoryDurableInboundQueue
 
@@ -1243,7 +1244,15 @@ class DesktopAndAdminSurfaceService:
                     for q in dict.fromkeys(str(x).strip() for x in overlay.sender_asks if str(x).strip())
                     if len(q) >= 8 and not re.match(r"^\d+\s+", q)
                 ]
-                if not inferred_asks:
+                desk_sys2_evaluated_asks = bool(
+                    thr_rec_curr is not None
+                    and (
+                        thr_rec_curr.overlay_meta.get("sys2_asks_evaluated")
+                        or thr_rec_curr.overlay_meta.get("sys2_synthesized_event_id")
+                        or thr_rec_curr.overlay_meta.get("sender_is_automated")
+                    )
+                )
+                if not inferred_asks and not desk_sys2_evaluated_asks:
                     for ev_d in reversed(events_list):
                         if ev_d.get("direction") == "INBOUND" and ev_d.get("is_current_thread"):
                             q_sents = [
@@ -1457,9 +1466,20 @@ class DesktopAndAdminSurfaceService:
                                     "can_reopen": sm.thread_id != active_tid,
                                 }
                             )
+                    desk_ai_series_summary_by_tid: dict[str, str] = {
+                        sm.thread_id: sanitize_executive_prose(sm.card_summary).strip()
+                        for sm in same_group[:25]
+                        if bool(sm.overlay_meta.get("card_summary_is_ai"))
+                        and sm.card_summary
+                        and sm.card_summary.strip()
+                    }
                     for d_ms in build_progressive_series_milestones(
                         raw_desktop_series, active_thread_id=active_tid
                     ):
+                        eff_d_delta = (
+                            desk_ai_series_summary_by_tid.get(d_ms.thread_id)
+                            or d_ms.delta_line
+                        )
                         active_series_milestones.append(
                             {
                                 "milestone_id": d_ms.milestone_id,
@@ -1467,7 +1487,7 @@ class DesktopAndAdminSurfaceService:
                                 "date_label": d_ms.date_label,
                                 "badge_label": d_ms.badge_label,
                                 "sender_label": d_ms.sender_label,
-                                "delta_line": d_ms.delta_line,
+                                "delta_line": eff_d_delta,
                                 "reference_text": d_ms.reference_text,
                                 "source_url": d_ms.source_url,
                                 "repeat_count": d_ms.repeat_count,

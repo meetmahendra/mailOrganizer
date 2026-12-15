@@ -4761,7 +4761,7 @@ async def test_desktop_workspace_nonblocking_navigation_and_partial_pane_restage
         assert "Secondary Vendor SLA Check" not in r_partial.text
         assert thr_other.thread_id not in r_partial.text
 
-        # 3. Async POST .../synthesize runs SYS2 pair concurrently via `asyncio.gather` (`max_concurrent_sys2 >= 2`)
+        # 3. Async POST .../synthesize runs unified single-call SYS2 (`Sys2CombinedAnalysisSchema`, `1` call instead of `2`)
         #    and reuses persisted dense embedding (`0` embed_texts calls even with empty external_thread_id!)
         r_synth = await client.post(
             f"{ADMIN_APP_PREFIX}/api/threads/{thr_day0.thread_id}/synthesize",
@@ -4774,9 +4774,8 @@ async def test_desktop_workspace_nonblocking_navigation_and_partial_pane_restage
             data={"csrf_token": csrf_tok},
         )
         assert r_synth.status_code == 200
-        assert "Sys2SituationStanceSchema" in inf_port.sys2_schema_names
-        assert "Sys2GapAndRedactorSchema" in inf_port.sys2_schema_names
-        assert inf_port.max_concurrent_sys2 >= 2
+        assert inf_port.sys2_schema_names == ["Sys2CombinedAnalysisSchema"]
+        assert inf_port.max_concurrent_sys2 == 1
         assert emb_port.embed_calls == 0
         assert 'data-needs-synthesis="false"' in r_synth.text
 
@@ -4799,6 +4798,7 @@ async def test_desktop_workspace_nonblocking_navigation_and_partial_pane_restage
             follow_redirects=False,
         )
         assert r_stage.status_code == 200
+        assert "Sys2CombinedAnalysisSchema" not in inf_port.sys2_schema_names
         assert "Sys2SituationStanceSchema" not in inf_port.sys2_schema_names
         assert "Sys2GapAndRedactorSchema" not in inf_port.sys2_schema_names
         assert len(inf_port.sys2_schema_names) == 1

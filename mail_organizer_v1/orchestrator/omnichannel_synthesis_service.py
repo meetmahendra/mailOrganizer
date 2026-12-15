@@ -566,6 +566,9 @@ class OmnichannelSynthesisService:
                     "done_at_severity",
                     "cleared_at_severity",
                     "sys2_synthesized_event_id",
+                    "card_summary_is_ai",
+                    "milestone_summaries",
+                    "sys2_asks_evaluated",
                     "brief_pending",
                 ):
                     ov_clean.pop(stale_k, None)

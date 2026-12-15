@@ -1321,6 +1321,7 @@ __all__ = [
     "is_series_terminal_notice",
     "choose_series_lead",
     "SeriesLeadChoice",
+    "is_automated_or_noreply_handle",
     "is_delivery_bounce_notice",
     "extract_bounced_recipient_handles",
     "extract_clean_delta_and_reference",

@@ -1569,9 +1569,10 @@
                 {% endif %}
               {% endif %}
 
-              <!-- Unfolded Soft Borderless Latest-First Story / Updates Feed (Singular/Plural Fixed!) -->
+              <!-- Unfolded Soft Borderless Latest-First Story / Updates Feed (Single-Turn Echo Deduplicated!) -->
               {% set active_story_items = series_milestones_latest_first if (card_kind == "ALERT" and series_milestones_latest_first) else (conversation_milestones_latest_first or series_milestones_latest_first) %}
               {% set turn_count_display = total_conversation_events | default(active_story_items | length) %}
+              {% set is_single_turn_echo = ((editorial_summary | default('') | trim) and turn_count_display <= 1 and (active_story_items | length) <= 1 and (series_members_view | length) <= 1 and (timeline_events_view | length) <= 1) %}
               {% if active_story_items or series_members_view or timeline_events_view %}
               <section
                 class="story-section"
@@ -1590,6 +1591,7 @@
                   <button type="button" class="micro-link-btn" data-open-dialog="original-ref-dialog">{{ t('apps.mail_organizer.mobile_card.original_header_btn') }}</button>
                 </div>
 
+                {% if not is_single_turn_echo %}
                 {% if card_kind != "ALERT" and conversation_story_steps and (conversation_story_steps | length) > 1 %}
                 <div class="story-chips" data-ui-guard="mobile-story-so-far">
                   {% for c_step in conversation_story_steps %}
@@ -1621,7 +1623,7 @@
                           {% if ms.source_url %}
                           <p class="turn-text"><a href="{{ ms.source_url }}" target="_blank" rel="noopener">{{ t('apps.mail_organizer.mobile_card.open_gmail_ref_link') }}</a></p>
                           {% endif %}
-                          <pre>{{ ms.reference_text }}</pre>
+                          <pre tabindex="0">{{ ms.reference_text }}</pre>
                         </details>
                       </div>
                     </article>
@@ -1653,6 +1655,7 @@
                   {% endif %}
                 </div>
                 <div class="story-fade"></div>
+                {% endif %}
               </section>
               {% endif %}
 

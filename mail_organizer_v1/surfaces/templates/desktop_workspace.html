@@ -969,6 +969,10 @@
         <p class="banner banner--ok"><strong>{{ t('apps.mail_organizer.mobile_card.crm_context_label') }}</strong> <span>{{ active_state.card.crm_context_strip }}</span></p>
         {% endif %}
 
+        {% if active_state.clean_card_summary or active_state.card_summary %}
+        <p class="stream-body">{{ active_state.clean_card_summary or active_state.card_summary }}</p>
+        {% endif %}
+
         <div class="ask-callout">
           <h3>{{ t('apps.mail_organizer.desktop.brief_asks_subheading') }}</h3>
           {% if synthesis_brief and synthesis_brief.sender_asks %}
@@ -977,8 +981,6 @@
             <li>{{ ask_line }}</li>
             {% endfor %}
           </ul>
-          {% elif active_state.card_summary %}
-          <p class="stream-body">{{ active_state.card_summary }}</p>
           {% else %}
           <p class="muted-note">{{ t('apps.mail_organizer.desktop.brief_no_explicit_asks') }}</p>
           {% endif %}

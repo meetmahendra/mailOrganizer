@@ -2329,9 +2329,20 @@ class MobileCardSurfaceService:
                                 "can_reopen": sm.thread_id != thread.thread_id,
                             }
                         )
+                    ai_series_summary_by_tid: dict[str, str] = {
+                        sm.thread_id: sanitize_executive_prose(sm.card_summary).strip()
+                        for sm in same_group[:20]
+                        if bool(sm.overlay_meta.get("card_summary_is_ai"))
+                        and sm.card_summary
+                        and sm.card_summary.strip()
+                    }
                     for p_ms in build_progressive_series_milestones(
                         raw_series_inputs, active_thread_id=thread.thread_id
                     ):
+                        eff_s_delta = (
+                            ai_series_summary_by_tid.get(p_ms.thread_id)
+                            or p_ms.delta_line
+                        )
                         series_milestones_view.append(
                             {
                                 "milestone_id": p_ms.milestone_id,
@@ -2339,7 +2350,7 @@ class MobileCardSurfaceService:
                                 "date_label": p_ms.date_label,
                                 "badge_label": p_ms.badge_label,
                                 "sender_label": p_ms.sender_label,
-                                "delta_line": p_ms.delta_line,
+                                "delta_line": eff_s_delta,
                                 "reference_text": p_ms.reference_text,
                                 "source_url": p_ms.source_url,
                                 "card_url": p_ms.card_url,
@@ -2528,7 +2539,12 @@ class MobileCardSurfaceService:
                     )
                     if len(q) >= 8
                 ]
-                if not sender_asks_view:
+                sys2_evaluated_asks = bool(
+                    thread.overlay_meta.get("sys2_asks_evaluated")
+                    or thread.overlay_meta.get("sys2_synthesized_event_id")
+                    or thread.overlay_meta.get("sender_is_automated")
+                )
+                if not sender_asks_view and not sys2_evaluated_asks:
                     for ev_v in reversed(timeline_events_view):
                         if ev_v["direction"] == "INBOUND" and ev_v["is_current_thread"]:
                             qs = [
@@ -2793,7 +2809,36 @@ class MobileCardSurfaceService:
                 for ib in inferred_bounces:
                     if ib not in bounced_recipients:
                         bounced_recipients.append(ib)
+                ai_conv_milestones: list[str] = [
+                    sanitize_executive_prose(str(m)).strip()
+                    for m in (thread.overlay_meta.get("milestone_summaries") or ())
+                    if str(m).strip()
+                ]
+                recap_by_ev_id: dict[str, str] = {}
+                for c_ev in conv_raw_evs:
+                    if c_ev.recap_highlights and c_ev.recap_highlights.strip():
+                        rec_clean = sanitize_executive_prose(c_ev.recap_highlights).strip()
+                        if rec_clean:
+                            recap_by_ev_id[c_ev.event_id] = _truncate_word_safe(
+                                rec_clean, max_chars=140
+                            )
+                ai_ms_cursor = 0
                 for c_ms in conv_ms_objs:
+                    eff_c_delta = c_ms.delta_line
+                    if c_ms.badge_label != "Earlier turns":
+                        if len(conv_raw_evs) >= 2 and ai_ms_cursor < len(ai_conv_milestones):
+                            cand_ai_ms = ai_conv_milestones[ai_ms_cursor]
+                            ai_ms_cursor += 1
+                            if cand_ai_ms:
+                                eff_c_delta = cand_ai_ms
+                        else:
+                            ev_suffix = (
+                                c_ms.milestone_id[3:]
+                                if c_ms.milestone_id.startswith("ms_")
+                                else ""
+                            )
+                            if ev_suffix in recap_by_ev_id:
+                                eff_c_delta = recap_by_ev_id[ev_suffix]
                     conversation_milestones_view.append(
                         {
                             "milestone_id": c_ms.milestone_id,
@@ -2801,7 +2846,7 @@ class MobileCardSurfaceService:
                             "date_label": c_ms.date_label,
                             "badge_label": c_ms.badge_label,
                             "sender_label": c_ms.sender_label,
-                            "delta_line": c_ms.delta_line,
+                            "delta_line": eff_c_delta,
                             "reference_text": c_ms.reference_text,
                             "source_url": c_ms.source_url,
                             "repeat_count": c_ms.repeat_count,
@@ -3061,6 +3106,7 @@ class MobileCardSurfaceService:
                     },
                 )
 
+            stage_self_aliases = prof_repo.get_self_aliases()
             raw_resolved_to = (
                 tuple(to_handles)
                 if to_handles is not None
@@ -3071,7 +3117,9 @@ class MobileCardSurfaceService:
                         tuple(
                             str(h)
                             for h in (thread.overlay_meta.get("to_handles") or ())
-                            if str(h).strip() and str(h).strip() != "counterparty@example.com"
+                            if str(h).strip()
+                            and str(h).strip() != "counterparty@example.com"
+                            and canonicalize_handle(str(h)) not in stage_self_aliases
                         )
                         or (overlay.sender_handle,)
                     )

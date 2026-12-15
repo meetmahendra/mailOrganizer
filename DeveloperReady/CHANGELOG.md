@@ -2,6 +2,9 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.14 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.9.0 → **1.10.0** | Updates Pass 4C pointer to `STEP_04C v1.6` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.9` |
+| v2.0.14 | `STEP_04C_..._ALGORITHMS` | 1.5.0 → **1.6.0** | Adds `PROC-C14`: single-call `Sys2CombinedAnalysisSchema` (merging `Sys2SituationStance` + `Sys2GapAndRedactor`), adaptive complete `executive_summary` + multi-turn `milestone_summaries`, 6 numbered anti-dilution prompt rules, `Sys1` `executive_summary`, & split-call fallback |
+| v2.0.14 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.8.0 → **1.9.0** | Consumes complete AI `card_summary` & multi-turn `milestone_summaries` across Mobile, Desktop & Vocal Brief; deduplicates single-turn raw Story rows while keeping `Original ↗` 1 tap away |
 | v2.0.13 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.8.0 → **1.9.0** | Updates Pass 5A pointers to `STEP_05A v1.7` & `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.8` |
 | v2.0.13 | `STEP_05A_..._UI_ALGORITHMS` | 1.6.0 → **1.7.0** | Updates `PROC-U11` to `v1.8`: Unified Single-Row Reply Card + Readable In-Place Scrollable Draft, `100dvh` locked shell + `/mail/manifest.webmanifest` PWA, action-attached signals + bottom floating toast, & Swipe Left/Right + `‹ ›` chevrons |
 | v2.0.13 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.7.0 → **1.8.0** | Option 1 Unified Single-Row Quick-Decision Strip fused into `Ready reply` + Readable In-Place Scrollable Draft alongside all `v1.7` live-handset fixes |

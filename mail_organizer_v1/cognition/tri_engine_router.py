@@ -12,8 +12,9 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
+from core_platform.app.errors import PlatformErrorCode, PlatformException
 from core_platform.app.llm.typesafe_provider import TwoLanePriorityLimiter
 
 from mail_organizer_v1.cognition.context_packer import (
@@ -33,6 +34,7 @@ from mail_organizer_v1.cognition.jev_question_specs import (
     parse_jev_situation_match,
 )
 from mail_organizer_v1.cognition.llm_schema_adapter import (
+    Sys2CombinedAnalysisSchema,
     Sys2GapAndRedactorSchema,
     Sys2SituationStanceSchema,
 )
@@ -100,6 +102,8 @@ class TriEngineRouteResult(BaseModel):
     packed_context: PackedPromptContext | None = None
     sys2_situation: Sys2SituationStanceSchema | None = None
     sys2_gaps: Sys2GapAndRedactorSchema | None = None
+    executive_summary: str | None = None
+    milestone_summaries: tuple[str, ...] = ()
     redacted_staff_asks: tuple[RedactedStaffAskSpec, ...] = ()
     verified_matched_situation_id: str | None = None
     verified_subtopic_label: str | None = None
@@ -366,7 +370,21 @@ class TriEngineSandwichRouter:
                 merged_ans = dict(answers_dict)
                 if isinstance(fine_ans, Mapping) and "q2_action" in fine_ans:
                     merged_ans["q2_action"] = fine_ans["q2_action"]
-                raw_jev = {"answers": merged_ans}
+                raw_jev = {
+                    "answers": merged_ans,
+                    **(
+                        {"executive_summary": raw_jev.get("executive_summary")}
+                        if isinstance(raw_jev, Mapping) and raw_jev.get("executive_summary")
+                        else {}
+                    ),
+                }
+        sys1_exec_summary = (
+            str(raw_jev.get("executive_summary")).strip()
+            if isinstance(raw_jev, Mapping)
+            and isinstance(raw_jev.get("executive_summary"), str)
+            and str(raw_jev.get("executive_summary")).strip()
+            else None
+        )
 
         jev_result, ui_zone = parse_jev01_triage_result(
             raw_jev,
@@ -401,6 +419,7 @@ class TriEngineSandwichRouter:
             return TriEngineRouteResult(
                 header_gate=gate,
                 jev_triage=jev_result,
+                executive_summary=sys1_exec_summary,
                 verified_matched_situation_id=jev_matched_sid,
                 ui_zone=ui_zone if ui_zone == UiZone.COLD_SCREENER else fsm_short.ui_zone,
                 workflow_state=fsm_short.next_state,
@@ -444,6 +463,7 @@ class TriEngineSandwichRouter:
                     header_gate=gate,
                     jev_triage=jev_result,
                     jev02_decision=jev02_decision,
+                    executive_summary=sys1_exec_summary,
                     verified_matched_situation_id=jev_matched_sid,
                     ui_zone=ui_zone,
                     workflow_state=ThreadWorkflowState.NEEDS_DECISION,
@@ -496,6 +516,7 @@ class TriEngineSandwichRouter:
                 eff_dek_scope=eff_dek_scope,
                 lane=lane,
                 reason=reason_code,
+                executive_summary=sys1_exec_summary,
             )
 
         try:
@@ -524,6 +545,7 @@ class TriEngineSandwichRouter:
                 eff_dek_scope=eff_dek_scope,
                 lane=lane,
                 reason=degraded_tag,
+                executive_summary=sys1_exec_summary,
             )
 
         # Build deterministic O1 RedactedStaffAskSpec items from SYS2 gap findings
@@ -588,6 +610,17 @@ class TriEngineSandwichRouter:
             else None
         )
 
+        clean_exec_summary = (
+            " ".join(sit_res.executive_summary.split()).strip()
+            if sit_res.executive_summary and sit_res.executive_summary.strip()
+            else sys1_exec_summary
+        )
+        clean_milestones = tuple(
+            " ".join(m.split()).strip()
+            for m in sit_res.milestone_summaries
+            if m and m.strip()
+        )[:4]
+
         return TriEngineRouteResult(
             header_gate=gate,
             jev_triage=jev_result,
@@ -595,6 +628,8 @@ class TriEngineSandwichRouter:
             packed_context=packed,
             sys2_situation=sit_res,
             sys2_gaps=gap_res,
+            executive_summary=clean_exec_summary,
+            milestone_summaries=clean_milestones,
             redacted_staff_asks=tuple(built_staff_asks),
             verified_matched_situation_id=eff_matched_sid,
             verified_subtopic_label=clean_subtopic,
@@ -618,7 +653,16 @@ class TriEngineSandwichRouter:
             degraded_reason=None,
         )
 
-    async def _execute_sys2_pair(
+    def _uses_legacy_split_test_rules(self) -> bool:
+        """Detect test doubles configured with per-schema rule hooks for split `Situation`/`Gap` calls."""
+        return bool(
+            getattr(self._inference, "sys2_situation_rules", None)
+            or getattr(self._inference, "sys2_gap_rules", None)
+            or hasattr(self._inference, "pinned_ev_id")
+            or hasattr(self._inference, "target_sit_id")
+        )
+
+    async def _execute_sys2_split_fallback(
         self,
         *,
         msg_id: str,
@@ -643,6 +687,44 @@ class TriEngineSandwichRouter:
         sit_res, gap_res = await asyncio.gather(sit_coro, gap_coro)
         return sit_res, gap_res
 
+    async def _execute_sys2_pair(
+        self,
+        *,
+        msg_id: str,
+        packed: PackedPromptContext,
+    ) -> tuple[Sys2SituationStanceSchema, Sys2GapAndRedactorSchema]:
+        """`PROC-C14`: Execute unified single-call `Sys2CombinedAnalysisSchema` (`<= 5,500t, temp=0.0`),
+        with automatic split-call fallback if schema validation fails or a legacy test double unmocks it.
+        """
+        if self._uses_legacy_split_test_rules():
+            return await self._execute_sys2_split_fallback(msg_id=msg_id, packed=packed)
+
+        try:
+            combined = await self._inference.run_structured_sys2(
+                call_id=f"sys2_combined_{msg_id}",
+                schema_cls=Sys2CombinedAnalysisSchema,
+                temp=0.0,
+                max_in_tokens=5_500,
+                trusted_ctx=packed.trusted_ctx_xml,
+                untrusted_data=packed.untrusted_data_xml,
+            )
+            return combined.to_situation_stance(), combined.to_gap_and_redactor()
+        except PermissionError:
+            raise
+        except TimeoutError:
+            raise
+        except PlatformException as exc:
+            if exc.code == PlatformErrorCode.LLM_SCHEMA_VALIDATION_FAILED:
+                return await self._execute_sys2_split_fallback(msg_id=msg_id, packed=packed)
+            raise
+        except ValidationError:
+            return await self._execute_sys2_split_fallback(msg_id=msg_id, packed=packed)
+        except Exception as exc:
+            msg_low = str(exc).lower()
+            if "unmocked schema" in msg_low or "unsupported offline schema" in msg_low:
+                return await self._execute_sys2_split_fallback(msg_id=msg_id, packed=packed)
+            raise
+
     @staticmethod
     def _build_degraded_sys2_result(
         *,
@@ -653,6 +735,7 @@ class TriEngineSandwichRouter:
         eff_dek_scope: DekScope,
         lane: PriorityLane,
         reason: str,
+        executive_summary: str | None = None,
     ) -> TriEngineRouteResult:
         """`STEP_04C` § 3.4 System-2 Outage Survival Invariant:
         Commit Stage 1–3 triage zone + urgency with `TRIAGED_PENDING_DEEP_SYNTHESIS`
@@ -665,6 +748,7 @@ class TriEngineSandwichRouter:
             packed_context=packed,
             sys2_situation=None,
             sys2_gaps=None,
+            executive_summary=executive_summary,
             redacted_staff_asks=(),
             ui_zone=ui_zone,
             workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,

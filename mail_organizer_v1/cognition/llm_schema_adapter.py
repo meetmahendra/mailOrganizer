@@ -164,6 +164,7 @@ class Sys1MultiheadTriageSchema(BaseModel):
     cold_subkind: ColdSubkind
     dek_scope: DekScope
     tone_flag: Literal["NEUTRAL", "HOSTILE", "BEREAVEMENT"] = "NEUTRAL"
+    executive_summary: str | None = None
 
 
 class Sys2SituationStanceSchema(BaseModel):
@@ -180,6 +181,8 @@ class Sys2SituationStanceSchema(BaseModel):
     relevant_evidence_ids: tuple[str, ...] = ()
     relevant_atom_ids: tuple[str, ...] = ()
     occasion_candidate: OccasionCandidate | None = None
+    executive_summary: str | None = None
+    milestone_summaries: tuple[str, ...] = ()
 
 
 class Sys2GapAndRedactorSchema(BaseModel):
@@ -192,6 +195,81 @@ class Sys2GapAndRedactorSchema(BaseModel):
     staff_asks: tuple[StaffTaskSpec, ...] = ()
     owner_decision_options: tuple[str, ...] = ()
     complexity_mode: ComplexityMode = ComplexityMode.MOBILE_1TAP_SAFE
+
+
+class Sys2CombinedAnalysisSchema(BaseModel):
+    """Unified single-call System-2 schema (`PROC-C14`, `<= 5,500t, temp=0.0`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    matched_situation_id: str | None = None
+    subtopic_label: str | None = None
+    mutation_type: SituationMutationType
+    epistemic_mode: EpistemicMode
+    extracted_facts: tuple[ExtractedFactAtom, ...] = ()
+    extracted_commitments: tuple[ExtractedCommitmentAtom, ...] = ()
+    relevant_evidence_ids: tuple[str, ...] = ()
+    relevant_atom_ids: tuple[str, ...] = ()
+    occasion_candidate: OccasionCandidate | None = None
+    executive_summary: str | None = None
+    milestone_summaries: tuple[str, ...] = ()
+    sender_asks: tuple[str, ...] = ()
+    resolved_answers: tuple[str, ...] = ()
+    staff_asks: tuple[StaffTaskSpec, ...] = ()
+    owner_decision_options: tuple[str, ...] = ()
+    complexity_mode: ComplexityMode = ComplexityMode.MOBILE_1TAP_SAFE
+
+    def to_situation_stance(self) -> Sys2SituationStanceSchema:
+        """Project situation, facts, commitments, and AI summaries."""
+        return Sys2SituationStanceSchema(
+            matched_situation_id=self.matched_situation_id,
+            subtopic_label=self.subtopic_label,
+            mutation_type=self.mutation_type,
+            epistemic_mode=self.epistemic_mode,
+            extracted_facts=self.extracted_facts,
+            extracted_commitments=self.extracted_commitments,
+            relevant_evidence_ids=self.relevant_evidence_ids,
+            relevant_atom_ids=self.relevant_atom_ids,
+            occasion_candidate=self.occasion_candidate,
+            executive_summary=self.executive_summary,
+            milestone_summaries=self.milestone_summaries,
+        )
+
+    def to_gap_and_redactor(self) -> Sys2GapAndRedactorSchema:
+        """Project genuine owner asks, resolved answers, staff chases, and complexity mode."""
+        return Sys2GapAndRedactorSchema(
+            sender_asks=self.sender_asks,
+            resolved_answers=self.resolved_answers,
+            staff_asks=self.staff_asks,
+            owner_decision_options=self.owner_decision_options,
+            complexity_mode=self.complexity_mode,
+        )
+
+    @classmethod
+    def from_pair(
+        cls,
+        sit: Sys2SituationStanceSchema,
+        gap: Sys2GapAndRedactorSchema,
+    ) -> Sys2CombinedAnalysisSchema:
+        """Compose a unified analysis object from split situation and gap schemas."""
+        return cls(
+            matched_situation_id=sit.matched_situation_id,
+            subtopic_label=sit.subtopic_label,
+            mutation_type=sit.mutation_type,
+            epistemic_mode=sit.epistemic_mode,
+            extracted_facts=sit.extracted_facts,
+            extracted_commitments=sit.extracted_commitments,
+            relevant_evidence_ids=sit.relevant_evidence_ids,
+            relevant_atom_ids=sit.relevant_atom_ids,
+            occasion_candidate=sit.occasion_candidate,
+            executive_summary=sit.executive_summary,
+            milestone_summaries=sit.milestone_summaries,
+            sender_asks=gap.sender_asks,
+            resolved_answers=gap.resolved_answers,
+            staff_asks=gap.staff_asks,
+            owner_decision_options=gap.owner_decision_options,
+            complexity_mode=gap.complexity_mode,
+        )
 
 
 class Sys2VoiceComposerSchema(BaseModel):
@@ -226,10 +304,11 @@ class Sys2SafetyRepairSchema(BaseModel):
     repaired_body_text: str
 
 
-# Exact Spec Name Aliases (`STEP_04C` § 3.3)
+# Exact Spec Name Aliases (`STEP_04C` § 3.3 & § 11 `PROC-C14`)
 SYS1_MULTIHEAD_TRIAGE = Sys1MultiheadTriageSchema
 SYS2_SITUATION_STANCE = Sys2SituationStanceSchema
 SYS2_GAP_AND_REDACTOR = Sys2GapAndRedactorSchema
+SYS2_COMBINED_ANALYSIS = Sys2CombinedAnalysisSchema
 SYS2_VOICE_COMPOSER = Sys2VoiceComposerSchema
 SYS2_CASCADE_REWORDER = Sys2CascadeReworderSchema
 SYS2_SAFETY_REPAIR = Sys2SafetyRepairSchema
@@ -247,6 +326,7 @@ FROZEN_SCHEMA_BUDGETS: Final[dict[type[BaseModel], tuple[int, float]]] = {
     Sys1MultiheadTriageSchema: (1_400, 0.0),
     Sys2SituationStanceSchema: (3_200, 0.0),
     Sys2GapAndRedactorSchema: (5_500, 0.0),
+    Sys2CombinedAnalysisSchema: (5_500, 0.0),
     Sys2VoiceComposerSchema: (4_000, 0.2),
     Sys2CascadeReworderSchema: (4_000, 0.15),
     Sys2SafetyRepairSchema: (2_500, 0.0),
@@ -324,7 +404,34 @@ class SchemaPromptAdapter:
             else f"<owner_trusted_context>\n{sanitize_xml_boundary_tags(trusted_ctx)}\n</owner_trusted_context>"
         )
         schema_rules = ""
-        if schema_cls.__name__ == "Sys2SituationStanceSchema":
+        if schema_cls.__name__ == "Sys2CombinedAnalysisSchema":
+            schema_rules = (
+                " STRICT RULES: "
+                "(1) FACTS VS. QUESTIONS: Populate `extracted_facts` ONLY from declarative factual statements or concrete "
+                "offers asserted by the speaker—NEVER extract interrogative questions (`?`, 'is X going to stretch to...', "
+                "'are we still at...') as facts. "
+                "(2) SITUATION & EVIDENCE GROUNDING: If `CandidateProjectSituations` are listed, set `matched_situation_id` "
+                "to the exact `id` matching the PRIMARY ask/topic of `Subject` + `AuthoredBody` (ignore passing framing like "
+                "'before we lock the schedule' when the core question asks about hours/effort), or `null` with a concise 2-4 "
+                "word `subtopic_label` if this starts a distinct new sub-topic; set `relevant_evidence_ids` ONLY to "
+                "`[HIT id=...]` IDs in `RetrievedEvidenceHits` and `relevant_atom_ids` ONLY to `[ATOM id=...]` / "
+                "`[CRITICAL id=...]` IDs in `ActiveFactsAndLoops` that directly bear on this message's specific sub-topic/ask. "
+                "(3) COMPLETE EXECUTIVE SUMMARY: Write `executive_summary` in crisp third-person executive prose covering WHO "
+                "sent or updated what, WHAT changed or is requested, and ALL decision-critical amounts, deadlines, "
+                "account/reference IDs, and blockers (concise 1-2 sentences for simple notices; complete 3-5 sentence "
+                "paragraph for complex multi-point threads—do not omit key details; NEVER copy raw greetings like 'Dear...', "
+                "sign-offs, tracking URLs, or HTML alt-text like 'Image...'). "
+                "(4) MULTI-TURN MILESTONES ONLY: Populate `milestone_summaries` (up to 4 newest-first 1-line factual turn "
+                "deltas, <=140 chars each, no greetings/signatures) ONLY when the thread/evidence shows 2+ distinct "
+                "conversation turns; return `[]` for single-turn messages. "
+                "(5) GENUINE ASKS ONLY: Populate `sender_asks` ONLY with genuine questions, approvals, or requests requiring "
+                "the owner's decision or reply; EXCLUDE marketing CTAs, promotional slogans, newsletter buttons, "
+                "survey/rating prompts, or automated footers even if they end with `?`. "
+                "(6) BLIND-CHASE PRIVACY REDACTION: In `staff_asks`, strip all external client names, external organization "
+                "names, quoted prices, and margins from `raw_question_1line`, and list every stripped client/org/price "
+                "entity in `forbidden_terms`."
+            )
+        elif schema_cls.__name__ == "Sys2SituationStanceSchema":
             schema_rules = (
                 " STRICT RULES: (1) Populate `extracted_facts` ONLY from declarative factual statements or concrete offers "
                 "asserted by the speaker—NEVER extract interrogative questions (`?`, 'is X going to stretch to...', "
@@ -332,11 +439,18 @@ class SchemaPromptAdapter:
                 "(2) If `CandidateProjectSituations` are listed, set `matched_situation_id` to the exact `id` matching the "
                 "PRIMARY ask/topic of `Subject` + `AuthoredBody` (ignore passing framing like 'before we lock the schedule' "
                 "when the core question asks about hours/effort), or `null` with a concise 2-4 word `subtopic_label` if this "
-                "starts a distinct new sub-topic. "
-                "(3) Set `relevant_evidence_ids` ONLY to `[HIT id=...]` IDs in `RetrievedEvidenceHits` that directly bear on "
-                "this message's specific sub-topic/ask (exclude hits about other sub-topics), and set `relevant_atom_ids` "
-                "ONLY to `[ATOM id=...]` / `[CRITICAL id=...]` IDs in `ActiveFactsAndLoops` that directly answer or bear on "
-                "this message's specific sub-topic/ask."
+                "starts a distinct new sub-topic; set `relevant_evidence_ids` ONLY to `[HIT id=...]` IDs in "
+                "`RetrievedEvidenceHits` and `relevant_atom_ids` ONLY to `[ATOM id=...]` / `[CRITICAL id=...]` IDs in "
+                "`ActiveFactsAndLoops` that directly bear on this message's specific sub-topic/ask. "
+                "(3) Write `executive_summary` in crisp third-person executive prose preserving all key amounts, dates, "
+                "account IDs, and blockers without greetings, URLs, or HTML alt-text like 'Image...'. "
+                "(4) Populate `milestone_summaries` (max 4 newest-first 1-line turn deltas) ONLY for 2+ turn threads; "
+                "return `[]` for single-turn messages."
+            )
+        elif schema_cls.__name__ == "Sys1MultiheadTriageSchema":
+            schema_rules = (
+                " STRICT RULE: Write `executive_summary` in crisp third-person prose preserving all key amounts, dates, "
+                "account IDs, and asks without greetings, tracking URLs, or HTML alt-text like 'Image...'."
             )
         elif schema_cls.__name__ in {"Sys2VoiceComposerSchema", "VoiceComposerLlmSchema"}:
             schema_rules = (
@@ -484,6 +598,7 @@ class GatewayTriEngineInferenceAdapter(TriEngineInferencePort):
                     "q6_tone": {"selected_choice": triage_obj.tone_flag, "confidence": 0.90},
                 },
                 "source": "SYS1_MULTIHEAD_TRIAGE_BYOK",
+                "executive_summary": triage_obj.executive_summary,
             }
 
         core_specs = [
@@ -543,6 +658,7 @@ class GatewayTriEngineInferenceAdapter(TriEngineInferencePort):
                 "q6_tone": {"selected_choice": fallback_obj.tone_flag, "confidence": 0.86},
             },
             "source": "SYS1_MULTIHEAD_TRIAGE_FALLBACK",
+            "executive_summary": fallback_obj.executive_summary,
         }
 
     async def run_structured_sys2(
@@ -763,6 +879,55 @@ class DeterministicOfflineInferenceAdapter:
 
         return {"answers": answers, "source": "DETERMINISTIC_OFFLINE"}
 
+    @staticmethod
+    def _synthesize_offline_summary_and_milestones(
+        trusted_ctx: str,
+        untrusted_data: str,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        raw_u = re.sub(r"</?untrusted_external_data>", " ", untrusted_data or "")
+        body_m = re.search(
+            r"(?:AuthoredBody|AuthoredBodyClean):\s*(.+?)(?:\n(?:Attachments|RetrievedEvidenceHits):|\Z)",
+            raw_u,
+            re.DOTALL,
+        )
+        core = body_m.group(1) if body_m else raw_u
+        core = re.sub(r"^\s*Subject:\s*.*$", "", core, flags=re.MULTILINE)
+        core = re.sub(r"^\s*(?:Image|Logo|Banner)\b[:\s-]*", "", core.strip(), flags=re.IGNORECASE)
+        core = re.sub(
+            r"^\s*(?:Dear|Hi|Hello|Greetings|Respected)\s+[^,\n]{1,48}[,!]?\s*",
+            "",
+            core.strip(),
+            flags=re.IGNORECASE,
+        )
+        core = re.sub(
+            r"(?:\b(?:Best\s+regards|Warm\s+regards|Kind\s+regards|Regards|Thanks(?:\s+&\s+regards)?|Sincerely)\b[,:\s-]*.*)$",
+            "",
+            core.strip(),
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        core = re.sub(r"https?://\S+", "", core)
+        cleaned_summary = " ".join(core.split()).strip()
+        exec_sum: str | None = cleaned_summary[:420] if cleaned_summary else None
+
+        hit_snippets = re.findall(
+            r"\[HIT\s+id=[^\]]+\]\s*(.+)",
+            f"{trusted_ctx or ''}\n{raw_u}",
+        )
+        milestones: list[str] = []
+        if len(hit_snippets) >= 2:
+            for h_raw in hit_snippets[:4]:
+                h_clean = re.sub(r"https?://\S+", "", h_raw)
+                h_clean = re.sub(
+                    r"^\s*(?:Dear|Hi|Hello)\s+[^,\n]{1,40}[,!]?\s*",
+                    "",
+                    h_clean.strip(),
+                    flags=re.IGNORECASE,
+                )
+                h_one = " ".join(h_clean.split())[:136].strip()
+                if h_one and h_one not in milestones:
+                    milestones.append(h_one)
+        return exec_sum, tuple(milestones[:4])
+
     async def run_structured_sys2(
         self,
         call_id: str,
@@ -772,9 +937,12 @@ class DeterministicOfflineInferenceAdapter:
         trusted_ctx: str,
         untrusted_data: str,
     ) -> SchemaT:
-        _ = (call_id, temp, max_in_tokens, trusted_ctx)
+        _ = (call_id, temp, max_in_tokens)
         clean_untrusted = " ".join((untrusted_data or "").strip().split())
         snippet = clean_untrusted[:180] if clean_untrusted else "Recorded thread update."
+        offline_exec_sum, offline_milestones = self._synthesize_offline_summary_and_milestones(
+            trusted_ctx, untrusted_data
+        )
 
         if schema_cls is Sys1MultiheadTriageSchema:
             return cast(
@@ -786,6 +954,7 @@ class DeterministicOfflineInferenceAdapter:
                     cold_subkind=ColdSubkind.KNOWN,
                     dek_scope=DekScope.WORK,
                     tone_flag="NEUTRAL",
+                    executive_summary=offline_exec_sum,
                 ),
             )
         if schema_cls is Sys2SituationStanceSchema:
@@ -823,6 +992,8 @@ class DeterministicOfflineInferenceAdapter:
                     relevant_evidence_ids=(),
                     relevant_atom_ids=(),
                     occasion_candidate=None,
+                    executive_summary=offline_exec_sum,
+                    milestone_summaries=offline_milestones,
                 ),
             )
         if schema_cls is Sys2GapAndRedactorSchema:
@@ -831,6 +1002,57 @@ class DeterministicOfflineInferenceAdapter:
                 SchemaT,
                 Sys2GapAndRedactorSchema(
                     sender_asks=asks,
+                    resolved_answers=(),
+                    staff_asks=(),
+                    owner_decision_options=(),
+                    complexity_mode=ComplexityMode.MOBILE_1TAP_SAFE,
+                ),
+            )
+        if schema_cls is Sys2CombinedAnalysisSchema:
+            cand_sit_matches_c = re.findall(
+                r'-\s*id=([^\s:]+):\s*"([^"]+)"', trusted_ctx or ""
+            )
+            matched_sid_c: str | None = (
+                cand_sit_matches_c[0][0] if len(cand_sit_matches_c) == 1 else None
+            )
+            facts_c = (
+                (
+                    ExtractedFactAtom(
+                        entity_slot_key="primary_statement",
+                        atom_kind=AtomKind.FACT,
+                        polarity=Polarity.AFFIRMED,
+                        epistemic_status=EpistemicStatus.PROPOSED,
+                        volatility_class=FactVolatility.DURABLE_CONTRACT,
+                        rev_current_value=snippet,
+                        evidence_quote_span=snippet,
+                    ),
+                )
+                if clean_untrusted and "?" not in clean_untrusted
+                else ()
+            )
+            asks_c = (
+                (snippet,)
+                if ("?" in clean_untrusted or "approve" in clean_untrusted.lower())
+                else ()
+            )
+            return cast(
+                SchemaT,
+                Sys2CombinedAnalysisSchema(
+                    matched_situation_id=matched_sid_c,
+                    mutation_type=SituationMutationType.NEW_SITUATION,
+                    epistemic_mode=(
+                        EpistemicMode.QUESTION
+                        if "?" in clean_untrusted
+                        else EpistemicMode.MERE_INFORMATION
+                    ),
+                    extracted_facts=facts_c,
+                    extracted_commitments=(),
+                    relevant_evidence_ids=(),
+                    relevant_atom_ids=(),
+                    occasion_candidate=None,
+                    executive_summary=offline_exec_sum,
+                    milestone_summaries=offline_milestones,
+                    sender_asks=asks_c,
                     resolved_answers=(),
                     staff_asks=(),
                     owner_decision_options=(),
@@ -975,12 +1197,14 @@ __all__ = [
     "Sys1MultiheadTriageSchema",
     "Sys2SituationStanceSchema",
     "Sys2GapAndRedactorSchema",
+    "Sys2CombinedAnalysisSchema",
     "Sys2VoiceComposerSchema",
     "Sys2CascadeReworderSchema",
     "Sys2SafetyRepairSchema",
     "SYS1_MULTIHEAD_TRIAGE",
     "SYS2_SITUATION_STANCE",
     "SYS2_GAP_AND_REDACTOR",
+    "SYS2_COMBINED_ANALYSIS",
     "SYS2_VOICE_COMPOSER",
     "SYS2_CASCADE_REWORDER",
     "SYS2_SAFETY_REPAIR",

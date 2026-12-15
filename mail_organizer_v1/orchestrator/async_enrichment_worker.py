@@ -65,6 +65,7 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     evaluate_monotonic_reopen_promotion,
     evaluate_triage_policy,
     extract_bounced_recipient_handles,
+    is_automated_or_noreply_handle,
     is_delivery_bounce_notice,
     is_draft_eligible_for_thread,
     is_series_terminal_notice,
@@ -1785,7 +1786,23 @@ class AsyncEnrichmentWorker:
             if route_res.sys2_gaps is not None and route_res.sys2_gaps.sender_asks
             else ()
         )
-        det_asks = extract_decimal_safe_questions(authored_clean, max_questions=5)
+        sys2_suppresses_det_asks = bool(
+            route_res.sys2_gaps is not None
+            and not raw_gap_asks
+            and (
+                (
+                    route_res.sys2_situation is not None
+                    and route_res.sys2_situation.epistemic_mode
+                    == EpistemicMode.MERE_INFORMATION
+                )
+                or is_automated_or_noreply_handle(sender_canon or env.sender_handle)
+            )
+        )
+        det_asks = (
+            ()
+            if sys2_suppresses_det_asks
+            else extract_decimal_safe_questions(authored_clean, max_questions=5)
+        )
         sender_asks = tuple(
             dict.fromkeys(raw_gap_asks if raw_gap_asks else det_asks)
         )[:5]
@@ -2678,6 +2695,55 @@ class AsyncEnrichmentWorker:
                 )
 
             # 2. Initial thread upsert (for FK integrity on event & attachments)
+            ai_exec_summary = (
+                route_res.executive_summary.strip()
+                if route_res.executive_summary and route_res.executive_summary.strip()
+                else (
+                    route_res.sys2_situation.executive_summary.strip()
+                    if route_res.sys2_situation is not None
+                    and route_res.sys2_situation.executive_summary
+                    and route_res.sys2_situation.executive_summary.strip()
+                    else None
+                )
+            )
+            prior_ai_card_summary = (
+                existing_thr.card_summary.strip()
+                if (
+                    existing_thr is not None
+                    and bool(existing_thr.overlay_meta.get("card_summary_is_ai"))
+                    and existing_thr.card_summary
+                    and existing_thr.card_summary.strip()
+                )
+                else None
+            )
+            resolved_card_summary = (
+                ai_exec_summary or prior_ai_card_summary or authored_clean[:180]
+            )
+            card_summary_is_ai = bool(ai_exec_summary or prior_ai_card_summary)
+            raw_ai_milestones = (
+                route_res.milestone_summaries
+                if route_res.milestone_summaries
+                else (
+                    route_res.sys2_situation.milestone_summaries
+                    if route_res.sys2_situation is not None
+                    else ()
+                )
+            )
+            prior_ai_milestones: tuple[str, ...] = (
+                tuple(
+                    str(m).strip()
+                    for m in (existing_thr.overlay_meta.get("milestone_summaries") or ())
+                    if str(m).strip()
+                )
+                if existing_thr is not None
+                else ()
+            )
+            resolved_milestone_summaries = (
+                tuple(m.strip() for m in raw_ai_milestones if m and m.strip())[:4]
+                if raw_ai_milestones
+                else prior_ai_milestones[:4]
+            )
+
             thr_rec = thr_repo.upsert_thread(
                 external_thread_id=env.external_thread_id,
                 channel=env.channel,
@@ -2695,7 +2761,7 @@ class AsyncEnrichmentWorker:
                 allow_one_tap_approve=allow_1tap,
                 sla_due_utc=eff_sla_due_utc,
                 loss_aversion_banner=eff_mgr_banner,
-                card_summary=authored_clean[:180],
+                card_summary=resolved_card_summary,
                 thread_id=existing_thread_id,
                 now_utc=now_utc,
             )
@@ -3379,16 +3445,34 @@ class AsyncEnrichmentWorker:
                         draft_to_persist.body_text,
                     )
 
+            retained_staged_draft: StagedDraftDto | None = draft_to_persist
+            if retained_staged_draft is None and allow_resynthesize_existing:
+                from mail_organizer_v1.storage.vault_models import (
+                    StagedDraftModel as _RetainedDraftModel,
+                )
+
+                existing_d_row = f_sess.scalar(
+                    select(_RetainedDraftModel)
+                    .where(
+                        _RetainedDraftModel.thread_id == persisted_thread_id,
+                        _RetainedDraftModel.status == DraftStatus.STAGED.value,
+                    )
+                    .order_by(_RetainedDraftModel.updated_at_utc.desc())
+                    .limit(1)
+                )
+                if existing_d_row is not None:
+                    retained_staged_draft = f_draft_repo.get_draft(existing_d_row.draft_id)
+
             final_wf = (
                 ThreadWorkflowState.READY_TO_SEND
                 if (
-                    draft_to_persist is not None
+                    retained_staged_draft is not None
                     and eff_wf_state == ThreadWorkflowState.NEEDS_DECISION
                     and allow_1tap
                     and is_draft_eligible_for_thread(
                         ui_zone=eff_ui_zone,
                         recipient_action=eff_recipient_action,
-                        to_handles=draft_to_persist.to_handles,
+                        to_handles=retained_staged_draft.to_handles,
                         sender_handle=sender_canon or env.sender_handle,
                         channel=env.channel,
                         series_escalated_non_reply=(pol_dec.sender_is_automated and not pol_dec.draft_eligible),
@@ -3475,6 +3559,21 @@ class AsyncEnrichmentWorker:
                 **(
                     {"verified_primary_atom_ids": list(route_res.verified_atom_ids)}
                     if route_res.verified_atom_ids
+                    else {}
+                ),
+                **(
+                    {"card_summary_is_ai": True}
+                    if card_summary_is_ai
+                    else {}
+                ),
+                **(
+                    {"sys2_asks_evaluated": True}
+                    if route_res.sys2_gaps is not None
+                    else {}
+                ),
+                **(
+                    {"milestone_summaries": list(resolved_milestone_summaries)}
+                    if resolved_milestone_summaries
                     else {}
                 ),
                 **build_triage_overlay_meta(pol_dec),
