@@ -2597,7 +2597,11 @@ class AsyncEnrichmentWorker:
         if pol_dec.sender_is_automated and not pol_dec.draft_eligible:
             allow_1tap = False
 
-        eff_dek_scope = route_res.dek_scope
+        eff_dek_scope = (
+            existing_thr.dek_scope
+            if (allow_resynthesize_existing and existing_thr is not None)
+            else route_res.dek_scope
+        )
 
         # `PROC-C14`: If `JEV-01` short-circuited Sys2 (e.g. `READ_KEEP_REF`), yet `PROC-C09` risk flags
         # (`account_access`, `money`, `deadline`, `legal`, `critical_state_change`) promoted this card into

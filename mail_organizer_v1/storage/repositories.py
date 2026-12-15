@@ -114,6 +114,7 @@ from mail_organizer_v1.contracts.envelopes import (
 from mail_organizer_v1.contracts.errors import (
     PrivacyScopeSealedError,
     StaleDraftVersionConflictError,
+    VaultIntegrityOrTamperError,
 )
 from mail_organizer_v1.contracts.ports import VaultCipherPort
 from mail_organizer_v1.contracts.privacy import (
@@ -4546,6 +4547,18 @@ class DraftAndChaseRepo(_BaseEncryptedRepo):
         return self._decode_chase(row, scope), barrier_complete
 
     def _decode_draft(self, row: StagedDraftModel, scope: DekScope) -> StagedDraftDto:
+        try:
+            return self._decode_draft_with_scope(row, scope)
+        except VaultIntegrityOrTamperError:
+            if scope == DekScope.WORK and self._personal_unlocked:
+                return self._decode_draft_with_scope(row, DekScope.PERSONAL)
+            if scope == DekScope.PERSONAL and self._personal_unlocked:
+                return self._decode_draft_with_scope(row, DekScope.WORK)
+            raise
+
+    def _decode_draft_with_scope(
+        self, row: StagedDraftModel, scope: DekScope
+    ) -> StagedDraftDto:
         did = row.draft_id
         rec_data = json.loads(
             self._dec(row.recipients_enc, "mo2_staged_drafts", did, "recipients_enc", scope)
