@@ -120,7 +120,9 @@ from mail_organizer_v1.domain.triage_decision_policy import (
     compute_default_reply_all_recipients,
     evaluate_triage_policy,
     extract_alert_series_info,
+    extract_triage_risk_flags,
     is_allowlisted_portal_console_sender,
+    is_critical_actionable_alert,
     is_draft_eligible_for_thread,
     is_series_terminal_notice,
 )
@@ -1726,6 +1728,54 @@ async def test_proc_c16_gate7_preexisting_participants_override_and_portal_conso
     )
     assert ra_sole_fallback.to_handles == ("alice@client.com",)
     assert ra_sole_fallback.cc_handles == ()
+
+
+def test_proc_c17_is_critical_actionable_alert_protects_portal_alerts_from_passive_sweep() -> None:
+    bima_sender = "Bima Central <info@bimacentral.camsrepository.com>"
+    bima_subj = "Action Required. Verify your contact details on Bima Central"
+
+    bima_flags = extract_triage_risk_flags(bima_subj, "")
+    assert "critical_state_change" in bima_flags
+    assert "account_access" in bima_flags
+    assert (
+        is_critical_actionable_alert(
+            bima_subj,
+            "Please verify your contact details at https://bimacentral.camsrepository.com/verify",
+            sender_handle=bima_sender,
+        )
+        is True
+    )
+    assert (
+        is_critical_actionable_alert(
+            "Verify your contact details",
+            sender_handle="info@bimacentral.camsrepository.com",
+        )
+        is True
+    )
+    assert is_critical_actionable_alert("Verify your contact details") is True
+    assert (
+        is_critical_actionable_alert(
+            "100% of spend cap reached",
+            sender_handle="payments-noreply@google.com",
+        )
+        is True
+    )
+    assert is_critical_actionable_alert("100% of spend cap reached") is True
+
+    # Passive zero-risk notices must return False
+    for passive_subj in (
+        "Consolidated Account Statement",
+        "Your OTP is 123456",
+        "GSTR-1 filed successfully",
+        "Weekly Newsletter",
+    ):
+        assert (
+            is_critical_actionable_alert(
+                passive_subj,
+                sender_handle="noreply@updates.example.com",
+            )
+            is False
+        ), f"Expected passive notice '{passive_subj}' to return False"
 
 
 # ============================================================================

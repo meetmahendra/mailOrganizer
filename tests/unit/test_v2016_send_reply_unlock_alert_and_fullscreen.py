@@ -139,12 +139,15 @@ def _make_draft_dto(
 
 
 def test_cartridge_version_bumped_to_2_0_16() -> None:
-    """Verify `mail_organizer_v1.__version__` and `pyproject.toml` match `2.0.16`."""
-    assert mail_organizer_v1.__version__ == "2.0.16"
+    """Verify `mail_organizer_v1.__version__` and `pyproject.toml` are at least `2.0.16`."""
+    ver_parts = tuple(int(p) for p in mail_organizer_v1.__version__.split(".")[:3])
+    assert ver_parts >= (2, 0, 16)
     pyproject_text = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "2.0.16"' in pyproject_text
+    m_ver = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', pyproject_text, re.MULTILINE)
+    assert m_ver is not None
+    assert tuple(int(p) for p in m_ver.group(1).split(".")) >= (2, 0, 16)
 
 
 @pytest.mark.asyncio

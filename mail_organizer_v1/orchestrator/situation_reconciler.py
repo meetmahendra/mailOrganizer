@@ -35,6 +35,7 @@ from mail_organizer_v1.contracts.enums import (
     ManagerialMode,
     MemoryTier,
     ProjectStatus,
+    RecipientAction,
     RelationshipTier,
     SituationMutationType,
     SituationStatus,
@@ -42,6 +43,7 @@ from mail_organizer_v1.contracts.enums import (
     StanceProvenance,
     ThreadWorkflowState,
     UiZone,
+    UrgencyTier,
 )
 from mail_organizer_v1.contracts.envelopes import (
     FACET_LABELS,
@@ -65,6 +67,11 @@ from mail_organizer_v1.domain.situation_coverage_policy import (
 from mail_organizer_v1.domain.thread_state_machine import (
     ThreadFsmSignal,
     advance_thread_workflow_state,
+)
+from mail_organizer_v1.domain.triage_decision_policy import (
+    is_allowlisted_portal_console_sender,
+    is_automated_or_noreply_handle,
+    is_critical_actionable_alert,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import strip_reply_forward_wrappers
 from mail_organizer_v1.orchestrator.omnichannel_synthesis_service import (
@@ -557,8 +564,16 @@ class DeterministicSituationReconciler:
             stem_groups: dict[tuple[str, ...], list[ThreadRecord]] = {}
             for thr in all_threads:
                 ov_sender = str(thr.overlay_meta.get("sender_handle") or "")
-                if thr.channel != ChannelKind.EMAIL or is_automated_notification_subject(
-                    thr.subject, ov_sender
+                if (
+                    thr.channel != ChannelKind.EMAIL
+                    or is_automated_notification_subject(thr.subject, ov_sender)
+                    or (
+                        bool(ov_sender)
+                        and (
+                            is_automated_or_noreply_handle(ov_sender)
+                            or is_allowlisted_portal_console_sender(ov_sender, thr.subject)
+                        )
+                    )
                 ):
                     continue
                 t_toks = extract_initiative_tokens(thr.subject)
@@ -662,8 +677,82 @@ class DeterministicSituationReconciler:
                         ev_sender_h = sc_rec.primary_handle
                 if not ev_sender_h:
                     ev_sender_h = str(thr.overlay_meta.get("sender_handle") or "")
-                if thr.channel == ChannelKind.EMAIL and is_automated_notification_subject(
-                    thr.subject, ev_sender_h
+                latest_ev_text = (
+                    (evs[-1].normalized_text or evs[-1].raw_body or "") if evs else ""
+                )
+                is_crit_alert = is_critical_actionable_alert(
+                    thr.subject, latest_ev_text, sender_handle=ev_sender_h
+                )
+                if (
+                    thr.channel == ChannelKind.EMAIL
+                    and thr_row.ui_zone == UiZone.AUTO_SWEPT.value
+                    and thr_row.recipient_action
+                    not in {
+                        RecipientAction.ARCHIVE_IGNORE.value,
+                        RecipientAction.READ_KEEP_REF.value,
+                    }
+                    and not thr.overlay_meta.get("cleared_by_owner")
+                    and not thr.overlay_meta.get("series_superseded_by")
+                    and not thr.overlay_meta.get("superseded_by_thread_id")
+                    and not thr.overlay_meta.get("resolved_by_sibling_thread_id")
+                    and is_crit_alert
+                ):
+                    cleaned_meta = dict(thr.overlay_meta)
+                    cleaned_meta.pop("manual_resolved", None)
+                    is_portal_or_auto = bool(
+                        ev_sender_h
+                        and (
+                            is_automated_or_noreply_handle(ev_sender_h)
+                            or is_allowlisted_portal_console_sender(
+                                ev_sender_h, thr.subject, latest_ev_text
+                            )
+                        )
+                    )
+                    if is_portal_or_auto:
+                        cleaned_meta["draft_eligible"] = False
+                    ov_ext = str(cleaned_meta.get("external_thread_id") or "").strip()
+                    eff_ext_id = (
+                        thr.external_thread_id
+                        or (ov_ext if ov_ext and ov_ext != "None" else "")
+                        or f"ext:{thr.thread_id}"
+                    )
+                    thr_row.overlay_meta_enc = None
+                    thr = thr_repo.upsert_thread(
+                        external_thread_id=eff_ext_id,
+                        channel=thr.channel,
+                        dek_scope=thr.dek_scope,
+                        ui_zone=UiZone.ACTION_QUEUE,
+                        workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+                        recipient_action=thr.recipient_action,
+                        urgency_tier=UrgencyTier.HIGH,
+                        subject=thr.subject,
+                        project_id=thr.project_id,
+                        situation_id=thr.situation_id,
+                        managerial_mode=thr.managerial_mode,
+                        ball_in_court=BallInCourt.USER,
+                        pre_t0_bucket=thr.pre_t0_bucket,
+                        is_bcc_recipient=thr.is_bcc_recipient,
+                        allow_one_tap_approve=(
+                            False if is_portal_or_auto else thr.allow_one_tap_approve
+                        ),
+                        sla_due_utc=thr.sla_due_utc,
+                        resurface_at_utc=thr.resurface_at_utc,
+                        desktop_staged_slot_utc=thr.desktop_staged_slot_utc,
+                        card_summary=thr.card_summary,
+                        precomputed_diff=thr.precomputed_diff,
+                        cnt_rev_rows=thr.cnt_rev_rows,
+                        loss_aversion_banner=thr.loss_aversion_banner,
+                        overlay_meta=cleaned_meta,
+                        thread_id=thr.thread_id,
+                        now_utc=thr.updated_at_utc,
+                    )
+                    decoded_threads[-1] = (thr_row, thr, evs)
+                    linked_count += 1
+
+                if (
+                    thr.channel == ChannelKind.EMAIL
+                    and is_automated_notification_subject(thr.subject, ev_sender_h)
+                    and not is_crit_alert
                 ):
                     if thr_row.ui_zone != UiZone.AUTO_SWEPT.value:
                         fsm_sw = resolve_fsm_automated_sweep_state(

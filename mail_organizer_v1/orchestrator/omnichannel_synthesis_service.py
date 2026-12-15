@@ -64,7 +64,7 @@ from mail_organizer_v1.contracts.ports import (
 from mail_organizer_v1.contracts.privacy import UnlockedVaultKeys, is_public_webmail_domain
 from mail_organizer_v1.domain.triage_decision_policy import (
     extract_bounced_recipient_handles,
-    is_allowlisted_portal_console_sender,
+    is_critical_actionable_alert,
     is_delivery_bounce_notice,
 )
 from mail_organizer_v1.normalizers.claim_fingerprint import compute_root_claim_hash
@@ -98,8 +98,8 @@ from mail_organizer_v1.storage.vault_models import (
 
 def is_automated_notification_subject(subject: str, sender_handle: str = "") -> bool:
     """Return `True` for automated system notices (`GSTR-*`, `E-Way Bill`, bank alerts, newsletters)."""
-    if sender_handle and is_allowlisted_portal_console_sender(sender_handle, subject):
-        return True
+    if is_critical_actionable_alert(subject, "", sender_handle=sender_handle):
+        return False
     if is_automated_system_notice(subject, sender_handle):
         return True
     low = (subject or "").lower()

@@ -2,6 +2,8 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.17 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.12.0 → **1.13.0** | Updates Pass 4C pointer to `STEP_04C v1.9` |
+| v2.0.17 | `STEP_04C_..._ALGORITHMS` | 1.8.0 → **1.9.0** | Adds `PROC-C17`: pure `is_critical_actionable_alert`, separates non-reply portal `CardKind.ALERT` eligibility (`draft_eligible=False`) from passive `AUTO_SWEPT` classification (`_ALLOWLISTED_SOURCE_CONSOLE_HOSTS` removed from `is_automated_notification_subject`), guards boot reconciliation against sweeping critical alerts, and self-heals wrongly swept actionable portal alerts back to `ACTION_QUEUE` (`NEEDS_DECISION`) |
 | v2.0.16 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.11.0 → **1.12.0** | Updates Pass 4C pointer to `STEP_04C v1.8` & Pass 5A pointer to `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.11` |
 | v2.0.16 | `STEP_04C_..._ALGORITHMS` | 1.7.0 → **1.8.0** | Adds `PROC-C16`: `GATE-7` pre-existing inbound thread participant exemption (`JRN-52` preserved for newly added multi-domain recipients) + allowlisted portal console sender `CardKind.ALERT` eligibility (`info@bimacentral.camsrepository.com`, etc.) |
 | v2.0.16 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.10.0 → **1.11.0** | Reversible `mixed-domain` confirmation override checkbox (Mobile & Desktop Pane 4), `Retry AI draft` default Reply-All + sticky `excluded_reply_handles`, alphanumeric trailing-digit handle humanization, and single-click Fullscreen + Android Back-gesture sheet guard + WhatsApp Custom Tab Chrome breakout |

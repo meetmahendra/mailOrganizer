@@ -142,6 +142,7 @@ from mail_organizer_v1.contracts.errors import (
     MissingPromisedAttachmentError,
     StaleDraftVersionConflictError,
     UnsharedExternalLinkBlockedError,
+    VaultIntegrityOrTamperError,
 )
 from mail_organizer_v1.contracts.ports import (
     CalendarProviderPort,
@@ -214,6 +215,7 @@ from mail_organizer_v1.storage.vault_models import (
     SemanticAtomModel,
     StaffChaseModel,
     StagedDraftModel,
+    ThreadModel,
     UserVaultBase,
 )
 
@@ -1558,6 +1560,30 @@ class MobileCardSurfaceService:
             return False
         return True
 
+    @staticmethod
+    def _list_threads_by_zone_resilient(
+        session: Session,
+        thr_repo: ThreadAndEventRepo,
+        keys: UnlockedVaultKeys,
+        ui_zone: UiZone | None = None,
+    ) -> list[ThreadRecord]:
+        try:
+            return thr_repo.list_threads_by_zone(ui_zone)
+        except VaultIntegrityOrTamperError:
+            stmt = select(ThreadModel)
+            if ui_zone is not None:
+                stmt = stmt.where(ThreadModel.ui_zone == ui_zone.value)
+            if not (keys.dek_personal is not None and not keys.is_break_glass_handover):
+                stmt = stmt.where(ThreadModel.dek_scope == DekScope.WORK.value)
+            stmt = stmt.order_by(ThreadModel.updated_at_utc.desc())
+            out: list[ThreadRecord] = []
+            for row in session.scalars(stmt).all():
+                try:
+                    out.append(thr_repo._decode_thread(row))
+                except VaultIntegrityOrTamperError:
+                    continue
+            return out
+
     def _resolve_next_unhandled_deck_url(
         self,
         session: Session,
@@ -1575,9 +1601,10 @@ class MobileCardSurfaceService:
             UrgencyTier.NORMAL: 2,
             UrgencyTier.LOW: 1,
         }
+        keys = self.resolve_keys(tenant_id, user_id)
         remaining = [
             t
-            for t in thr_repo.list_threads_by_zone(None)
+            for t in self._list_threads_by_zone_resilient(session, thr_repo, keys, None)
             if t.thread_id != exclude_thread_id
             and self._is_thread_active_in_resq_deck(session, t, now_utc)
         ]
@@ -1620,7 +1647,7 @@ class MobileCardSurfaceService:
 
         async with self.open_vault_session(tenant_id, user_id, write=False) as session:
             thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
-            for thr in thr_repo.list_threads_by_zone(None):
+            for thr in self._list_threads_by_zone_resilient(session, thr_repo, keys, None):
                 if thr.ui_zone == UiZone.AUTO_SWEPT:
                     swept_count += 1
                     continue
@@ -2416,7 +2443,9 @@ class MobileCardSurfaceService:
                 )
                 self_aliases = prof_repo.get_self_aliases()
 
-                all_threads = thr_repo.list_threads_by_zone(None)
+                all_threads = self._list_threads_by_zone_resilient(
+                    session, thr_repo, keys, None
+                )
                 swept_threads = [t for t in all_threads if t.ui_zone == UiZone.AUTO_SWEPT]
                 swept_count = len(swept_threads)
                 briefing_all = [t for t in all_threads if t.ui_zone == UiZone.BRIEFING_WAITING]
@@ -5872,7 +5901,9 @@ class MobileCardSurfaceService:
                 )
                 folded_cnt = 0
                 if cur_sk:
-                    for sib in thr_repo.list_threads_by_zone(UiZone.ACTION_QUEUE):
+                    for sib in self._list_threads_by_zone_resilient(
+                        session, thr_repo, keys, UiZone.ACTION_QUEUE
+                    ):
                         if sib.thread_id == thread.thread_id:
                             continue
                         if str(sib.overlay_meta.get("series_key") or "").strip() != cur_sk:

@@ -71,8 +71,9 @@ _RISK_DEADLINE_RE = re.compile(
     re.IGNORECASE,
 )
 _RISK_ACCESS_RE = re.compile(
-    r"(?:\b(?:verify\s+your\s+(?:account|billing|identity)|service\s+paused|account\s+(?:suspended|locked|"
-    r"deactivated|verification\s+required)|oauth\s+clients?|unauthorized\s+login|security\s+alert)\b)",
+    r"(?:\b(?:verify\s+your\s+(?:account|billing|identity|contact|email|mobile|phone|details)|service\s+paused|"
+    r"account\s+(?:suspended|locked|deactivated|verification\s+required)|oauth\s+clients?|unauthorized\s+login|"
+    r"security\s+alert)\b)",
     re.IGNORECASE,
 )
 _RISK_LEGAL_RE = re.compile(
@@ -251,6 +252,32 @@ def extract_alert_series_info(
     ):
         return (f"series:{sender_c}:periodic_notice", 10)
     return None
+
+
+def is_critical_actionable_alert(
+    subject: str,
+    body_text: str = "",
+    *,
+    sender_handle: str = "",
+) -> bool:
+    """`PROC-C17`: return True for critical actionable alerts that must stay in `ACTION_QUEUE` (`0` I/O)."""
+    flags = extract_triage_risk_flags(subject, body_text)
+    if any(flag in flags for flag in ("critical_state_change", "account_access", "legal")):
+        return True
+    series_info = extract_alert_series_info(sender_handle, subject) if sender_handle else None
+    if series_info is not None and series_info[1] >= 80:
+        return True
+    spend_match = _RE_SPEND_CAP_PCT.search(subject or "")
+    if spend_match is not None and int(spend_match.group(1)) >= 80:
+        return True
+    low_subj = (subject or "").lower()
+    if (
+        "verify your" in low_subj
+        or "action required" in low_subj
+        or "action advised" in low_subj
+    ):
+        return True
+    return False
 
 
 _RE_SERIES_TERMINAL: Final = re.compile(
@@ -1491,6 +1518,7 @@ __all__ = [
     "SeriesLeadChoice",
     "is_automated_or_noreply_handle",
     "is_allowlisted_portal_console_sender",
+    "is_critical_actionable_alert",
     "is_delivery_bounce_notice",
     "extract_bounced_recipient_handles",
     "extract_clean_delta_and_reference",
