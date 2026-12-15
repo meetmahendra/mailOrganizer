@@ -2052,14 +2052,30 @@ class MobileCardSurfaceService:
                 for ln in thread.overlay_meta.get("dictation_lines", ())
                 if str(ln).strip()
             ]
+            raw_synth_evs = thr_repo.list_thread_events(thread.thread_id)
+            inb_synth_evs = [e for e in raw_synth_evs if e.direction == EventDirection.INBOUND]
+            latest_synth_ev_id = (
+                (inb_synth_evs[-1] if inb_synth_evs else raw_synth_evs[-1]).event_id
+                if raw_synth_evs
+                else ""
+            )
+            synth_marker = str(thread.overlay_meta.get("sys2_synthesized_event_id") or "")
+            auto_heal_attempted_ver = int(
+                thread.overlay_meta.get("auto_heal_attempted_draft_ver") or 0
+            )
             needs_background_synthesis = bool(
                 self._on_demand_synthesizer is not None
                 and (
-                    thread.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                    (
+                        thread.workflow_state == ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS
+                        and (not latest_synth_ev_id or synth_marker != latest_synth_ev_id)
+                    )
                     or (
                         draft is not None
                         and draft.status == DraftStatus.DRAFT_GENERATION_FAILED
                         and not staged_asks
+                        and not bool(thread.overlay_meta.get("bg_synthesized"))
+                        and auto_heal_attempted_ver != draft.draft_version
                     )
                 )
             )
@@ -2922,6 +2938,48 @@ class MobileCardSurfaceService:
                 "dictation_lines_json": json.dumps(dictation_lines),
                 "needs_background_synthesis": needs_background_synthesis,
             }
+
+    async def mark_auto_heal_attempted(
+        self,
+        claims: VerifiedCardTokenClaims,
+        draft_version: int,
+    ) -> None:
+        """Stamp `auto_heal_attempted_draft_ver` so failed auto-heal pauses cleanly without infinite background retries."""
+        keys = self.resolve_keys(claims.tenant_id, claims.user_id)
+        async with self.open_vault_session(claims.tenant_id, claims.user_id, write=True) as session:
+            thr_repo = ThreadAndEventRepo(session, self._cipher, keys, clock=self._clock)
+            thread = thr_repo.get_thread_by_id(claims.thread_id)
+            if thread is None:
+                return
+            upd_meta = dict(thread.overlay_meta)
+            upd_meta["auto_heal_attempted_draft_ver"] = int(draft_version)
+            thr_repo.upsert_thread(
+                external_thread_id=thread.external_thread_id or f"ext:{thread.thread_id}",
+                channel=thread.channel,
+                dek_scope=thread.dek_scope,
+                ui_zone=thread.ui_zone,
+                workflow_state=thread.workflow_state,
+                recipient_action=thread.recipient_action,
+                urgency_tier=thread.urgency_tier,
+                subject=thread.subject,
+                project_id=thread.project_id,
+                situation_id=thread.situation_id,
+                managerial_mode=thread.managerial_mode,
+                ball_in_court=thread.ball_in_court,
+                pre_t0_bucket=thread.pre_t0_bucket,
+                is_bcc_recipient=thread.is_bcc_recipient,
+                allow_one_tap_approve=thread.allow_one_tap_approve,
+                sla_due_utc=thread.sla_due_utc,
+                resurface_at_utc=thread.resurface_at_utc,
+                desktop_staged_slot_utc=thread.desktop_staged_slot_utc,
+                card_summary=thread.card_summary,
+                precomputed_diff=thread.precomputed_diff,
+                cnt_rev_rows=thread.cnt_rev_rows,
+                loss_aversion_banner=thread.loss_aversion_banner,
+                overlay_meta=upd_meta,
+                thread_id=thread.thread_id,
+                now_utc=thread.updated_at_utc,
+            )
 
     async def stage_draft_update(
         self,
@@ -5534,6 +5592,49 @@ def create_mobile_card_router(
     router = APIRouter(tags=["mail_mobile_card"])
     router.state_service = svc  # type: ignore[attr-defined]
 
+    @router.get("/mail/manifest.webmanifest")
+    async def get_resq_web_app_manifest() -> Response:
+        """Serve standalone PWA manifest so Add-to-Home-Screen launches without mobile browser bottom bars."""
+        manifest_payload = {
+            "name": "Mail Organizer ResQ",
+            "short_name": "ResQ",
+            "display": "standalone",
+            "orientation": "any",
+            "start_url": "/mail/",
+            "scope": "/mail/",
+            "background_color": "#0b0f17",
+            "theme_color": "#2563eb",
+            "icons": [
+                {
+                    "src": "/mail/resq-icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable",
+                }
+            ],
+        }
+        return Response(
+            content=json.dumps(manifest_payload),
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @router.get("/mail/resq-icon.svg")
+    async def get_resq_pwa_icon() -> Response:
+        """Serve zero-dependency vector app icon for standalone PWA installation."""
+        svg_xml = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+            '<rect width="128" height="128" rx="28" fill="#2563eb"/>'
+            '<path d="M28 42h72v44H28z" fill="none" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>'
+            '<path d="M28 44l36 26 36-26" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>'
+            "</svg>"
+        )
+        return Response(
+            content=svg_xml,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @router.get("/mail/triage/{card_token}", response_class=HTMLResponse)
     async def get_mobile_triage_card(card_token: str, request: Request) -> Response:
         accept_low = (request.headers.get("accept") or "").lower()
@@ -5685,11 +5786,14 @@ def create_mobile_card_router(
                 )
             ):
                 try:
-                    await svc.stage_draft_update(claims, raw_voice_gist="")
-                    synthesized = True
-                    state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
+                    staged_dr, _ = await svc.stage_draft_update(claims, raw_voice_gist="")
+                    synthesized = staged_dr.status != DraftStatus.DRAFT_GENERATION_FAILED
+                    if not synthesized:
+                        await svc.mark_auto_heal_attempted(claims, staged_dr.draft_version)
                 except Exception:
-                    pass
+                    if cur_draft is not None:
+                        await svc.mark_auto_heal_attempted(claims, cur_draft.draft_version)
+                state = await svc.render_card_state(claims, skip_blocking_synthesis=True)
             etag = str(state["etag"])
             if _prefers_browser_html_redirect(request):
                 return _card_prg_redirect(card_token, flash="SYNTHESIS_COMPLETE")

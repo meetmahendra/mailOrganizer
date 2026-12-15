@@ -2,6 +2,10 @@
 
 | Doc-set / Release | Document | Version | Change |
 | :--- | :--- | :--- | :--- |
+| v2.0.13 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.8.0 → **1.9.0** | Updates Pass 5A pointers to `STEP_05A v1.7` & `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.8` |
+| v2.0.13 | `STEP_05A_..._UI_ALGORITHMS` | 1.6.0 → **1.7.0** | Updates `PROC-U11` to `v1.8`: Unified Single-Row Reply Card + Readable In-Place Scrollable Draft, `100dvh` locked shell + `/mail/manifest.webmanifest` PWA, action-attached signals + bottom floating toast, & Swipe Left/Right + `‹ ›` chevrons |
+| v2.0.13 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.7.0 → **1.8.0** | Option 1 Unified Single-Row Quick-Decision Strip fused into `Ready reply` + Readable In-Place Scrollable Draft alongside all `v1.7` live-handset fixes |
+| v2.0.13 (proposed) | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.6.0 → **1.7.0** | Live handset fixes: `100dvh` locked app-shell + PWA standalone manifest, action-attached signals & bottom floating pill toast, and Swipe Left/Right + quiet `‹ ›` chevrons (superseded by 1.8.0; archived in `_superseded/`) |
 | v2.0.12 | `00_DEVELOPER_EXECUTION_MANIFEST` | 1.7.0 → **1.8.0** | Updates Pass 5A pointers to `STEP_05A v1.6` & `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC v1.6` |
 | v2.0.12 | `STEP_05A_..._UI_ALGORITHMS` | 1.5.0 → **1.6.0** | Adds `PROC-U11` Calm Decision-First Mobile, Tablet & Foldable UX (`STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC_v1.6.md`) |
 | v2.0.12 | `STEP_05A_MOBILE_TABLET_DECISION_UX_SPEC` | 1.5.0 → **1.6.0** | Boxless editorial Main Message + 3-line clamp (`Read more ▾`), horizontal Key Changes rail, unfolded latest-first Story, and Auto-Adaptive Bottom Decision Ribbon |

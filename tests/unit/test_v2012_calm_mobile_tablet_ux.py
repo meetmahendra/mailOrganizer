@@ -244,7 +244,7 @@ async def test_v2012_editorial_hierarchy_impact_changes_latest_story_and_adaptiv
     assert 'class="editorial-body is-clamped"' not in res_short.text
 
     # 2. Zero leaked internal state-machine enum badges on main decision card canvas
-    card_canvas_slice = html.split('<article class="decision-card">', 1)[1].split("</article>", 1)[0]
+    card_canvas_slice = html.split('<article class="decision-card" id="resq-swipe-card">', 1)[1].split("</article>", 1)[0]
     assert "Ball: You" not in card_canvas_slice
     assert "1-Tap Safe" not in card_canvas_slice
     assert "READY_TO_SEND" not in card_canvas_slice
@@ -275,3 +275,231 @@ async def test_v2012_editorial_hierarchy_impact_changes_latest_story_and_adaptiv
     assert "horizontal-viewport-segments: 2" in html
     assert "overscroll-behavior: contain" in html
     assert 'closedby="any"' in html
+
+
+@pytest.mark.asyncio
+async def test_v2013_pwa_shell_unified_readable_draft_action_signals_and_swipe_nav(
+    tmp_path: Path,
+) -> None:
+    """Verify `PROC-U11` v1.8 (`v2.0.13`) PWA shell, Option 1 Unified Reply Card, action signals, and swipe nav."""
+    clock = ManualSteppingClock(initial_utc=FIXED_NOW)
+    container = MailOrganizerContainer.create_sqlite_test_container(
+        Path(tmp_path) / "vaults_v2013",
+        clock=clock,
+        mail_port=_make_noop_mail_port(),
+    )
+    container.ensure_user_vault("t_ux13", 9)
+    app_core = MailOrganizerApplication(container=container)
+    card_svc = app_core.card_service
+
+    api = FastAPI()
+    api.include_router(create_mobile_card_router(card_svc))
+    client = TestClient(api)
+
+    # 1. Standalone PWA Manifest & SVG Icon endpoints
+    res_manifest = client.get("/mail/manifest.webmanifest")
+    assert res_manifest.status_code == 200
+    assert "application/manifest+json" in res_manifest.headers["content-type"]
+    manifest_json = res_manifest.json()
+    assert manifest_json["display"] == "standalone"
+    assert manifest_json["start_url"] == "/mail/"
+
+    res_icon = client.get("/mail/resq-icon.svg")
+    assert res_icon.status_code == 200
+    assert "image/svg+xml" in res_icon.headers["content-type"]
+
+    multiline_draft = (
+        "Hi Arjun,\n\n"
+        "Approved at ₹4.20L (GST inclusive) with the 30% advance term.\n"
+        "Please lock the 14-day Pune factory delivery slot and share the proforma invoice.\n\n"
+        "Thanks,\nMahendra"
+    )
+
+    async with container.vault_pool.acquire_user_session("t_ux13", 9, write=True) as h:
+        c_repo = ContactAndIdentityRepo(h.session, container.cipher, h.keys, clock=clock)
+        arjun = c_repo.upsert_contact(
+            handle="arjun@vendor.example",
+            display_name="Arjun Kulkarni",
+            relationship_tier=RelationshipTier.VENDOR,
+            now_utc=FIXED_NOW,
+        )
+        assert arjun is not None
+        t_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+
+        # Card 1: Multi-line ready draft + decision options + 1 turn (verifies singular "Story · 1 turn")
+        thr_ready = t_repo.upsert_thread(
+            external_thread_id="19c130001",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.READY_TO_SEND,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.CRITICAL_CUTOFF,
+            subject="Pune Batch Slot Confirmation",
+            card_summary="Confirm ₹4.20L batch slot before 5 PM.",
+            overlay_meta={
+                "sender_handle": "arjun@vendor.example",
+                "sender_display_name": "Arjun Kulkarni",
+                "decision_options": [
+                    {"label": "Approve ₹4.20L", "gist": "Approve revised ₹4.20L quote and 14-day SLA"},
+                    {"label": "Counter ₹4.05L", "gist": "Counter at ₹4.05L with immediate PO"},
+                    {"label": "Hold till Friday", "gist": "Request slot hold until Friday morning"},
+                ],
+                "draft_eligible": True,
+            },
+            thread_id="thr_v2013_ready",
+            now_utc=FIXED_NOW,
+        )
+        t_repo.append_event(
+            thread_id=thr_ready.thread_id,
+            external_msg_id="msg_v2013_single",
+            root_claim_hash="hash_v2013_single",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            direction=EventDirection.INBOUND,
+            sender_contact_id=arjun.contact_id,
+            occurred_at_utc=FIXED_NOW - timedelta(minutes=10),
+            raw_body="Please confirm the ₹4.20L Pune factory slot before 5 PM.",
+            normalized_text="Please confirm the ₹4.20L Pune factory slot before 5 PM.",
+        )
+        DraftAndChaseRepo(h.session, container.cipher, h.keys, clock=clock).stage_or_bump_draft(
+            StagedDraftDto(
+                draft_id="dr_v2013_ready",
+                thread_id=thr_ready.thread_id,
+                draft_version=1,
+                draft_mode=DraftMode.FULL_PROSE_DRAFT,
+                dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                status=DraftStatus.STAGED,
+                to_handles=("arjun@vendor.example",),
+                cc_handles=(),
+                subject="Re: Pune Batch Slot Confirmation",
+                body_text=multiline_draft,
+                voice_gist_pills=(),
+                readback_chips=(),
+                track_changes_html_tokens=(),
+                attached_vault_ids=(),
+                mixed_domain_warning=False,
+                unshared_cloud_link_warning=False,
+                unshared_drive_urls=(),
+                send_after_utc=None,
+            ),
+            now_utc=FIXED_NOW,
+        )
+
+        # Card 2: Failed draft synthesis (not background-synthesizing) -> inline Draft Paused inside Unified Reply Card
+        thr_paused = t_repo.upsert_thread(
+            external_thread_id="19c130002",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.NEEDS_DECISION,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.HIGH,
+            subject="Verify Bima Central Contact",
+            card_summary="Action required to verify contact details.",
+            overlay_meta={
+                "sender_handle": "info@bimacentral.example",
+                "sender_display_name": "Info",
+                "draft_eligible": True,
+                "bg_synthesized": True,
+            },
+            thread_id="thr_v2013_paused",
+            now_utc=FIXED_NOW - timedelta(minutes=5),
+        )
+        DraftAndChaseRepo(h.session, container.cipher, h.keys, clock=clock).stage_or_bump_draft(
+            StagedDraftDto(
+                draft_id="dr_v2013_failed",
+                thread_id=thr_paused.thread_id,
+                draft_version=1,
+                draft_mode=DraftMode.FULL_PROSE_DRAFT,
+                dispatch_mode=DraftDispatchMode.SEND_30S_UNDO,
+                status=DraftStatus.DRAFT_GENERATION_FAILED,
+                to_handles=("info@bimacentral.example",),
+                cc_handles=(),
+                subject="Re: Verify Bima Central Contact",
+                body_text="",
+                voice_gist_pills=(),
+                readback_chips=(),
+                track_changes_html_tokens=(),
+                attached_vault_ids=(),
+                mixed_domain_warning=False,
+                unshared_cloud_link_warning=False,
+                unshared_drive_urls=(),
+                send_after_utc=None,
+            ),
+            now_utc=FIXED_NOW,
+        )
+
+    tok_ready = card_svc.issue_card_token(tenant_id="t_ux13", user_id=9, thread_id=thr_ready.thread_id)
+    tok_paused = card_svc.issue_card_token(tenant_id="t_ux13", user_id=9, thread_id=thr_paused.thread_id)
+
+    res_ready = client.get(f"/mail/triage/{tok_ready}", headers={"Accept": "text/html"})
+    assert res_ready.status_code == 200
+    html_ready = res_ready.text
+
+    # 2. Locked 100dvh PWA App Shell + Top Chevrons + Full-Card Swipe Hook
+    assert '<link rel="manifest" href="/mail/manifest.webmanifest">' in html_ready
+    assert "block-size: 100dvh;" in html_ready
+    assert "overflow: hidden;" in html_ready
+    assert 'id="resq-swipe-card"' in html_ready
+    assert 'data-nav="next-card"' in html_ready
+    assert "data-skip-next-url=" in html_ready
+
+    # 3. Option 1 Unified Reply Card + Readable In-Place Draft (no 2-line clamp on draft) + Edit ✎ pill
+    assert 'class="unified-reply-card"' in html_ready
+    assert 'class="unified-chips-rail" data-ui-guard="resq-option-pills"' in html_ready
+    assert "Approve ₹4.20L" in html_ready
+    assert 'class="draft-readable-body"' in html_ready
+    assert "white-space: pre-line;" in html_ready
+    assert "-webkit-line-clamp: 2" not in html_ready
+    assert "Please lock the 14-day Pune factory delivery slot" in html_ready
+    assert 'class="edit-pill-btn" data-open-dialog="edit-draft-dialog"' in html_ready
+
+    # 4. Grammar Polish: Singular "Story · 1 turn" on single-turn thread
+    assert "Story · 1 turn" in html_ready
+    assert "1 turns" not in html_ready
+
+    # 5. Zero Top Banners + Floating Bottom Pill Toast Region + Mutually Exclusive Synth vs Paused
+    before_card_ready = html_ready.split('<article class="decision-card" id="resq-swipe-card">', 1)[0]
+    assert 'id="live-status-region"' not in before_card_ready
+    assert 'id="live-error-region"' not in before_card_ready
+    assert 'class="dock-toast-region"' in html_ready
+
+    res_paused = client.get(f"/mail/triage/{tok_paused}", headers={"Accept": "text/html"})
+    assert res_paused.status_code == 200
+    html_paused = res_paused.text
+    before_card_paused = html_paused.split('<article class="decision-card" id="resq-swipe-card">', 1)[0]
+    assert 'data-ui-guard="draft-generation-failed"' not in before_card_paused
+    assert 'class="unified-reply-card is-paused"' in html_paused
+    assert 'data-ui-guard="draft-generation-failed"' in html_paused
+    assert 'id="bg-synth-banner"' not in html_paused
+    assert "Retry AI draft" in html_paused
+    assert 'data-nav="prev-card"' in html_paused
+
+    # 6. While deep synthesis is actively pending, only shimmer (`is-synth`) renders — never stacked with `is-paused`
+    async with container.vault_pool.acquire_user_session("t_ux13", 9, write=True) as h:
+        t_repo = ThreadAndEventRepo(h.session, container.cipher, h.keys, clock=clock)
+        thr_synth = t_repo.upsert_thread(
+            external_thread_id="19c130003",
+            channel=ChannelKind.EMAIL,
+            dek_scope=DekScope.WORK,
+            ui_zone=UiZone.ACTION_QUEUE,
+            workflow_state=ThreadWorkflowState.TRIAGED_PENDING_DEEP_SYNTHESIS,
+            recipient_action=RecipientAction.DECIDE_APPROVE,
+            urgency_tier=UrgencyTier.NORMAL,
+            subject="Pending Deep Synthesis Thread",
+            card_summary="Awaiting omnichannel synthesis.",
+            overlay_meta={
+                "sender_handle": "arjun@vendor.example",
+                "sender_display_name": "Arjun Kulkarni",
+                "draft_eligible": True,
+            },
+            thread_id="thr_v2013_synth",
+            now_utc=FIXED_NOW - timedelta(minutes=2),
+        )
+    tok_synth = card_svc.issue_card_token(tenant_id="t_ux13", user_id=9, thread_id=thr_synth.thread_id)
+    res_synth = client.get(f"/mail/triage/{tok_synth}", headers={"Accept": "text/html"})
+    assert res_synth.status_code == 200
+    html_synth = res_synth.text
+    assert 'id="bg-synth-banner" class="unified-reply-card is-synth"' in html_synth
+    assert 'data-ui-guard="draft-generation-failed"' not in html_synth

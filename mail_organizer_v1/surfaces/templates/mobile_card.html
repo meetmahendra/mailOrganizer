@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <meta name="text-scale" content="scale">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="/mail/manifest.webmanifest">
   <title>{% if expired_link_view %}{{ t('apps.mail_organizer.mobile_card.expired_page_title') }}{% elif queue_clear_view %}{{ t('apps.mail_organizer.mobile_card.queue_clear_page_title') }}{% else %}{{ t('apps.mail_organizer.mobile_card.page_title', subject=subject) }}{% endif %}</title>
   <style>
     :root {
@@ -40,6 +44,10 @@
       --ribbon-switch-fg: #3730a3;
       --fade-end: rgba(255, 255, 255, 0.96);
       --fade-start: rgba(255, 255, 255, 0);
+      --draft-fade-end: rgba(248, 250, 252, 0.98);
+      --draft-fade-start: rgba(248, 250, 252, 0);
+      --toast-bg: #0f172a;
+      --toast-fg: #f8fafc;
       --shadow-card: 0 2px 12px rgba(15, 23, 42, 0.05);
       --shadow-dock: 0 -6px 24px rgba(15, 23, 42, 0.08);
       --backdrop-scrim: rgba(15, 23, 42, 0.46);
@@ -82,6 +90,10 @@
         --ribbon-switch-fg: #c7d2fe;
         --fade-end: rgba(21, 27, 38, 0.96);
         --fade-start: rgba(21, 27, 38, 0);
+        --draft-fade-end: rgba(28, 36, 51, 0.98);
+        --draft-fade-start: rgba(28, 36, 51, 0);
+        --toast-bg: #f8fafc;
+        --toast-fg: #0f172a;
         --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.35);
         --shadow-dock: 0 -8px 28px rgba(0, 0, 0, 0.5);
         --backdrop-scrim: rgba(0, 0, 0, 0.65);
@@ -151,10 +163,12 @@
       margin: 0.45rem 0;
     }
 
-    /* Active ResQ App Shell (Phone -> Landscape -> Tablet -> Foldable) */
+    /* Locked 100dvh App Shell (Prevents Android/iOS bottom browser chrome bars from bouncing!) */
     .resq-shell {
       display: flex;
-      min-height: 100dvh;
+      block-size: 100dvh;
+      max-block-size: 100dvh;
+      overflow: hidden;
       inline-size: 100%;
     }
 
@@ -167,8 +181,6 @@
       background: var(--surface);
       flex-direction: column;
       block-size: 100dvh;
-      position: sticky;
-      inset-block-start: 0;
     }
     .rail-header {
       padding: max(0.85rem, env(safe-area-inset-top, 0px)) 0.9rem 0.65rem;
@@ -213,6 +225,7 @@
     .rail-list {
       flex: 1;
       overflow-y: auto;
+      overscroll-behavior-y: contain;
       padding: 0.5rem;
       display: flex;
       flex-direction: column;
@@ -228,9 +241,7 @@
       border-radius: 0.75rem;
       border: 1px solid transparent;
     }
-    .rail-item:hover {
-      background: var(--surface-2);
-    }
+    .rail-item:hover { background: var(--surface-2); }
     .rail-item[aria-current="step"] {
       background: var(--primary-soft);
       border-color: var(--primary);
@@ -264,25 +275,50 @@
       inline-size: 100%;
     }
 
-    /* Main Right / Phone Decision Column */
+    /* Main Right / Phone Decision Column (Locked 100dvh) */
     .main-pane {
       flex: 1;
       min-inline-size: 0;
       display: flex;
       flex-direction: column;
-      min-block-size: 100dvh;
+      block-size: 100dvh;
+      max-block-size: 100dvh;
+      overflow: hidden;
+      position: relative;
     }
 
-    /* Zone 1: Passive < 12% Viewport Progress Header (Zero Top-Corner Reach) */
+    /* Zone 1: Top Progress Strip WITH Quiet ‹ › Chevrons (< 12% Viewport) */
     .top-bar-passive {
-      padding-block-start: max(0.35rem, env(safe-area-inset-top, 0px));
-      padding-block-end: 0.25rem;
-      padding-inline: 1rem;
+      padding-block-start: max(0.25rem, env(safe-area-inset-top, 0px));
+      padding-block-end: 0.15rem;
+      padding-inline: 0.65rem;
       display: flex;
       align-items: center;
-      justify-content: center;
+      justify-content: space-between;
       gap: 0.45rem;
       flex-shrink: 0;
+    }
+    .chevron-nav {
+      inline-size: 2.35rem;
+      block-size: 2.35rem;
+      min-inline-size: 2.35rem;
+      min-block-size: 2.35rem;
+      border-radius: 999px;
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 1.3rem;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .chevron-nav:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+    .chevron-nav.is-disabled {
+      opacity: 0.24;
+      pointer-events: none;
     }
     .progress-dots {
       display: inline-flex;
@@ -303,57 +339,21 @@
       background: var(--primary);
     }
 
-    /* Zone 2: Middle Cognitive Attention Zone (Generous Bottom Breathing Room) */
+    /* Zone 2: Inner Scrollable Container (Window never scrolls!) */
     .decision-scroll {
       flex: 1;
-      padding-block-start: 0.25rem;
-      padding-block-end: 1.75rem;
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior-y: contain;
+      padding-block-start: 0.2rem;
+      padding-block-end: 2rem;
       padding-inline: max(0.75rem, env(safe-area-inset-left, 0px)) max(0.75rem, env(safe-area-inset-right, 0px));
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 0.65rem;
     }
 
-    .status-stack {
-      inline-size: 100%;
-      max-inline-size: 37.5rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.5rem;
-    }
-
-    .banner {
-      border-radius: 0.8rem;
-      padding: 0.75rem 0.9rem;
-      border-inline-start: 4px solid;
-      font-size: 0.9rem;
-    }
-    .banner p { margin: 0.25rem 0 0; }
-    .banner--danger {
-      background: var(--danger-bg);
-      border-color: var(--danger-border);
-      color: var(--danger-fg);
-    }
-    .banner--warn {
-      background: var(--warn-bg);
-      border-color: var(--warn-border);
-      color: var(--warn-fg);
-    }
-    .banner--ok {
-      background: var(--ok-bg);
-      border-color: var(--ok-border);
-      color: var(--ok-fg);
-    }
-    .crop-preview {
-      max-inline-size: 100%;
-      block-size: auto;
-      border-radius: 0.5rem;
-      border: 1px solid var(--border-strong);
-      margin-block-start: 0.45rem;
-    }
-
-    /* Single Calm Decision Card */
+    /* Single Calm Swipeable Decision Card (Starts Immediately at Top — Zero Top Banners!) */
     .decision-card {
       inline-size: 100%;
       max-inline-size: 37.5rem;
@@ -364,6 +364,8 @@
       overflow: hidden;
       display: flex;
       flex-direction: column;
+      flex-shrink: 0;
+      transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
     }
     .card-col-left, .card-col-right {
       display: flex;
@@ -371,10 +373,10 @@
       min-inline-size: 0;
     }
     .card-body {
-      padding: 1rem 1.125rem 0.75rem;
+      padding: 0.95rem 1.1rem 0.75rem;
       display: flex;
       flex-direction: column;
-      gap: 0.7rem;
+      gap: 0.65rem;
       min-inline-size: 0;
     }
 
@@ -384,7 +386,7 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 0.45rem;
+      gap: 0.4rem;
     }
     .urgency-pill {
       display: inline-flex;
@@ -407,7 +409,7 @@
       align-items: center;
       padding: 0.18rem 0.55rem;
       border-radius: 999px;
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       font-weight: 650;
       border: 1px solid var(--border);
       background: var(--surface-2);
@@ -418,6 +420,16 @@
       border-color: var(--danger-border);
       color: var(--danger-fg);
     }
+    .quiet-chip--ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-fg);
+    }
+    .quiet-chip--warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
 
     .sender-compact {
       display: flex;
@@ -426,14 +438,14 @@
       min-inline-size: 0;
     }
     .avatar {
-      inline-size: 30px;
-      block-size: 30px;
+      inline-size: 29px;
+      block-size: 29px;
       border-radius: 9px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text);
       font-weight: 700;
-      font-size: 0.72rem;
+      font-size: 0.7rem;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -457,16 +469,16 @@
       font-weight: 650;
     }
 
-    /* Boxless Editorial Main Message (v1.6 — Zero Callout Fatigue) */
+    /* Boxless Editorial Main Message */
     .editorial-message {
       display: flex;
       flex-direction: column;
-      gap: 0.38rem;
-      padding-block: 0.1rem 0.2rem;
+      gap: 0.35rem;
+      padding-block: 0.05rem 0.15rem;
     }
     .verdict-heading {
       margin: 0;
-      font-size: clamp(1.18rem, 1.08rem + 0.6vw, 1.32rem);
+      font-size: clamp(1.16rem, 1.06rem + 0.6vw, 1.3rem);
       line-height: 1.26;
       font-weight: 750;
       color: var(--text);
@@ -475,8 +487,8 @@
     }
     .editorial-body {
       margin: 0;
-      font-size: 0.96rem;
-      line-height: 1.56;
+      font-size: 0.95rem;
+      line-height: 1.54;
       font-weight: 420;
       color: var(--text-body);
       text-wrap: pretty;
@@ -491,20 +503,20 @@
       align-self: flex-start;
       border: 0;
       background: transparent;
-      padding: 0.2rem 0;
+      padding: 0.15rem 0;
       color: var(--primary);
       font-size: 0.82rem;
       font-weight: 650;
       cursor: pointer;
-      min-block-size: 2rem;
+      min-block-size: 1.9rem;
       min-inline-size: auto;
     }
 
-    /* Single-Row Horizontal-Scroll Key Changes Rail (Strikethrough Kept) */
+    /* Single-Row Horizontal-Scroll Key Changes Rail */
     .changes-block {
       display: flex;
       flex-direction: column;
-      gap: 0.32rem;
+      gap: 0.3rem;
       min-inline-size: 0;
     }
     .section-row-head {
@@ -533,10 +545,7 @@
     }
     .micro-link-btn:hover { color: var(--primary); }
 
-    .changes-rail-wrap {
-      position: relative;
-      min-inline-size: 0;
-    }
+    .changes-rail-wrap { position: relative; min-inline-size: 0; }
     .changes-rail {
       display: flex;
       flex-wrap: nowrap;
@@ -571,27 +580,21 @@
       border-radius: 0.6rem;
       cursor: pointer;
       white-space: nowrap;
-      min-block-size: 2.15rem;
+      min-block-size: 2.1rem;
       min-inline-size: auto;
     }
     .delta-chip:hover { border-color: var(--border-strong); color: var(--text); }
-    .delta-old {
-      text-decoration: line-through;
-      color: var(--faint);
-    }
-    .delta-new {
-      color: var(--text);
-      font-weight: 700;
-    }
+    .delta-old { text-decoration: line-through; color: var(--faint); }
+    .delta-new { color: var(--text); font-weight: 700; }
 
     /* Soft Borderless Latest-First Supporting Story Thread */
     .story-section {
       border-block-start: 1px solid var(--border);
-      padding-block-start: 0.6rem;
+      padding-block-start: 0.55rem;
       position: relative;
       display: flex;
       flex-direction: column;
-      gap: 0.35rem;
+      gap: 0.32rem;
     }
     .story-chips {
       display: flex;
@@ -615,19 +618,20 @@
       font-weight: 700;
     }
     .story-feed {
-      max-block-size: 6.4rem;
+      max-block-size: 6.2rem;
       overflow-y: auto;
+      overscroll-behavior-y: contain;
       padding-inline-end: 0.25rem;
-      padding-block-end: 1rem;
+      padding-block-end: 0.9rem;
       display: flex;
       flex-direction: column;
-      gap: 0.48rem;
+      gap: 0.45rem;
     }
     .story-fade {
       position: absolute;
       inset-inline: 0;
       inset-block-end: 0;
-      block-size: 1.35rem;
+      block-size: 1.25rem;
       background: linear-gradient(to bottom, var(--fade-start), var(--fade-end));
       pointer-events: none;
     }
@@ -638,9 +642,7 @@
       padding: 0.15rem 0.25rem;
       border-radius: 0.5rem;
     }
-    .turn-row.is-highlighted {
-      background: var(--primary-soft);
-    }
+    .turn-row.is-highlighted { background: var(--primary-soft); }
     .turn-dot {
       inline-size: 6px;
       block-size: 6px;
@@ -651,10 +653,7 @@
     }
     .turn-dot--latest { background: var(--muted); }
     .turn-dot--alert { background: var(--danger-border); }
-    .turn-content {
-      flex: 1;
-      min-inline-size: 0;
-    }
+    .turn-content { flex: 1; min-inline-size: 0; }
     .turn-meta {
       display: flex;
       flex-wrap: wrap;
@@ -671,9 +670,7 @@
       color: var(--text-soft);
       margin: 0.1rem 0 0;
     }
-    details.raw-ref-drawer {
-      margin-block-start: 0.2rem;
-    }
+    details.raw-ref-drawer { margin-block-start: 0.18rem; }
     details.raw-ref-drawer > summary {
       cursor: pointer;
       list-style: none;
@@ -698,14 +695,13 @@
       color: var(--muted);
     }
 
-    /* Compact Inline Conditional Blocks (Staff Chase / Revocations / Attachments) */
     .compact-aux-box {
       border-block-start: 1px solid var(--border);
-      padding-block-start: 0.65rem;
+      padding-block-start: 0.6rem;
       display: flex;
       flex-direction: column;
-      gap: 0.45rem;
-      font-size: 0.85rem;
+      gap: 0.4rem;
+      font-size: 0.84rem;
     }
     .compact-aux-box h2 {
       font-size: 0.82rem;
@@ -713,13 +709,41 @@
       color: var(--text-soft);
     }
 
-    /* Decision Section (Generous 20px Bottom Breathing Room above Ribbon) */
+    /* Action-Attached Safety Guard Strips (Inline inside Decision Section — NEVER Top Banners!) */
+    .inline-guard {
+      border-radius: 0.75rem;
+      padding: 0.6rem 0.75rem;
+      border-inline-start: 3px solid;
+      font-size: 0.82rem;
+      line-height: 1.4;
+    }
+    .inline-guard p { margin: 0.2rem 0 0; }
+    .inline-guard--danger {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger-fg);
+    }
+    .inline-guard--warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-fg);
+    }
+    .crop-preview {
+      max-inline-size: 100%;
+      block-size: auto;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border-strong);
+      margin-block-start: 0.4rem;
+    }
+
+    /* ============================================================
+       v1.8 UNIFIED REPLY CARD (OPTION 1 + READABLE IN-PLACE DRAFT)
+       ============================================================ */
     .decision-section {
-      border-block-start: 1px solid var(--border);
-      padding: 0.85rem 1.125rem 1.25rem;
+      padding: 0.25rem 1.05rem 1.2rem;
       display: flex;
       flex-direction: column;
-      gap: 0.65rem;
+      gap: 0.55rem;
     }
     .section-kicker {
       font-size: 0.68rem;
@@ -728,82 +752,190 @@
       letter-spacing: 0.05em;
       color: var(--muted);
     }
-    .chip-wrap {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
-    }
-    .decision-chip {
-      border: 1.5px solid var(--border-strong);
-      background: var(--surface);
-      color: var(--text);
-      font-size: 0.84rem;
-      font-weight: 650;
-      padding: 0.5rem 0.8rem;
-      border-radius: 0.72rem;
-      cursor: pointer;
-      text-align: start;
-    }
-    .decision-chip:hover {
-      border-color: var(--primary);
-      background: var(--primary-soft);
-    }
 
-    /* Compact 2-Line Ready Reply Preview Card */
-    .draft-preview-btn {
-      inline-size: 100%;
-      text-align: start;
+    .unified-reply-card {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 0.85rem;
-      padding: 0.7rem 0.85rem;
+      border-radius: 0.95rem;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 0.25rem;
-      cursor: pointer;
-      color: var(--text);
     }
-    .draft-preview-btn:hover { border-color: var(--primary); }
-    .draft-preview-top {
+    .unified-reply-card.is-paused {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+    }
+    .unified-reply-card.is-synth {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+    }
+
+    /* Single-Row 36px Horizontal Quick-Decision Strip (Fused Inside Top!) */
+    .unified-chips-wrap {
+      position: relative;
+      border-block-end: 1px solid var(--border);
+      padding: 0.45rem 0.6rem;
+      background: var(--surface);
+      min-inline-size: 0;
+    }
+    .unified-chips-rail {
+      display: flex;
+      flex-wrap: nowrap;
+      gap: 0.38rem;
+      overflow-x: auto;
+      scroll-snap-type: x proximity;
+      padding-inline-end: 1.75rem;
+      scrollbar-width: none;
+    }
+    .unified-chips-rail::-webkit-scrollbar { display: none; }
+    .unified-chips-fade {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      inline-size: 1.85rem;
+      background: linear-gradient(to right, var(--fade-start), var(--fade-end));
+      pointer-events: none;
+    }
+    .u-chip {
+      flex: 0 0 auto;
+      scroll-snap-align: start;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 650;
+      padding: 0.35rem 0.72rem;
+      border-radius: 999px;
+      cursor: pointer;
+      white-space: nowrap;
+      min-block-size: 2.15rem;
+      min-inline-size: auto;
+    }
+    .u-chip:hover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    /* Readable In-Place Scrollable Draft Body (Zero 2-line "..." Truncation!) */
+    .unified-draft-area {
+      padding: 0.62rem 0.85rem 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+      position: relative;
+    }
+    .draft-header-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 0.5rem;
-      inline-size: 100%;
       font-size: 0.74rem;
+      font-weight: 650;
       color: var(--muted);
-      font-weight: 600;
     }
-    .draft-edit-tag {
+    .unified-reply-card.is-paused .draft-header-row { color: var(--danger-fg); }
+    .unified-reply-card.is-synth .draft-header-row { color: var(--primary); }
+
+    .edit-pill-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
       color: var(--primary);
+      font-size: 0.74rem;
       font-weight: 700;
+      padding: 0.22rem 0.65rem;
+      border-radius: 999px;
+      cursor: pointer;
       flex-shrink: 0;
+      min-block-size: 1.85rem;
+      min-inline-size: auto;
     }
-    .draft-preview-text {
-      font-size: 0.84rem;
-      line-height: 1.42;
-      color: var(--text-soft);
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
+    .edit-pill-btn:hover { border-color: var(--primary); }
+
+    .draft-readable-body {
+      font-size: 0.86rem;
+      line-height: 1.48;
+      color: var(--text-body);
+      white-space: pre-line;
+      max-block-size: 8.25rem;
+      overflow-y: auto;
+      overscroll-behavior-y: contain;
+      padding-inline-end: 0.25rem;
     }
 
-    /* Zone 3: Auto-Adaptive Bottom Decision Ribbon (0px Same-Spot Toggle) */
+    @keyframes pulseShimmer {
+      0%, 100% { opacity: 0.38; }
+      50% { opacity: 0.95; }
+    }
+    .shimmer-bar {
+      block-size: 0.6rem;
+      inline-size: 72%;
+      border-radius: 999px;
+      background: var(--primary);
+      opacity: 0.28;
+      animation: pulseShimmer 1.4s ease-in-out infinite;
+    }
+
+    /* Floating Non-Intrusive Bottom Pill Toast (Anchored Above Bottom Decision Ribbon!) */
+    .dock-toast-region {
+      position: absolute;
+      inset-inline: 0.75rem;
+      inset-block-end: calc(7.6rem + env(safe-area-inset-bottom, 0px));
+      z-index: 35;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.4rem;
+      pointer-events: none;
+    }
+    .dock-toast-pill {
+      pointer-events: auto;
+      max-inline-size: min(32rem, 100%);
+      background: var(--toast-bg);
+      color: var(--toast-fg);
+      border-radius: 999px;
+      padding: 0.45rem 0.65rem 0.45rem 0.9rem;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+      font-size: 0.8rem;
+      font-weight: 650;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .dock-toast-pill--error {
+      background: var(--danger-border);
+      color: #ffffff;
+    }
+    .toast-dismiss-btn {
+      border: 0;
+      background: rgba(127, 127, 127, 0.25);
+      color: inherit;
+      inline-size: 1.5rem;
+      block-size: 1.5rem;
+      min-inline-size: 1.5rem;
+      min-block-size: 1.5rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    /* Zone 3: Auto-Adaptive Bottom Decision Ribbon (Locked Bottom, 0px Same-Spot Toggle) */
     .decision-ribbon {
-      position: sticky;
-      inset-block-end: 0;
-      z-index: 25;
       background: var(--surface);
       border-block-start: 1px solid var(--border);
       box-shadow: var(--shadow-dock);
-      padding-block-start: 0.6rem;
-      padding-block-end: max(0.8rem, env(safe-area-inset-bottom, 0px));
+      padding-block-start: 0.55rem;
+      padding-block-end: max(0.75rem, env(safe-area-inset-bottom, 0px));
       padding-inline: max(0.75rem, env(safe-area-inset-left, 0px)) max(0.75rem, env(safe-area-inset-right, 0px));
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.48rem;
+      flex-shrink: 0;
       touch-action: pan-x;
     }
     .ribbon-inner {
@@ -811,7 +943,7 @@
       max-inline-size: 37.5rem;
       display: flex;
       flex-direction: column;
-      gap: 0.5rem;
+      gap: 0.48rem;
     }
     .ribbon-tier-a {
       display: flex;
@@ -823,7 +955,6 @@
       display: flex;
       min-inline-size: 0;
     }
-    /* Left-Thumb Auto-Docked Mode reverses Tier A & Tier B so Mic & Toggle anchor to Left Thumb! */
     .decision-ribbon[data-thumb-side="left"] .ribbon-tier-a {
       flex-direction: row-reverse;
     }
@@ -837,10 +968,10 @@
       border: 0;
       background: var(--primary);
       color: var(--primary-fg);
-      font-size: 0.94rem;
+      font-size: 0.93rem;
       font-weight: 700;
       border-radius: 0.85rem;
-      padding: 0.45rem 0.9rem;
+      padding: 0.42rem 0.9rem;
       cursor: pointer;
       display: flex;
       flex-direction: column;
@@ -911,7 +1042,6 @@
     }
     .ribbon-pill:hover { background: var(--surface-hover); }
 
-    /* Fixed-Slot Same-Spot Toggle (0px thumb travel between Tools and Decide!) */
     .ribbon-switch-btn {
       flex: 0 0 5.9rem;
       border: 1.5px solid var(--primary);
@@ -932,7 +1062,6 @@
       color: var(--primary-fg);
     }
 
-    /* Undo Grace Bar inside Ribbon */
     .undo-ribbon-bar {
       background: var(--ok-bg);
       border: 1.5px solid var(--ok-border);
@@ -1039,9 +1168,7 @@
       padding: 0.75rem 1rem;
       cursor: pointer;
     }
-    .btn-voice.btn-recording {
-      background: var(--danger-border);
-    }
+    .btn-voice.btn-recording { background: var(--danger-border); }
     .diff-box {
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -1087,15 +1214,15 @@
         align-items: stretch;
       }
       .card-col-left {
-        inline-size: 55%;
+        inline-size: 54%;
         border-inline-end: 1px solid var(--border);
       }
       .card-col-right {
-        inline-size: 45%;
+        inline-size: 46%;
         justify-content: space-between;
       }
       .decision-section {
-        border-block-start: 0;
+        padding-block-start: 0.85rem;
       }
       .ribbon-inner {
         max-inline-size: 100%;
@@ -1106,22 +1233,17 @@
         inline-size: 42%;
         flex-shrink: 0;
       }
-      .ribbon-tier-b {
-        flex: 1;
+      .ribbon-tier-b { flex: 1; }
+      .dock-toast-region {
+        inset-block-end: calc(4.5rem + env(safe-area-inset-bottom, 0px));
       }
     }
 
     /* Breakpoint 3: Tablet Split-View (>= 900px) */
     @media (min-width: 900px) {
-      .left-rail {
-        display: flex;
-      }
-      .mobile-only-queue-trigger {
-        display: none !important;
-      }
-      .story-feed {
-        max-block-size: 9.25rem;
-      }
+      .left-rail { display: flex; }
+      .mobile-only-queue-trigger { display: none !important; }
+      .story-feed { max-block-size: 9.25rem; }
       dialog.resq-sheet {
         margin: 0 0 0 auto;
         inline-size: 25rem;
@@ -1151,9 +1273,7 @@
       .main-pane {
         padding-inline-start: calc(env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%));
       }
-      .mobile-only-queue-trigger {
-        display: none !important;
-      }
+      .mobile-only-queue-trigger { display: none !important; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1229,7 +1349,9 @@
     data-csrf-token="{{ csrf_token }}"
     data-complexity-mode="{{ card.complexity_mode.value }}"
     data-needs-synthesis="{{ 'true' if needs_background_synthesis else 'false' }}"
+    data-prev-card-url="{{ prev_card_url or '' }}"
     data-next-card-url="{{ next_card_url or '' }}"
+    data-skip-next-url="{% if next_card_url %}{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}{% endif %}"
     data-queue-clear-url="{{ queue_clear_url or '' }}"
     data-undo-seconds="{{ undo_window_seconds }}"
     data-dictation-lines="{{ dictation_lines_json | default('[]') }}"
@@ -1267,10 +1389,16 @@
       {% endif %}
     </aside>
 
-    <!-- Main Right / Phone Decision Surface -->
+    <!-- Main Right / Phone Decision Surface (Locked 100dvh) -->
     <div class="main-pane" id="resq-main-pane">
-      <!-- Zone 1: Passive < 12% Viewport Progress Header -->
+      <!-- Zone 1: Top Progress Strip WITH Quiet ‹ › Chevrons -->
       <header class="top-bar-passive" aria-label="{{ t('apps.mail_organizer.a11y.mobile_deck_nav') }}">
+        {% if prev_card_url %}
+        <a class="chevron-nav" href="{{ prev_card_url }}" data-nav="prev-card" aria-label="{{ t('apps.mail_organizer.mobile_card.prev_card_aria') }}">{{ t('apps.mail_organizer.mobile_card.prev_chevron_glyph') }}</a>
+        {% else %}
+        <span class="chevron-nav is-disabled" aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.prev_chevron_glyph') }}</span>
+        {% endif %}
+
         <div class="progress-dots">
           {% set dot_cap = 6 if (deck_total | default(1)) > 6 else (deck_total | default(1)) %}
           {% for idx in range(1, dot_cap + 1) %}
@@ -1278,127 +1406,20 @@
           {% endfor %}
           <span>{{ t('apps.mail_organizer.mobile_card.progress_compact', current=(deck_position | default(1)), total=(deck_total | default(1))) }}</span>
         </div>
+
+        {% if next_card_url %}
+        <a class="chevron-nav" href="{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}" data-nav="next-card" aria-label="{{ t('apps.mail_organizer.mobile_card.next_card_aria') }}">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</a>
+        {% else %}
+        <span class="chevron-nav is-disabled" aria-hidden="true">{{ t('apps.mail_organizer.mobile_card.next_chevron_glyph') }}</span>
+        {% endif %}
       </header>
 
-      <!-- Zone 2: Middle Cognitive Attention Zone -->
+      <!-- Zone 2: Inner Scrollable Container (Zero Top Banners — Card Starts Immediately!) -->
       <div class="decision-scroll" id="resq-decision-scroll">
-        <div class="status-stack">
-          <div id="live-status-region" class="banner banner--ok" role="status" aria-live="polite" {% if not flash_code %}hidden{% endif %}>
-            <span id="live-status-text">{% if flash_code %}{{ t('apps.mail_organizer.holds.action_completed_banner', flash=flash_code) }}{% endif %}</span>
-          </div>
-
-          <div id="live-error-region" class="banner banner--danger" role="alert" tabindex="-1" {% if not error_code %}hidden{% endif %}>
-            <span id="live-error-text">{% if error_code %}{{ t('apps.mail_organizer.holds.action_error_banner', code=error_code, message=error_message) }}{% endif %}</span>
-          </div>
-
-          {% if already_handled_kind %}
-          <section class="banner banner--ok" role="status" data-ui-guard="already-handled-notice">
-            {% if already_handled_kind == "DESKTOP_STAGED" %}
-            <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_desktop', slot=desktop_staged_slot_short) }}</strong>
-            {% elif already_handled_kind == "NATIVE_DRAFT" %}
-            <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_native') }}</strong>
-            {% elif already_handled_kind == "AWAITING_STAFF" %}
-            <strong>{{ t('apps.mail_organizer.mobile_card.already_handled_staff') }}</strong>
-            {% endif %}
-          </section>
-          {% endif %}
-
-          {% if needs_background_synthesis %}
-          <section id="bg-synth-banner" class="banner banner--warn" role="status" aria-live="polite">
-            <strong>{{ t('apps.mail_organizer.mobile_card.synthesizing_live_banner') }}</strong>
-          </section>
-          {% endif %}
-
-          {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
-          <section class="banner banner--danger" role="alert" data-ui-guard="draft-generation-failed">
-            <strong>{{ t('apps.mail_organizer.holds.draft_failed_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.draft_failed_body') }}</p>
-          </section>
-          {% endif %}
-
-          {% if superseded_by_external_send %}
-          <section class="banner banner--warn" role="alert" data-ui-guard="superseded-external-send">
-            <strong>{{ t('apps.mail_organizer.holds.superseded_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.superseded_body') }}</p>
-          </section>
-          {% endif %}
-
-          {% if card.is_bcc_recipient or not card.allow_reply_all %}
-          <section class="banner banner--danger" role="alert" data-ui-guard="bcc-reply-all-lock">
-            <strong>{{ t('apps.mail_organizer.holds.bcc_lock_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.bcc_lock_body') }}</p>
-          </section>
-          {% endif %}
-
-          {% if has_amount_mismatch_hold or card.complexity_mode.value == "VISUAL_CROP_REVIEW_REQUIRED" %}
-          <section class="banner banner--danger" role="alert" data-ui-guard="amount-mismatch-hold">
-            <strong>{{ t('apps.mail_organizer.holds.amount_mismatch_heading') }}</strong>
-            <p>{{ amount_mismatch_summary or t('apps.mail_organizer.holds.amount_mismatch_default') }}</p>
-            {% for crop in visual_crops %}
-            <figure>
-              <img
-                class="crop-preview"
-                src="data:{{ crop.mime_type }};base64,{{ crop.b64_data }}"
-                alt="{{ t('apps.mail_organizer.holds.visual_crop_alt', filename=crop.filename) }}"
-              >
-              <figcaption>{{ t('apps.mail_organizer.mobile_card.crop_caption', filename=crop.filename, summary=crop.extracted_summary) }}</figcaption>
-            </figure>
-            {% endfor %}
-            <label for="inline-ack-mismatch-box">
-              <input type="checkbox" id="inline-ack-mismatch-box" data-input="acknowledge-amount-mismatch" value="true">
-              <span>{{ t('apps.mail_organizer.holds.amount_mismatch_ack_label') }}</span>
-            </label>
-          </section>
-          {% endif %}
-
-          {% if card.staged_draft and card.staged_draft.unshared_cloud_link_warning %}
-          <section class="banner banner--warn" role="alert" data-ui-guard="unshared-cloud-link-warning">
-            <strong>{{ t('apps.mail_organizer.holds.unshared_link_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.unshared_link_body') }}</p>
-            <ul>
-              {% for url in card.staged_draft.unshared_drive_urls %}
-              <li><code>{{ url }}</code></li>
-              {% endfor %}
-            </ul>
-            <div class="field-group">
-              <label for="unshared-link-action"><strong>{{ t('apps.mail_organizer.holds.unshared_link_action_label') }}</strong></label>
-              <select id="unshared-link-action">
-                <option value="BLOCK_AWAITING_CHOICE">{{ t('apps.mail_organizer.holds.unshared_opt_block') }}</option>
-                <option value="OPEN_DRIVE_SHARING_SETTINGS">{{ t('apps.mail_organizer.holds.unshared_opt_open_drive') }}</option>
-                <option value="ATTACH_EXPORTED_PDF_COPY">{{ t('apps.mail_organizer.holds.unshared_opt_attach_pdf') }}</option>
-                <option value="SEND_LINK_ANYWAY">{{ t('apps.mail_organizer.holds.unshared_opt_send_anyway') }}</option>
-              </select>
-            </div>
-          </section>
-          {% endif %}
-
-          {% if card.staged_draft and card.staged_draft.mixed_domain_warning %}
-          <section class="banner banner--warn" role="alert" data-ui-guard="mixed-domain-warning">
-            <strong>{{ t('apps.mail_organizer.holds.mixed_domain_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.mixed_domain_body') }}</p>
-          </section>
-          {% endif %}
-
-          {% if missing_promised_attachment %}
-          <section class="banner banner--danger" role="alert" data-ui-guard="missing-promised-attachment">
-            <strong>{{ t('apps.mail_organizer.holds.missing_attachment_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.missing_attachment_body') }}</p>
-          </section>
-          {% endif %}
-
-          {% if card.staged_draft and card.staged_draft.draft_mode.value == "OWNER_WORDS_TALKING_POINTS" %}
-          <section class="banner banner--warn" role="alert" data-ui-guard="owner-words-lock">
-            <strong>{{ t('apps.mail_organizer.holds.owner_words_heading') }}</strong>
-            <p>{{ t('apps.mail_organizer.holds.owner_words_body') }}</p>
-          </section>
-          {% endif %}
-        </div>
-
-        <!-- Single Calm Editorial Decision Card -->
-        <article class="decision-card">
+        <article class="decision-card" id="resq-swipe-card">
           <div class="card-col-left">
             <div class="card-body">
-              <!-- Single Human Urgency Signal (Zero Internal Enum Clutter) -->
+              <!-- Single Human Urgency Signal + Inline Contextual Chips -->
               <div class="card-meta-top">
                 {% if card_kind == "ALERT" %}
                 <span class="urgency-pill urgency-pill--urgent">
@@ -1436,7 +1457,18 @@
                   <span class="quiet-chip quiet-chip--danger" data-badge="bounced">{{ t('apps.mail_organizer.mobile_card.bounce_warning_chip', count=(bounced_recipients | length)) }}</span>
                   {% endif %}
                   {% if desktop_staged_slot_short %}
-                  <span class="quiet-chip">{{ t('apps.mail_organizer.mobile_card.desktop_slot_badge', slot=desktop_staged_slot_short) }}</span>
+                  <span class="quiet-chip quiet-chip--ok">{{ t('apps.mail_organizer.mobile_card.desktop_slot_badge', slot=desktop_staged_slot_short) }}</span>
+                  {% endif %}
+                  {% if already_handled_kind %}
+                  <span class="quiet-chip quiet-chip--ok" data-ui-guard="already-handled-notice">
+                    {% if already_handled_kind == "DESKTOP_STAGED" %}
+                      {{ t('apps.mail_organizer.mobile_card.already_handled_desktop', slot=desktop_staged_slot_short) }}
+                    {% elif already_handled_kind == "NATIVE_DRAFT" %}
+                      {{ t('apps.mail_organizer.mobile_card.already_handled_native') }}
+                    {% elif already_handled_kind == "AWAITING_STAFF" %}
+                      {{ t('apps.mail_organizer.mobile_card.already_handled_staff') }}
+                    {% endif %}
+                  </span>
                   {% endif %}
                 </div>
               </div>
@@ -1453,7 +1485,7 @@
                 </div>
               </div>
 
-              <!-- Boxless Editorial Main Message (v1.6 Eye-Lock + 3-Line Clamp for Long Summaries) -->
+              <!-- Boxless Editorial Main Message (Eye-Lock + 3-Line Clamp for Long Summaries) -->
               <section
                 class="editorial-message"
                 {% if card_kind == "ALERT" %}data-ui-guard="alert-what-changed"{% endif %}
@@ -1477,7 +1509,7 @@
                 {% endif %}
 
                 {% if card.loss_aversion_banner %}
-                <p class="banner banner--warn" data-ui-guard="loss-aversion-banner">{{ card.loss_aversion_banner }}</p>
+                <div class="inline-guard inline-guard--warn" data-ui-guard="loss-aversion-banner">{{ card.loss_aversion_banner }}</div>
                 {% endif %}
                 {% if card.crm_context_strip %}
                 <p class="editorial-body"><strong>{{ t('apps.mail_organizer.mobile_card.crm_context_label') }}</strong> <span>{{ card.crm_context_strip }}</span></p>
@@ -1537,8 +1569,9 @@
                 {% endif %}
               {% endif %}
 
-              <!-- Unfolded Soft Borderless Latest-First Story / Updates Feed (Original Folded) -->
+              <!-- Unfolded Soft Borderless Latest-First Story / Updates Feed (Singular/Plural Fixed!) -->
               {% set active_story_items = series_milestones_latest_first if (card_kind == "ALERT" and series_milestones_latest_first) else (conversation_milestones_latest_first or series_milestones_latest_first) %}
+              {% set turn_count_display = total_conversation_events | default(active_story_items | length) %}
               {% if active_story_items or series_members_view or timeline_events_view %}
               <section
                 class="story-section"
@@ -1548,8 +1581,10 @@
                   <span>
                     {% if card_kind == "ALERT" %}
                       {{ t('apps.mail_organizer.mobile_card.updates_latest_first_heading') }}
+                    {% elif turn_count_display == 1 %}
+                      {{ t('apps.mail_organizer.mobile_card.story_single_turn_heading') }}
                     {% else %}
-                      {{ t('apps.mail_organizer.mobile_card.story_latest_first_heading', count=(total_conversation_events | default(active_story_items | length))) }}
+                      {{ t('apps.mail_organizer.mobile_card.story_latest_first_heading', count=turn_count_display) }}
                     {% endif %}
                   </span>
                   <button type="button" class="micro-link-btn" data-open-dialog="original-ref-dialog">{{ t('apps.mail_organizer.mobile_card.original_header_btn') }}</button>
@@ -1684,38 +1719,157 @@
 
           {% if card_kind != "ALERT" %}
           <div class="card-col-right">
+            <!-- Action-Attached Safety Guards + v1.8 Unified Reply Card (Option 1 + Readable In-Place Draft) -->
             <div class="decision-section" aria-label="{{ t('apps.mail_organizer.a11y.mobile_asks_options') }}">
-              {% if decision_option_pills %}
-              <div class="section-kicker">{{ t('apps.mail_organizer.mobile_card.quick_decision_kicker') }}</div>
-              <div class="chip-wrap" data-ui-guard="resq-option-pills">
-                {% for opt in decision_option_pills %}
-                <button type="button" class="decision-chip" data-option-gist="{{ opt.gist }}">{{ opt.label }}</button>
-                {% endfor %}
-              </div>
+              {% if superseded_by_external_send %}
+              <section class="inline-guard inline-guard--warn" role="alert" data-ui-guard="superseded-external-send">
+                <strong>{{ t('apps.mail_organizer.holds.superseded_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.superseded_body') }}</p>
+              </section>
               {% endif %}
 
-              {% if card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED" %}
-              <button type="button" class="draft-preview-btn" data-open-dialog="edit-draft-dialog">
-                <span class="draft-preview-top">
-                  <span>
-                    {% if draft_primary_recipient %}
-                      {{ t('apps.mail_organizer.mobile_card.ready_reply_to', recipient=draft_primary_recipient) }}
-                    {% else %}
-                      {{ t('apps.mail_organizer.mobile_card.ready_reply_generic') }}
-                    {% endif %}
-                  </span>
-                  <span class="draft-edit-tag">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</span>
-                </span>
-                <span class="draft-preview-text" id="inline-draft-preview-snippet">{{ card.staged_draft.body_text }}</span>
-              </button>
+              {% if card.is_bcc_recipient or not card.allow_reply_all %}
+              <section class="inline-guard inline-guard--danger" role="alert" data-ui-guard="bcc-reply-all-lock">
+                <strong>{{ t('apps.mail_organizer.holds.bcc_lock_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.bcc_lock_body') }}</p>
+              </section>
+              {% endif %}
+
+              {% if has_amount_mismatch_hold or card.complexity_mode.value == "VISUAL_CROP_REVIEW_REQUIRED" %}
+              <section class="inline-guard inline-guard--danger" role="alert" data-ui-guard="amount-mismatch-hold">
+                <strong>{{ t('apps.mail_organizer.holds.amount_mismatch_heading') }}</strong>
+                <p>{{ amount_mismatch_summary or t('apps.mail_organizer.holds.amount_mismatch_default') }}</p>
+                {% for crop in visual_crops %}
+                <figure>
+                  <img
+                    class="crop-preview"
+                    src="data:{{ crop.mime_type }};base64,{{ crop.b64_data }}"
+                    alt="{{ t('apps.mail_organizer.holds.visual_crop_alt', filename=crop.filename) }}"
+                  >
+                  <figcaption>{{ t('apps.mail_organizer.mobile_card.crop_caption', filename=crop.filename, summary=crop.extracted_summary) }}</figcaption>
+                </figure>
+                {% endfor %}
+                <label for="inline-ack-mismatch-box">
+                  <input type="checkbox" id="inline-ack-mismatch-box" data-input="acknowledge-amount-mismatch" value="true">
+                  <span>{{ t('apps.mail_organizer.holds.amount_mismatch_ack_label') }}</span>
+                </label>
+              </section>
+              {% endif %}
+
+              {% if card.staged_draft and card.staged_draft.unshared_cloud_link_warning %}
+              <section class="inline-guard inline-guard--warn" role="alert" data-ui-guard="unshared-cloud-link-warning">
+                <strong>{{ t('apps.mail_organizer.holds.unshared_link_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.unshared_link_body') }}</p>
+                <ul>
+                  {% for url in card.staged_draft.unshared_drive_urls %}
+                  <li><code>{{ url }}</code></li>
+                  {% endfor %}
+                </ul>
+                <div class="field-group">
+                  <label for="unshared-link-action"><strong>{{ t('apps.mail_organizer.holds.unshared_link_action_label') }}</strong></label>
+                  <select id="unshared-link-action">
+                    <option value="BLOCK_AWAITING_CHOICE">{{ t('apps.mail_organizer.holds.unshared_opt_block') }}</option>
+                    <option value="OPEN_DRIVE_SHARING_SETTINGS">{{ t('apps.mail_organizer.holds.unshared_opt_open_drive') }}</option>
+                    <option value="ATTACH_EXPORTED_PDF_COPY">{{ t('apps.mail_organizer.holds.unshared_opt_attach_pdf') }}</option>
+                    <option value="SEND_LINK_ANYWAY">{{ t('apps.mail_organizer.holds.unshared_opt_send_anyway') }}</option>
+                  </select>
+                </div>
+              </section>
+              {% endif %}
+
+              {% if card.staged_draft and card.staged_draft.mixed_domain_warning %}
+              <section class="inline-guard inline-guard--warn" role="alert" data-ui-guard="mixed-domain-warning">
+                <strong>{{ t('apps.mail_organizer.holds.mixed_domain_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.mixed_domain_body') }}</p>
+              </section>
+              {% endif %}
+
+              {% if missing_promised_attachment %}
+              <section class="inline-guard inline-guard--danger" role="alert" data-ui-guard="missing-promised-attachment">
+                <strong>{{ t('apps.mail_organizer.holds.missing_attachment_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.missing_attachment_body') }}</p>
+              </section>
+              {% endif %}
+
+              {% if card.staged_draft and card.staged_draft.draft_mode.value == "OWNER_WORDS_TALKING_POINTS" %}
+              <section class="inline-guard inline-guard--warn" role="alert" data-ui-guard="owner-words-lock">
+                <strong>{{ t('apps.mail_organizer.holds.owner_words_heading') }}</strong>
+                <p>{{ t('apps.mail_organizer.holds.owner_words_body') }}</p>
+              </section>
+              {% endif %}
+
+              <!-- Unified Single-Row Quick-Decision Strip + Readable In-Place Draft (Mutually Exclusive Synth vs Paused!) -->
+              {% set has_ready_draft = (card.staged_draft and card.staged_draft.status.value != "DRAFT_GENERATION_FAILED") %}
+              {% if has_ready_draft %}
+              <section class="unified-reply-card">
+                {% if decision_option_pills %}
+                <div class="unified-chips-wrap">
+                  <div class="unified-chips-rail" data-ui-guard="resq-option-pills">
+                    {% for opt in decision_option_pills %}
+                    <button type="button" class="u-chip" data-option-gist="{{ opt.gist }}">{{ opt.label }}</button>
+                    {% endfor %}
+                  </div>
+                  <div class="unified-chips-fade"></div>
+                </div>
+                {% endif %}
+                <div class="unified-draft-area">
+                  <div class="draft-header-row">
+                    <span>
+                      {% if draft_primary_recipient %}
+                        {{ t('apps.mail_organizer.mobile_card.ready_reply_to', recipient=draft_primary_recipient) }}
+                      {% else %}
+                        {{ t('apps.mail_organizer.mobile_card.ready_reply_generic') }}
+                      {% endif %}
+                    </span>
+                    <button type="button" class="edit-pill-btn" data-open-dialog="edit-draft-dialog">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</button>
+                  </div>
+                  <div class="draft-readable-body" id="inline-draft-preview-snippet">{{ card.staged_draft.body_text }}</div>
+                </div>
+              </section>
+              {% elif needs_background_synthesis %}
+              <section id="bg-synth-banner" class="unified-reply-card is-synth" role="status" aria-live="polite">
+                {% if decision_option_pills %}
+                <div class="unified-chips-wrap">
+                  <div class="unified-chips-rail" data-ui-guard="resq-option-pills">
+                    {% for opt in decision_option_pills %}
+                    <button type="button" class="u-chip" data-option-gist="{{ opt.gist }}">{{ opt.label }}</button>
+                    {% endfor %}
+                  </div>
+                  <div class="unified-chips-fade"></div>
+                </div>
+                {% endif %}
+                <div class="unified-draft-area">
+                  <div class="draft-header-row">
+                    <span>{{ t('apps.mail_organizer.mobile_card.draft_preparing_inline') }}</span>
+                    <button type="button" class="edit-pill-btn" data-open-dialog="edit-draft-dialog">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</button>
+                  </div>
+                  <div class="shimmer-bar"></div>
+                </div>
+              </section>
               {% else %}
-              <button type="button" class="draft-preview-btn" data-open-dialog="edit-draft-dialog">
-                <span class="draft-preview-top">
-                  <span>{{ t('apps.mail_organizer.mobile_card.ready_reply_generic') }}</span>
-                  <span class="draft-edit-tag">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</span>
-                </span>
-                <span class="draft-preview-text">{{ t('apps.mail_organizer.desktop.restage_btn') }}</span>
-              </button>
+              <section
+                class="unified-reply-card is-paused"
+                role="alert"
+                {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}data-ui-guard="draft-generation-failed"{% endif %}
+              >
+                {% if decision_option_pills %}
+                <div class="unified-chips-wrap">
+                  <div class="unified-chips-rail" data-ui-guard="resq-option-pills">
+                    {% for opt in decision_option_pills %}
+                    <button type="button" class="u-chip" data-option-gist="{{ opt.gist }}">{{ opt.label }}</button>
+                    {% endfor %}
+                  </div>
+                  <div class="unified-chips-fade"></div>
+                </div>
+                {% endif %}
+                <div class="unified-draft-area">
+                  <div class="draft-header-row">
+                    <span>{{ t('apps.mail_organizer.mobile_card.draft_paused_inline_title') }}</span>
+                    <button type="button" class="edit-pill-btn" data-open-dialog="edit-draft-dialog">{{ t('apps.mail_organizer.mobile_card.edit_draft_tag') }}</button>
+                  </div>
+                  <div class="draft-readable-body">{{ t('apps.mail_organizer.mobile_card.draft_paused_inline_body') }}</div>
+                </div>
+              </section>
               {% endif %}
             </div>
           </div>
@@ -1723,7 +1877,19 @@
         </article>
       </div>
 
-      <!-- Zone 3: Auto-Adaptive Bottom Decision Ribbon (0px Same-Spot Toggle) -->
+      <!-- Floating Non-Intrusive Bottom Pill Toast Region (Just Above Bottom Ribbon — Zero Layout Shift!) -->
+      <div class="dock-toast-region" role="region" aria-label="{{ t('apps.mail_organizer.a11y.mobile_toast_region') }}">
+        <div id="live-status-region" class="dock-toast-pill" role="status" aria-live="polite" {% if not flash_code %}hidden{% endif %}>
+          <span id="live-status-text">{% if flash_code %}{{ t('apps.mail_organizer.holds.action_completed_banner', flash=flash_code) }}{% endif %}</span>
+          <button type="button" class="toast-dismiss-btn" data-dismiss-toast="live-status-region" aria-label="{{ t('apps.mail_organizer.mobile_card.dismiss_toast_aria') }}">{{ t('apps.mail_organizer.mobile_card.dismiss_toast_btn') }}</button>
+        </div>
+        <div id="live-error-region" class="dock-toast-pill dock-toast-pill--error" role="alert" aria-live="assertive" {% if not error_code %}hidden{% endif %}>
+          <span id="live-error-text">{% if error_code %}{{ t('apps.mail_organizer.holds.action_error_banner', code=error_code, message=error_message) }}{% endif %}</span>
+          <button type="button" class="toast-dismiss-btn" data-dismiss-toast="live-error-region" aria-label="{{ t('apps.mail_organizer.mobile_card.dismiss_toast_aria') }}">{{ t('apps.mail_organizer.mobile_card.dismiss_toast_btn') }}</button>
+        </div>
+      </div>
+
+      <!-- Zone 3: Auto-Adaptive Bottom Decision Ribbon (Locked Bottom, 0px Same-Spot Toggle) -->
       {% if card_kind == "ALERT" %}
       <nav
         id="resq-decision-ribbon"
@@ -1838,7 +2004,8 @@
             <form method="post" action="/mail/triage/{{ card_token }}/stage" data-ajax-card="true">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" name="reply_all" value="false" class="btn-primary-cta">
-                <span>{{ t('apps.mail_organizer.desktop.restage_btn') }}</span>
+                <span>{{ t('apps.mail_organizer.mobile_card.retry_ai_draft_primary') }}</span>
+                <span class="btn-sub">{{ t('apps.mail_organizer.mobile_card.retry_ai_draft_sub') }}</span>
               </button>
             </form>
             {% endif %}
@@ -1909,12 +2076,6 @@
       </div>
       <div class="sheet-body">
         <div class="pills">
-          {% if prev_card_url %}
-          <a class="nav-pill" href="{{ prev_card_url }}" data-nav="prev-card">{{ t('apps.mail_organizer.mobile_card.prev_btn') }}</a>
-          {% endif %}
-          {% if next_card_url %}
-          <a class="nav-pill" href="{{ next_card_url }}?nav=skip&amp;from_tid={{ card.thread_id }}" data-nav="next-card">{{ t('apps.mail_organizer.mobile_card.next_skip_btn') }}</a>
-          {% endif %}
           {% if vocal_brief_url %}
           <a class="nav-pill nav-pill--accent" href="{{ vocal_brief_url }}" data-nav="vocal-brief">{{ t('apps.mail_organizer.mobile_card.audio_brief_link') }}</a>
           {% endif %}
@@ -2101,7 +2262,7 @@
               <strong class="delta-new">{{ row.rev_clean }}</strong>
             </div>
           </div>
-          <span class="draft-edit-tag">{{ t('apps.mail_organizer.mobile_card.cite_turn_badge') }}</span>
+          <span class="edit-pill-btn">{{ t('apps.mail_organizer.mobile_card.cite_turn_badge') }}</span>
         </button>
         {% endfor %}
       </div>
@@ -2251,6 +2412,25 @@
             <button type="submit" name="reply_all" value="true" class="ribbon-pill" data-action="reply-all" {% if not card.allow_reply_all %}disabled aria-disabled="true" title="{{ t('apps.mail_organizer.holds.bcc_disabled_title') }}"{% endif %}>{{ t('apps.mail_organizer.mobile_card.reply_all_btn') }}</button>
           </div>
         </form>
+
+        {% if card.staged_draft and card.staged_draft.status.value == "DRAFT_GENERATION_FAILED" %}
+        <details>
+          <summary><span>{{ t('apps.mail_organizer.mobile_card.manual_fallback_drawer_summary') }}</span></summary>
+          <form method="post" action="/mail/triage/{{ card_token }}/approve" data-ajax-card="true">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="etag" value="{{ etag }}">
+            <input type="hidden" name="draft_id" value="{{ card.staged_draft.draft_id }}">
+            <input type="hidden" name="expected_draft_version" value="{{ card.staged_draft.draft_version }}">
+            <div class="field-group">
+              <label for="manual-fallback-body"><strong>{{ t('apps.mail_organizer.mobile_card.draft_body_label') }}</strong></label>
+              <textarea id="manual-fallback-body" name="edited_owner_body" rows="4" required></textarea>
+            </div>
+            <button type="submit" name="dispatch_mode" value="SEND_30S_UNDO" class="btn-primary-cta" style="margin-block-start: 0.5rem;">
+              <span>{{ t('apps.mail_organizer.mobile_card.approve_send_btn', seconds=undo_window_seconds) }}</span>
+            </button>
+          </form>
+        </details>
+        {% endif %}
         {% endif %}
       </div>
     </dialog>
@@ -2265,12 +2445,16 @@
       let activeMediaStream = null;
       let recordedChunks = [];
       let undoTimerId = null;
+      let statusToastTimer = null;
 
       /* Passive Thumb Detection Engine (3-signal + 3-gesture hysteresis + 220ms settle) */
       let thumbGestureWindow = [];
       let thumbSettleTimer = null;
       let touchTrackStart = null;
       let ribbonSwipeStartX = null;
+
+      /* Full-Card Horizontal Swipe Navigation State */
+      let cardSwipeStart = null;
 
       function getMainEl() {
         return document.getElementById("resq-mobile-card");
@@ -2324,7 +2508,21 @@
         }
       }
 
+      /* Non-intrusive Bottom Dock Pill Toast (pauses dismissal if focused; suppresses while modal dialog open) */
+      function scheduleToastAutoDismiss(box, delayMs) {
+        if (statusToastTimer) clearTimeout(statusToastTimer);
+        statusToastTimer = setTimeout(() => {
+          if (!box) return;
+          if (box.contains(document.activeElement)) {
+            scheduleToastAutoDismiss(box, 1800);
+            return;
+          }
+          box.hidden = true;
+        }, delayMs);
+      }
+
       function showStatus(msg) {
+        if (document.querySelector("dialog.resq-sheet[open]")) return;
         const errBox = document.getElementById("live-error-region");
         if (errBox) errBox.hidden = true;
         const box = document.getElementById("live-status-region");
@@ -2332,16 +2530,19 @@
         if (box && span) {
           span.textContent = msg;
           box.hidden = false;
+          scheduleToastAutoDismiss(box, 3200);
         }
       }
 
       function showError(msg) {
+        closeAllOpenDialogs();
+        const statusBox = document.getElementById("live-status-region");
+        if (statusBox) statusBox.hidden = true;
         const box = document.getElementById("live-error-region");
         const span = document.getElementById("live-error-text");
         if (box && span) {
           span.textContent = msg;
           box.hidden = false;
-          box.focus?.();
         }
       }
 
@@ -2436,8 +2637,7 @@
           return;
         }
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          showError("Browser microphone API unavailable — use the text command input below.");
-          document.getElementById("voice-quick-input")?.focus();
+          showError("Browser microphone API unavailable — use the text command input.");
           return;
         }
         try {
@@ -2458,7 +2658,6 @@
             micBtn.setAttribute("aria-pressed", "false");
             micBtn.textContent = micBtn.dataset.labelRecord || "Record";
             micBtn.disabled = true;
-            showStatus(micBtn.dataset.statusProcessing || "Transcribing & updating draft in RAM…");
             try {
               const blob = new Blob(recordedChunks, { type: actualMime });
               recordedChunks = [];
@@ -2478,11 +2677,9 @@
           micBtn.classList.add("btn-recording");
           micBtn.setAttribute("aria-pressed", "true");
           micBtn.textContent = micBtn.dataset.labelStop || "Stop";
-          showStatus(micBtn.dataset.statusRecording || "Recording… Tap Stop to transcribe & apply");
         } catch (micErr) {
           const errName = micErr && micErr.name ? ` (${micErr.name})` : "";
-          showError(`Microphone access blocked${errName} — allow Mic for this site or type below.`);
-          document.getElementById("voice-quick-input")?.focus();
+          showError(`Microphone access blocked${errName} — allow Mic for this site.`);
         }
       }
 
@@ -2529,7 +2726,8 @@
             body: "{}",
           });
           if (resp.ok) {
-            await refreshCardInPlace("360 omnichannel context and grounded draft ready.");
+            const synthData = await resp.json().catch(() => ({}));
+            await refreshCardInPlace(synthData.synthesized ? "Reply ready." : "");
           }
         } catch (_err) {
           /* Non-fatal */
@@ -2553,7 +2751,6 @@
           });
         });
 
-        /* Pre-closedby browser fallback (requires both press & release outside bounds) */
         if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
           const isOutside = (ev, dlg) => {
             const r = dlg.getBoundingClientRect();
@@ -2574,12 +2771,91 @@
         }
       }
 
+      function bindFullCardSwipeNavigation(mainEl) {
+        const swipeCard = document.getElementById("resq-swipe-card");
+        if (!swipeCard) return;
+        const prevUrl = mainEl.dataset.prevCardUrl || "";
+        const skipNextUrl = mainEl.dataset.skipNextUrl || mainEl.dataset.nextCardUrl || "";
+        if (!prevUrl && !skipNextUrl) return;
+
+        const isIsolatedHorizontalChild = (target) => {
+          if (!(target instanceof Element)) return false;
+          return Boolean(
+            target.closest(".changes-rail") ||
+            target.closest(".unified-chips-rail") ||
+            target.closest(".draft-readable-body") ||
+            target.closest("#resq-story-feed") ||
+            target.closest("input, textarea, select, a, button")
+          );
+        };
+
+        swipeCard.addEventListener("touchstart", (ev) => {
+          if (isIsolatedHorizontalChild(ev.target)) {
+            cardSwipeStart = null;
+            return;
+          }
+          const t = ev.touches && ev.touches[0];
+          if (!t) return;
+          cardSwipeStart = { x: t.clientX, y: t.clientY };
+        }, { passive: true });
+
+        swipeCard.addEventListener("touchmove", (ev) => {
+          if (!cardSwipeStart) return;
+          const t = ev.touches && ev.touches[0];
+          if (!t) return;
+          const dx = t.clientX - cardSwipeStart.x;
+          const dy = t.clientY - cardSwipeStart.y;
+          if (Math.abs(dx) > 18 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+            swipeCard.style.transition = "none";
+            swipeCard.style.transform = `translateX(${dx * 0.32}px)`;
+          }
+        }, { passive: true });
+
+        swipeCard.addEventListener("touchend", (ev) => {
+          if (!cardSwipeStart) return;
+          const t = (ev.changedTouches && ev.changedTouches[0]) || null;
+          const dx = t ? (t.clientX - cardSwipeStart.x) : 0;
+          const dy = t ? (t.clientY - cardSwipeStart.y) : 0;
+          cardSwipeStart = null;
+          swipeCard.style.transition = "transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease";
+          if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+            if (dx < 0 && skipNextUrl) {
+              swipeCard.style.transform = "translateX(-48px)";
+              swipeCard.style.opacity = "0.35";
+              window.location.assign(skipNextUrl);
+              return;
+            }
+            if (dx > 0 && prevUrl) {
+              swipeCard.style.transform = "translateX(48px)";
+              swipeCard.style.opacity = "0.35";
+              window.location.assign(prevUrl);
+              return;
+            }
+          }
+          swipeCard.style.transform = "translateX(0)";
+        }, { passive: true });
+      }
+
       function bindInteractiveHandlers() {
         const mainEl = getMainEl();
         if (!mainEl) return;
 
         applyThumbSide(getStoredThumbSide());
         bindDialogOverlays(mainEl);
+        bindFullCardSwipeNavigation(mainEl);
+
+        /* Toast Dismiss Buttons */
+        mainEl.querySelectorAll("[data-dismiss-toast]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = btn.getAttribute("data-dismiss-toast") || "";
+            const box = document.getElementById(id);
+            if (box) box.hidden = true;
+          });
+        });
+        const initialStatusBox = document.getElementById("live-status-region");
+        if (initialStatusBox && !initialStatusBox.hidden) {
+          scheduleToastAutoDismiss(initialStatusBox, 3200);
+        }
 
         /* Editorial 3-Line Clamp Read More / Show Less Toggle */
         const readMoreBtn = document.getElementById("editorial-read-more-btn");
@@ -2634,7 +2910,7 @@
         const scrollZone = document.getElementById("resq-decision-scroll");
         const mainPane = document.getElementById("resq-main-pane");
         scrollZone?.addEventListener("touchstart", (ev) => {
-          if (ev.target instanceof Element && ev.target.closest(".changes-rail")) return;
+          if (ev.target instanceof Element && (ev.target.closest(".changes-rail") || ev.target.closest(".unified-chips-rail"))) return;
           const t = ev.touches && ev.touches[0];
           if (!t) return;
           touchTrackStart = { x: t.clientX, y: t.clientY, angle: t.rotationAngle || 0 };
@@ -2645,13 +2921,17 @@
           const t = (ev.changedTouches && ev.changedTouches[0]) || null;
           const endX = t ? t.clientX : touchTrackStart.x;
           const endY = t ? t.clientY : touchTrackStart.y;
+          const dx = endX - touchTrackStart.x;
+          const dy = endY - touchTrackStart.y;
+          if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+            touchTrackStart = null;
+            return;
+          }
           const rect = mainPane.getBoundingClientRect();
           const ratio = rect.width > 0 ? (endX - rect.left) / rect.width : 0.5;
           let score = 0;
           if (ratio < 0.42) score -= 1;
           else if (ratio > 0.58) score += 1;
-          const dx = endX - touchTrackStart.x;
-          const dy = endY - touchTrackStart.y;
           if (Math.abs(dy) > 24 && Math.abs(dx) > 8) {
             score += (dx * dy < 0) ? 0.5 : -0.5;
           }
@@ -2663,7 +2943,7 @@
 
         scrollZone?.addEventListener("pointerup", (ev) => {
           if (ev.pointerType === "touch") return;
-          if (ev.target instanceof Element && ev.target.closest(".changes-rail")) return;
+          if (ev.target instanceof Element && (ev.target.closest(".changes-rail") || ev.target.closest(".unified-chips-rail"))) return;
           if (!mainPane) return;
           const rect = mainPane.getBoundingClientRect();
           const ratio = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
@@ -2806,7 +3086,6 @@
               });
               const data = await resp.json().catch(() => ({}));
               if (!resp.ok) {
-                closeAllOpenDialogs();
                 showError(data.message || data.error_code || "Action blocked by safety guard.");
                 if (resp.status === 409) {
                   await refreshCardInPlace();

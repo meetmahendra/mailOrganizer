@@ -54,7 +54,8 @@
         "queue_clear_main": "All Pending Decisions Completed",
         "mobile_left_rail": "ResQ Decision Queue Rail",
         "mobile_changes_rail": "Key Changes Horizontal Strip",
-        "mobile_decision_ribbon": "Auto-Adaptive Bottom Decision Ribbon"
+        "mobile_decision_ribbon": "Auto-Adaptive Bottom Decision Ribbon",
+        "mobile_toast_region": "Workspace Action Notifications"
       },
       "holds": {
         "undo_grace_heading": "Sending in {seconds}s grace window",
@@ -281,7 +282,19 @@
         "arrow_symbol": "→",
         "dot_sep": "·",
         "check_prefix": "✓",
-        "warn_prefix": "⚠"
+        "warn_prefix": "⚠",
+        "story_single_turn_heading": "Story · 1 turn",
+        "draft_paused_inline_title": "⚠ Draft paused · Tap Edit to type",
+        "draft_paused_inline_body": "Grounded AI synthesis timed out. Tap Edit above to write manually, or tap Retry AI draft below.",
+        "draft_preparing_inline": "✦ Preparing grounded reply…",
+        "retry_ai_draft_primary": "Retry AI draft",
+        "retry_ai_draft_sub": "Or tap Edit above to type manually",
+        "prev_chevron_glyph": "‹",
+        "next_chevron_glyph": "›",
+        "prev_card_aria": "Previous decision card",
+        "next_card_aria": "Next decision card",
+        "dismiss_toast_btn": "✕",
+        "dismiss_toast_aria": "Dismiss notification"
       },
       "vocal_brief": {
         "page_title": "Elvis Hands-Free Vocal Brief",
